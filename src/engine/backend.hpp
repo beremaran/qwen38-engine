@@ -21,7 +21,7 @@ struct PrepareResult {
   bool completed = false;    // false when the progress callback aborted prefill
 };
 
-// Return false to abort. Called after every prefilled token.
+// Return false to abort. Called after every prefill batch; the batch just run stays committed.
 using PrefillProgress = std::function<bool(int done, int total)>;
 // Receives each generated token in order. Return Flow::Stop to end generation.
 using TokenSink = std::function<Flow(int token)>;

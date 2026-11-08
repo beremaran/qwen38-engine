@@ -48,6 +48,7 @@ int main() {
   const auto tok = Tokenizer::load("model/tokenizer.json");
   EngineOptions options;
   options.gate_factor = 0.0f;
+  options.prefill_batch = 4;  // small batches so an abort and a ragged final batch happen on short prompts
   const auto engine = Engine::load("repacked", options);
   const std::vector<int> prompt = tok->encode("The capital of France is");
   constexpr int kN = 12;
@@ -108,12 +109,12 @@ int main() {
   {
     const std::vector<int> long_prompt = tok->encode("The capital of France is Paris. The capital of Italy is");
     CHECK(long_prompt.size() > 6);
-    const PrepareResult cut = engine->prepare(long_prompt, [](int done, int) { return done < 3; });
+    const PrepareResult cut = engine->prepare(long_prompt, [](int done, int) { return done < 4; });
     CHECK(!cut.completed);
-    CHECK(cut.prefilled_tokens == 3);
+    CHECK_MSG(cut.prefilled_tokens == 4, "abort should stop after the first batch of 4, prefilled " << cut.prefilled_tokens);
     const PrepareResult resumed = engine->prepare(long_prompt, {});
     CHECK(resumed.completed);
-    CHECK_MSG(resumed.reused_tokens == 3, "abort should keep 3 prefilled tokens, kept " << resumed.reused_tokens);
+    CHECK_MSG(resumed.reused_tokens == 4, "abort should keep 4 prefilled tokens, kept " << resumed.reused_tokens);
 
     engine->prepare(long_prompt, {});
     const std::vector<int> warm = generate_all(*engine, 6);

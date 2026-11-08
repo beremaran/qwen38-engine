@@ -1,4 +1,5 @@
 #include "../../qwen38_common.hpp"
+#include "src/kv/kv_format.hpp"
 #include <pthread.h>
 #include <sched.h>
 #include <chrono>
@@ -24,9 +25,7 @@ void zen4_full_engine_worker(
     CPU_SET(core_id, &cpuset);
     pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
 
-    alignas(64) float      y_l1[D_MODEL];
     alignas(64) float      y_l1_batch[N_SPEC_DRAFT][D_MODEL];
-    alignas(64) block_q8_K local_x_q8[BLOCKS_PER_COL];
     alignas(64) block_q8_K local_x_q8_batch[N_SPEC_DRAFT][BLOCKS_PER_COL];
     int active_list[NEURONS_PER_CORE];
 
@@ -55,7 +54,14 @@ void zen4_full_engine_worker(
         }
         idle_since = std::chrono::steady_clock::now();
 
-        const int layer_id = step % N_LAYERS;
+        if (ctrl->job == CpuJob::ColdAttention) {
+            cpu_attention_cold(ctrl->attn, core_id);
+            ctrl->cpu_done_count.fetch_add(1, std::memory_order_release);
+            idle_since = std::chrono::steady_clock::now();
+            continue;
+        }
+
+        const int layer_id = ctrl->ffn_layer;
         const NeuronPacket_Q5K* packets = ram_cpu_neurons + (size_t)layer_id * D_FFN_CPU_SLICE;
 
         int n_active = 0;
@@ -68,19 +74,11 @@ void zen4_full_engine_worker(
             }
         }
 
-        if (dma->batch_mode == 1) {
-            std::memcpy(local_x_q8, dma->x_q8[0], sizeof(local_x_q8));
-            zen4_compute_cpu_ffn_slice(packets, local_x_q8, dma->gate_vals[0], active_list, n_active, y_l1);
+        std::memcpy(local_x_q8_batch, dma->x_q8, sizeof(local_x_q8_batch));
+        zen4_compute_cpu_ffn_slice_batch(packets, local_x_q8_batch, dma->gate_vals, active_list, n_active, y_l1_batch);
+        for (int t = 0; t < N_SPEC_DRAFT; ++t) {
             for (int i = 0; i < D_MODEL; i += 16) {
-                _mm512_store_ps(&dma->y_cpu_partials[core_id][0][i], _mm512_load_ps(&y_l1[i]));
-            }
-        } else {
-            std::memcpy(local_x_q8_batch, dma->x_q8, sizeof(local_x_q8_batch));
-            zen4_compute_cpu_ffn_slice_batch(packets, local_x_q8_batch, dma->gate_vals, active_list, n_active, y_l1_batch);
-            for (int t = 0; t < N_SPEC_DRAFT; ++t) {
-                for (int i = 0; i < D_MODEL; i += 16) {
-                    _mm512_store_ps(&dma->y_cpu_partials[core_id][t][i], _mm512_load_ps(&y_l1_batch[t][i]));
-                }
+                _mm512_store_ps(&dma->y_cpu_partials[core_id][t][i], _mm512_load_ps(&y_l1_batch[t][i]));
             }
         }
         ctrl->cpu_done_count.fetch_add(1, std::memory_order_release);

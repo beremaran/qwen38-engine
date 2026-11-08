@@ -51,13 +51,19 @@ target_link_libraries(repack_full_model PRIVATE qwen38_arch_flags OpenMP::OpenMP
 add_executable(verify_layer0 tools/repack_and_verify_layer0.cpp)
 target_link_libraries(verify_layer0 PRIVATE qwen38_arch_flags OpenMP::OpenMP_CXX)
 
-add_executable(check_attn_decode tools/check_attn_decode.cu)
+add_executable(check_attn_decode tools/check_attn_decode.cu src/kv/kv_cache.cu src/kv/cpu_attention.cpp)
 target_link_libraries(check_attn_decode PRIVATE qwen38_arch_flags)
+
+add_executable(check_prefill_gemm tools/check_prefill_gemm.cu)
+target_link_libraries(check_prefill_gemm PRIVATE qwen38_arch_flags)
+
+add_executable(check_prefill_attention tools/check_prefill_attention.cu src/prefill/prefill_attention.cu src/kv/kv_cache.cu src/kv/cpu_attention.cpp)
+target_link_libraries(check_prefill_attention PRIVATE qwen38_arch_flags)
 
 add_executable(check_deltanet_conv tools/check_deltanet_conv.cu)
 target_link_libraries(check_deltanet_conv PRIVATE qwen38_arch_flags)
 
-add_executable(check_mtp_head tools/check_mtp_head.cu src/gpu/mtp_head.cu)
+add_executable(check_mtp_head tools/check_mtp_head.cu src/gpu/mtp_head.cu src/kv/kv_cache.cu src/kv/cpu_attention.cpp)
 target_link_libraries(check_mtp_head PRIVATE qwen38_arch_flags OpenMP::OpenMP_CXX)
 target_compile_options(check_mtp_head PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp>)
 
@@ -67,6 +73,10 @@ target_link_libraries(repack_head_and_mtp PRIVATE qwen38_arch_flags OpenMP::Open
 # --- the engine: GPU kernels + CPU workers + driver, shared by bench and server ---
 add_library(qwen38_engine STATIC
   src/engine/engine.cu
+  src/kv/kv_cache.cu
+  src/kv/cpu_attention.cpp
+  src/prefill/prefill.cu
+  src/prefill/prefill_attention.cu
   src/cpu/zen4_fused_ffn.cpp
   src/cpu/zen4_threadpool.cpp
   src/gpu/deltanet_48.cu
@@ -124,11 +134,17 @@ qwen38_add_test(test_sampler qwen38_sampler)
 qwen38_add_test(test_prompt qwen38_chat)
 qwen38_add_test(test_output_parser qwen38_chat)
 qwen38_add_test(test_server_http qwen38_server_lib)
+add_test(NAME check_attn_decode COMMAND check_attn_decode)
+add_test(NAME check_prefill_gemm COMMAND check_prefill_gemm)
+add_test(NAME check_deltanet_conv COMMAND check_deltanet_conv)
+add_test(NAME check_prefill_attention COMMAND check_prefill_attention)
 
 add_executable(qwen38_full_bench qwen38_full_64layer_bench.cpp)
 target_link_libraries(qwen38_full_bench PRIVATE qwen38_engine qwen38_tokenizer)
 
 qwen38_add_test(test_engine_continuation qwen38_engine qwen38_tokenizer)
+qwen38_add_test(test_engine_kv_tiering qwen38_engine qwen38_tokenizer)
+qwen38_add_test(test_engine_prefill qwen38_engine qwen38_tokenizer)
 
 add_executable(qwen38_server src/server/openai_http.cpp)
 target_link_libraries(qwen38_server PRIVATE qwen38_server_lib qwen38_engine)

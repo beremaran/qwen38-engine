@@ -1,5 +1,6 @@
 #pragma once
 #include "qwen38_arch.cuh"
+#include "../src/kv/kv_format.hpp"
 
 // Full Attention kernels for the Qwen 3.8 hybrid engine (layers 3, 7, ..., 63).
 // Conventions verified against HF transformers modeling_qwen3_next.py and
@@ -11,6 +12,7 @@
 //     theta = 1e7, angles at the token's absolute position.
 //   * Attended output is gated with sigmoid(z) (NOT silu; silu is the DeltaNet gate).
 //   * K enters the cache post-norm and post-RoPE; V enters raw (HF cache semantics).
+//     Both are stored as 32-value int8 blocks with an fp16 scale (see src/kv/kv_format.hpp).
 // Shared by the engine (src/gpu/full_attn_16.cu) and the standalone numeric
 // checker (tools/check_attn_decode.cu). static like the other shared
 // non-template kernels in qwen38_arch.cuh: no relocatable device code, so
@@ -18,19 +20,41 @@
 
 namespace qwen38 {
 
-// Per Q head: RMSNorm + partial RoPE, written back into the interleaved slot.
-// Also (blocks 0..3 only) norm + RoPE of the layer's K and raw V to cache slots.
+// Quantizes one value per lane to the KV format. The whole warp must call it: the
+// 32 lanes are one quantization block. Writes lane's int8 and, from lane 0, the fp16 scale.
+__device__ __forceinline__ void kv_quantize_store(float v, int8_t* q_out, uint16_t* s_out) {
+    float a = fabsf(v);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, offset));
+    const __half scale_h = __float2half(a / 127.0f);
+    const float scale = __half2float(scale_h);
+    const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+    const int q = max(-127, min(127, __float2int_rn(v * inv)));
+    q_out[threadIdx.x % 32] = (int8_t)q;
+    if (threadIdx.x % 32 == 0) *s_out = __half_as_ushort(scale_h);
+}
+
+// Grid (24, n_tokens). Per Q head: RMSNorm + partial RoPE, written back into the interleaved slot.
+// Also (blocks 0..3 only) norm + RoPE of the layer's K and raw V, quantized into the cache slot.
 static __global__ void cuda_attn_process_q_k_kernel(
     float*       __restrict__ d_qz,      // [ATTN_QZ_DIM] Q processed in place
     const float* __restrict__ d_k_raw,   // [ATTN_KV_DIM] k_proj output, 4 heads * 256
     const float* __restrict__ d_v_raw,   // [ATTN_KV_DIM] v_proj output
     const float* __restrict__ d_q_norm_w,
     const float* __restrict__ d_k_norm_w,
-    float*       __restrict__ d_k_slot,  // this layer's K cache slot at pos
-    float*       __restrict__ d_v_slot,  // this layer's V cache slot at pos
-    int pos
+    KvPos*       __restrict__ d_ring,    // this layer's ring of cache slots
+    int ring_size,
+    int pos0,                            // position of token 0; token i is at pos0 + i
+    int qz_stride,                       // floats between consecutive tokens' qz / k_raw / v_raw
+    int kv_stride,
+    bool do_q                            // false: only K and V are wanted (MTP prefill)
 ) {
     const int d = threadIdx.x;
+    const int pos = pos0 + blockIdx.y;
+    KvPos* d_slot = d_ring + (pos % ring_size);
+    d_qz += (size_t)blockIdx.y * qz_stride;
+    d_k_raw += (size_t)blockIdx.y * kv_stride;
+    d_v_raw += (size_t)blockIdx.y * kv_stride;
 
     __shared__ float s_red[8];
     __shared__ float s_rms;
@@ -63,12 +87,15 @@ static __global__ void cuda_attn_process_q_k_kernel(
             if (d < 32) k_final = s_val[d]      * cos_a - s_val[d + 32] * sin_a;
             else        k_final = s_val[d]      * cos_a + s_val[d - 32] * sin_a;
         }
-        d_k_slot[kv_head * ATTN_HEAD_DIM + d] = k_final;
-        d_v_slot[kv_head * ATTN_HEAD_DIM + d] = d_v_raw[kv_head * ATTN_HEAD_DIM + d];
+        const int blk = kv_head * (ATTN_HEAD_DIM / KV_QBLOCK) + d / KV_QBLOCK;
+        kv_quantize_store(k_final, d_slot->k_q + kv_head * ATTN_HEAD_DIM + (d / KV_QBLOCK) * KV_QBLOCK, d_slot->k_s + blk);
+        kv_quantize_store(d_v_raw[kv_head * ATTN_HEAD_DIM + d], d_slot->v_q + kv_head * ATTN_HEAD_DIM + (d / KV_QBLOCK) * KV_QBLOCK,
+                          d_slot->v_s + blk);
         __syncthreads(); // s_val / s_red are reused by the Q phase below
     }
 
     // --- Q norm + partial RoPE, written back to its interleaved slot ---
+    if (!do_q) return;
     const int q_head = blockIdx.x;
     float q_raw = d_qz[q_head * 512 + d];
 
@@ -95,83 +122,6 @@ static __global__ void cuda_attn_process_q_k_kernel(
         else        q_final = s_val[d]      * cos_a + s_val[d - 32] * sin_a;
     }
     d_qz[q_head * 512 + d] = q_final; // same slot; the gate half stays untouched
-}
-
-// Flash-style decode: exact causal softmax over cached K/V, GQA 24:4, sigmoid gate.
-static __global__ void cuda_attn_decode_kernel(
-    const float* __restrict__ d_qz,       // processed Q at [h*512, h*512+256), gate z at +256
-    const float* __restrict__ d_kv_layer, // [KV_MAX_POS * (2 * ATTN_KV_DIM)] slots [K|V]
-    float*       __restrict__ d_attn_out, // [ATTN_Q_DIM]
-    int num_pos
-) {
-    const int q_head  = blockIdx.x;
-    const int kv_head = q_head / (ATTN_Q_HEADS / ATTN_KV_HEADS); // GQA 24:4 = 6:1
-    const int d       = threadIdx.x;
-    const int warp_id = threadIdx.x / 32;
-    const int lane_id = threadIdx.x % 32;
-
-    __shared__ float s_q[ATTN_HEAD_DIM];
-    __shared__ float s_acc[8][ATTN_HEAD_DIM]; // per-warp V accumulators (unnormalized)
-    __shared__ float s_m[8], s_l[8];          // per-warp running max / normalizer
-    __shared__ float s_M, s_L;
-
-    s_q[d] = d_qz[q_head * 512 + d];
-    s_acc[warp_id][lane_id * 8 + 0] = 0.0f;
-    s_acc[warp_id][lane_id * 8 + 1] = 0.0f;
-    s_acc[warp_id][lane_id * 8 + 2] = 0.0f;
-    s_acc[warp_id][lane_id * 8 + 3] = 0.0f;
-    s_acc[warp_id][lane_id * 8 + 4] = 0.0f;
-    s_acc[warp_id][lane_id * 8 + 5] = 0.0f;
-    s_acc[warp_id][lane_id * 8 + 6] = 0.0f;
-    s_acc[warp_id][lane_id * 8 + 7] = 0.0f;
-    __syncthreads();
-
-    float m_w = -INFINITY, l_w = 0.0f;
-    for (int t = warp_id; t < num_pos; t += 8) {
-        const size_t pos_off = (size_t)t * (2 * ATTN_KV_DIM);
-        const float* kt = d_kv_layer + pos_off + (size_t)kv_head * ATTN_HEAD_DIM;
-        const float* vt = kt + ATTN_KV_DIM;
-
-        float partial = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < ATTN_HEAD_DIM / 32; ++j) {
-            int i = lane_id + 32 * j;
-            partial += s_q[i] * kt[i];
-        }
-        float s = warp_reduce_sum(partial) * 0.0625f; // head_dim^(-1/2) = 256^-0.5
-
-        float m_new = fmaxf(m_w, s);
-        float rescale = expf(m_w - m_new); // exp(-inf - s) = 0 on the first position
-        l_w = l_w * rescale + expf(s - m_new);
-
-        const int i0 = lane_id * 8;
-        float p = expf(s - m_new);
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            s_acc[warp_id][i0 + j] = s_acc[warp_id][i0 + j] * rescale + p * vt[i0 + j];
-        }
-        m_w = m_new;
-    }
-    s_m[warp_id] = m_w;
-    s_l[warp_id] = l_w;
-    __syncthreads();
-
-    if (threadIdx.x == 0) {
-        float M = -INFINITY;
-        for (int w = 0; w < 8; ++w) M = fmaxf(M, s_m[w]);
-        float L = 0.0f;
-        for (int w = 0; w < 8; ++w) L += s_l[w] * expf(s_m[w] - M);
-        s_M = M;
-        s_L = L;
-    }
-    __syncthreads();
-
-    float out = 0.0f;
-    for (int w = 0; w < 8; ++w) out += s_acc[w][d] * expf(s_m[w] - s_M);
-
-    float z_raw = d_qz[q_head * 512 + ATTN_HEAD_DIM + d];
-    float gate  = 1.0f / (1.0f + expf(-z_raw)); // HF: attn_output * sigmoid(gate)
-    d_attn_out[q_head * ATTN_HEAD_DIM + d] = (out / s_L) * gate;
 }
 
 } // namespace qwen38

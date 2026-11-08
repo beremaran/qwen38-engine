@@ -5,6 +5,8 @@
 
 namespace qwen38 {
 
+class KvCache;
+
 __device__ __forceinline__ float warp_reduce_sum(float val) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
@@ -299,36 +301,10 @@ static __global__ void cuda_add_cpu_partials_batch_kernel(
     }
 }
 
-void launch_deltanet_layer(
-    cudaStream_t stream, const GPUDeltaNetWeights* w_dn,
-    float* d_x, float* d_x_norm, block_q8_K* d_x_q8,
-    float* d_qkv_z_buf, float* d_z_buf,
-    float* d_deltanet_state_slot, float* d_conv_history_slot,
-    float* d_attn_out, block_q8_K* d_attn_q8
-);
-
-void launch_full_attn_layer(
-    cudaStream_t stream, const GPUFullAttnWeights* w_fa,
-    float* d_x, float* d_x_norm, block_q8_K* d_x_q8,
-    float* d_qkv_z_buf, float* d_z_buf,
-    float* d_kv_layer, int pos,
-    float* d_attn_out, block_q8_K* d_attn_q8
-);
-
-void launch_ffn_gate_kernel(
-    cudaStream_t stream, const block_q5_K* w_gate_cpu, const block_q8_K* d_x_q8,
-    float* d_gate_vals, uint64_t* d_active_bitmask, float sparsity_threshold
-);
-
 void launch_ffn_gate_batch3_kernel(
     cudaStream_t stream, const block_q5_K* w_gate_cpu,
     const block_q8_K* d_x0_q8, const block_q8_K* d_x1_q8, const block_q8_K* d_x2_q8,
     float* d_gate_vals_3x, uint64_t* d_active_bitmask, float sparsity_threshold
-);
-
-void launch_ffn_gpu_hot_kernel(
-    cudaStream_t stream, const block_q5_K* w_gate_gpu, const block_q5_K* w_up_gpu,
-    const block_q8_K* d_x_q8, float* d_mid_gpu
 );
 
 void launch_ffn_gpu_hot_batch3_kernel(
@@ -357,7 +333,7 @@ void launch_full_attn_layer_batch3(
     block_q8_K* d_x0_q8, block_q8_K* d_x1_q8, block_q8_K* d_x2_q8,
     float* d_qz0, float* d_qz1, float* d_qz2,
     float* d_kv0, float* d_kv1, float* d_kv2,
-    float* d_kv_layer, const int pos[3],
+    KvCache& kv, int kv_layer, const int pos[3],
     float* d_attn_out0, float* d_attn_out1, float* d_attn_out2,
     block_q8_K* d_attn0_q8, block_q8_K* d_attn1_q8, block_q8_K* d_attn2_q8
 );

@@ -12,6 +12,7 @@
 // on bit-identical already-quantized values, not CPU-fp32 vs GPU-quantized.
 
 #include "../include/qwen38_mtp_kernels.cuh"
+#include "../src/kv/kv_cache.hpp"
 #include "repack_common.hpp"
 #include <cstdio>
 #include <cmath>
@@ -127,7 +128,7 @@ int main() {
     CUDA_CHECK(cudaMemcpy(w->ffn.down_proj, down_q5k.data(), down_q5k.size() * sizeof(block_q5_K), cudaMemcpyHostToDevice));
 
     float *d_hidden_in, *d_embed_in, *d_concat_buf, *d_cur, *d_cur_norm, *d_qz_buf, *d_kv_buf;
-    float *d_attn_out, *d_mid_buf, *d_kv_cache, *d_scratch_kv, *d_out;
+    float *d_attn_out, *d_mid_buf, *d_out;
     block_q8_K *d_concat_q8, *d_scratch_q8_5120, *d_cur_q8, *d_attn_q8, *d_mid_q8;
     CUDA_CHECK(cudaMalloc(&d_hidden_in, D_MODEL * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_embed_in, D_MODEL * sizeof(float)));
@@ -138,8 +139,7 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_kv_buf, 2 * ATTN_KV_DIM * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_attn_out, ATTN_Q_DIM * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_mid_buf, D_FFN * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_kv_cache, 2 * ATTN_KV_DIM * sizeof(float))); // 1 position's worth
-    CUDA_CHECK(cudaMalloc(&d_scratch_kv, 2 * ATTN_KV_DIM * sizeof(float)));
+    KvCache kv_cache({/*max_pos=*/8, /*window=*/8}, [](const CpuAttnJob&) {});
     CUDA_CHECK(cudaMalloc(&d_out, D_MODEL * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_concat_q8, BLOCKS_MTP_FC_IN * sizeof(block_q8_K)));
     CUDA_CHECK(cudaMalloc(&d_scratch_q8_5120, BLOCKS_PER_COL * sizeof(block_q8_K)));
@@ -157,8 +157,7 @@ int main() {
         d_qz_buf, d_kv_buf,
         d_attn_out, d_attn_q8,
         d_mid_buf, d_mid_q8,
-        d_kv_cache, /*kv_num_pos=*/1, /*write_pos=*/0,
-        d_scratch_kv, /*rope_pos=*/0,
+        kv_cache, /*pos=*/0,
         d_out
     );
     CUDA_CHECK(cudaGetLastError());

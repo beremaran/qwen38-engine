@@ -23,6 +23,15 @@ struct EngineOptions {
   float gate_factor = 1.15f;
   // Rows of lm_head past the tokenizer's last id are padding and must never be sampled.
   int vocab_limit = 248077;
+  // Positions the KV cache can hold; the model's full window is 262144. The host
+  // store costs 2176 bytes per position per attention layer (17 layers), pinned.
+  int max_context = 262144;
+  // Newest positions kept in VRAM per layer (17 * 2176 bytes each). Older positions
+  // are attended on the CPU, so a larger window is faster at long context.
+  int kv_window = 8192;
+  // Prompt tokens per prefill pass; clamped to the KV window. Each pass reads every
+  // weight once, so larger batches prefill faster until compute bound.
+  int prefill_batch = 512;
 };
 
 // The real engine: 64-layer hybrid GPU+CPU decode with MTP speculation.

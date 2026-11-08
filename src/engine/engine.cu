@@ -22,6 +22,8 @@
 #include "include/zen4_kernels.hpp"
 #include "qwen38_common.hpp"
 #include "src/engine/engine.hpp"
+#include "src/kv/kv_cache.hpp"
+#include "src/prefill/prefill.hpp"
 
 #define CUDA_CHECK(call)                                                                                     \
   do {                                                                                                       \
@@ -153,10 +155,12 @@ struct Engine::Impl {
   MTPHeadWeights* d_mtp = nullptr;
 
   // Main-model scratch and recurrent state
-  float *d_x, *d_x_norm, *d_qkv_z_buf, *d_z_buf, *d_attn_out, *d_mid_gpu, *d_gate_vals_3x, *d_cpu_partials;
-  float *d_deltanet_states, *d_deltanet_conv_history, *d_kv_cache, *d_logits;
+  float *d_x, *d_x_norm, *d_gate_vals_3x;
+  float *d_deltanet_states, *d_deltanet_conv_history, *d_logits;
+  std::unique_ptr<KvCache> kv;
+  std::unique_ptr<Prefiller> prefiller;
   int* d_best_id;
-  block_q8_K *d_x_q8, *d_attn_q8, *d_mid_q8;
+  block_q8_K* d_x_q8;
   uint64_t* d_active_bitmask;
 
   // 3-token speculative batch scratch
@@ -177,7 +181,7 @@ struct Engine::Impl {
 
   // MTP head scratch
   float *d_mtp_concat, *d_mtp_cur, *d_mtp_cur_norm, *d_mtp_qz, *d_mtp_kv, *d_mtp_attn_out, *d_mtp_mid;
-  float *d_mtp_kv_cache, *d_mtp_scratch_kv, *d_mtp_hidden_chain0, *d_mtp_hidden_chain1, *d_mtp_embed_in;
+  float *d_mtp_hidden_chain0, *d_mtp_hidden_chain1, *d_mtp_embed_in;
   block_q8_K *d_mtp_concat_q8, *d_mtp_scratch_q8_5120, *d_mtp_cur_q8, *d_mtp_attn_q8, *d_mtp_mid_q8;
 
   // CPU co-execution
@@ -212,9 +216,10 @@ struct Engine::Impl {
   struct History;
   int sample_token(float* d_hidden, const SamplingParams& params, const History& history);
   int mtp_draft_at_pos(const float* d_hidden_prev, int next_token_id, int mtp_pos, float* d_hidden_out, bool compute_argmax);
-  void run_single_token_pass(int pos, int token_id, float* d_xt);
   void run_speculative_batch(const int pos[N_SPEC_DRAFT], const int tok_ids[N_SPEC_DRAFT]);
   void restore_deltanet_snapshot(int which);
+  void run_cpu_attention(const CpuAttnJob& job);
+  int max_prompt_tokens() const { return kv->max_pos() - (N_SPEC_DRAFT - 1); }
 
   PrepareResult prepare(const std::vector<int>& prompt, const PrefillProgress& progress);
   EndReason generate(int max_new_tokens, const SamplingParams& sampling, const TokenSink& sink);
@@ -226,6 +231,8 @@ Engine::Impl::~Impl() {
     ctrl->cpu_start_layer.store(global_step + 100, std::memory_order_release);
     for (auto& th : workers) th.join();
   }
+  prefiller.reset();  // unpins ram_cpu_neurons
+  kv.reset();
   if (dma) {
     cudaHostUnregister(dma);
     free(dma);
@@ -314,20 +321,12 @@ void Engine::Impl::load_weights(const std::string& dir) {
 void Engine::Impl::allocate_state() {
   CUDA_CHECK(cudaMalloc(&d_x, D_MODEL * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_x_norm, D_MODEL * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_qkv_z_buf, ATTN_QZ_DIM * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_z_buf, DELTANET_Z_DIM * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_attn_out, ATTN_Q_DIM * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_mid_gpu, D_FFN_GPU_SLICE * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_gate_vals_3x, N_SPEC_DRAFT * D_FFN_CPU_SLICE * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_cpu_partials, 8 * D_MODEL * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_deltanet_states, kDeltaNetStateFloats * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_deltanet_conv_history, kDeltaNetHistFloats * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_kv_cache, (size_t)FULL_ATTN_LAYERS * KV_MAX_POS * 2 * ATTN_KV_DIM * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_logits, VOCAB_SIZE * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_best_id, sizeof(int)));
   CUDA_CHECK(cudaMalloc(&d_x_q8, BLOCKS_PER_COL * sizeof(block_q8_K)));
-  CUDA_CHECK(cudaMalloc(&d_attn_q8, BLOCKS_ATTN_OUT * sizeof(block_q8_K)));
-  CUDA_CHECK(cudaMalloc(&d_mid_q8, BLOCKS_GPU_SLICE * sizeof(block_q8_K)));
   CUDA_CHECK(cudaMalloc(&d_active_bitmask, TOTAL_MASK_WORDS * sizeof(uint64_t)));
 
   for (int t = 0; t < N_SPEC_DRAFT; ++t) {
@@ -355,8 +354,6 @@ void Engine::Impl::allocate_state() {
   CUDA_CHECK(cudaMalloc(&d_mtp_kv, 2 * ATTN_KV_DIM * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_mtp_attn_out, ATTN_Q_DIM * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_mtp_mid, D_FFN * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_mtp_kv_cache, (size_t)KV_MAX_POS * 2 * ATTN_KV_DIM * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_mtp_scratch_kv, 2 * ATTN_KV_DIM * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_mtp_hidden_chain0, D_MODEL * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_mtp_hidden_chain1, D_MODEL * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_mtp_embed_in, D_MODEL * sizeof(float)));
@@ -370,6 +367,14 @@ void Engine::Impl::allocate_state() {
   CUDA_CHECK(cudaMalloc(&d_topk_ids, SamplingParams::kMaxTopK * sizeof(int)));
   CUDA_CHECK(cudaMalloc(&d_penalty_ids, (size_t)VOCAB_SIZE * sizeof(int)));
   CUDA_CHECK(cudaStreamCreate(&stream_main));
+}
+
+void Engine::Impl::run_cpu_attention(const CpuAttnJob& job) {
+  ctrl->attn = job;
+  ctrl->job = CpuJob::ColdAttention;
+  ctrl->cpu_done_count.store(0, std::memory_order_relaxed);
+  ctrl->cpu_start_layer.store(global_step++, std::memory_order_release);
+  while (ctrl->cpu_done_count.load(std::memory_order_acquire) < 8) _mm_pause();
 }
 
 void Engine::Impl::start_workers() {
@@ -451,10 +456,7 @@ int Engine::Impl::mtp_draft_at_pos(const float* d_hidden_prev, int next_token_id
   embed_to_device(next_token_id, d_mtp_embed_in);
   launch_mtp_draft_step(stream_main, d_mtp, d_hidden_prev, d_mtp_embed_in, d_mtp_concat, d_mtp_concat_q8, d_mtp_scratch_q8_5120, d_mtp_cur,
                         d_mtp_cur_norm, d_mtp_cur_q8, d_mtp_qz, d_mtp_kv, d_mtp_attn_out, d_mtp_attn_q8, d_mtp_mid, d_mtp_mid_q8,
-                        /*d_kv_cache_base=*/d_mtp_kv_cache,
-                        /*kv_num_pos=*/mtp_pos + 1,
-                        /*write_pos=*/mtp_pos, /*d_scratch_kv_slot=*/d_mtp_scratch_kv,
-                        /*rope_pos=*/mtp_pos, d_hidden_out);
+                        *kv, mtp_pos, d_hidden_out);
   if (!compute_argmax) {
     CUDA_CHECK(cudaStreamSynchronize(stream_main));
     return -1;
@@ -462,59 +464,10 @@ int Engine::Impl::mtp_draft_at_pos(const float* d_hidden_prev, int next_token_id
   return gpu_lm_head_argmax(d_hidden_out, d_mtp_norm_1pw);
 }
 
-void Engine::Impl::run_single_token_pass(int pos, int token_id, float* d_xt) {
-  embed_to_device(token_id, d_xt);
-  dma->batch_mode = 1;
-  int dn_idx = 0, fa_idx = 0;
-  for (int l = 0; l < N_LAYERS; ++l) {
-    const bool is_full_attn = ((l + 1) % 4 == 0);
-    if (!is_full_attn) {
-      launch_deltanet_layer(stream_main, d_deltanet_layers[l], d_xt, d_x_norm, d_x_q8, d_qkv_z_buf, d_z_buf,
-                            d_deltanet_states + (size_t)dn_idx * (48 * 128 * 128),
-                            d_deltanet_conv_history + (size_t)dn_idx * (DELTANET_QKV_DIM * (CONV_KERNEL - 1)), d_attn_out, d_attn_q8);
-      dn_idx++;
-    } else {
-      float* d_kv_layer = d_kv_cache + (size_t)fa_idx * (size_t)KV_MAX_POS * 2 * ATTN_KV_DIM;
-      launch_full_attn_layer(stream_main, d_fullattn_layers[l], d_xt, d_x_norm, d_x_q8, d_qkv_z_buf, d_z_buf, d_kv_layer, pos, d_attn_out,
-                             d_attn_q8);
-      fa_idx++;
-    }
-
-    GPUFFNWeights* w_ffn = d_ffn_layers[l];
-    const float* post_norm_w = is_full_attn ? d_fullattn_layers[l]->post_attn_layernorm : d_deltanet_layers[l]->post_attn_layernorm;
-    cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream_main>>>(d_xt, post_norm_w, d_x_norm, d_x_q8);
-
-    launch_ffn_gate_kernel(stream_main, w_ffn->w_gate_cpu, d_x_q8, d_gate_vals_3x, d_active_bitmask, options.gate_factor);
-    CUDA_CHECK(cudaMemcpyAsync(dma->x_q8[0], d_x_q8, sizeof(dma->x_q8[0]), cudaMemcpyDeviceToHost, stream_main));
-    CUDA_CHECK(cudaMemcpyAsync(dma->active_bitmask, d_active_bitmask, sizeof(dma->active_bitmask), cudaMemcpyDeviceToHost, stream_main));
-    CUDA_CHECK(cudaMemcpyAsync(dma->gate_vals[0], d_gate_vals_3x, sizeof(dma->gate_vals[0]), cudaMemcpyDeviceToHost, stream_main));
-    CUDA_CHECK(cudaStreamSynchronize(stream_main));
-
-    ctrl->cpu_done_count.store(0, std::memory_order_relaxed);
-    ctrl->cpu_start_layer.store(global_step++, std::memory_order_release);
-
-    launch_ffn_gpu_hot_kernel(stream_main, w_ffn->w_gate_gpu, w_ffn->w_up_gpu, d_x_q8, d_mid_gpu);
-    cuda_quantize_vec_to_q8K_kernel<BLOCKS_GPU_SLICE><<<1, 32, 0, stream_main>>>(d_mid_gpu, d_mid_q8);
-    cuda_matvec_q5K_kernel<BLOCKS_GPU_SLICE><<<640, 256, 0, stream_main>>>(w_ffn->w_down_gpu, d_mid_q8, d_xt, D_MODEL, true);
-
-    while (ctrl->cpu_done_count.load(std::memory_order_acquire) < 8) _mm_pause();
-    for (int c = 0; c < 8; ++c) {
-      CUDA_CHECK(cudaMemcpyAsync(d_cpu_partials + (size_t)c * D_MODEL, dma->y_cpu_partials[c][0], D_MODEL * sizeof(float),
-                                 cudaMemcpyHostToDevice, stream_main));
-    }
-    cuda_add_cpu_partials_kernel<<<20, 256, 0, stream_main>>>(d_xt, d_cpu_partials);
-    CUDA_CHECK(cudaStreamSynchronize(stream_main));
-
-    for (int w = 0; w < TOTAL_MASK_WORDS; ++w) stats.active_cold_neurons += __builtin_popcountll(dma->active_bitmask[w]);
-    stats.layer_dispatches++;
-  }
-}
-
 // Every weight matrix in VRAM (DeltaNet, FullAttn, Gate, Hot-FFN) and DDR5
 // (Cold-FFN) is read once per layer for all 3 candidate tokens.
 void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int tok_ids[N_SPEC_DRAFT]) {
   for (int t = 0; t < N_SPEC_DRAFT; ++t) embed_to_device(tok_ids[t], d_x_spec[t]);
-  dma->batch_mode = N_SPEC_DRAFT;
 
   int dn_idx = 0, fa_idx = 0;
   for (int l = 0; l < N_LAYERS; ++l) {
@@ -531,10 +484,9 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
                                    d_attn_out_spec[1], d_attn_out_spec[2], d_attn_q8_spec[0], d_attn_q8_spec[1], d_attn_q8_spec[2]);
       dn_idx++;
     } else {
-      float* d_kv_layer = d_kv_cache + (size_t)fa_idx * (size_t)KV_MAX_POS * 2 * ATTN_KV_DIM;
       launch_full_attn_layer_batch3(stream_main, d_fullattn_layers[l], d_x_spec[0], d_x_spec[1], d_x_spec[2], d_x_norm, d_x_q8_spec[0],
                                     d_x_q8_spec[1], d_x_q8_spec[2], d_qkv_spec[0], d_qkv_spec[1], d_qkv_spec[2], d_z_spec[0], d_z_spec[1],
-                                    d_z_spec[2], d_kv_layer, pos, d_attn_out_spec[0], d_attn_out_spec[1], d_attn_out_spec[2],
+                                    d_z_spec[2], *kv, fa_idx, pos, d_attn_out_spec[0], d_attn_out_spec[1], d_attn_out_spec[2],
                                     d_attn_q8_spec[0], d_attn_q8_spec[1], d_attn_q8_spec[2]);
       fa_idx++;
     }
@@ -556,6 +508,8 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
     CUDA_CHECK(cudaMemcpyAsync(dma->gate_vals, d_gate_vals_3x, sizeof(dma->gate_vals), cudaMemcpyDeviceToHost, stream_main));
     CUDA_CHECK(cudaStreamSynchronize(stream_main));
 
+    ctrl->job = CpuJob::Ffn;
+    ctrl->ffn_layer = l;
     ctrl->cpu_done_count.store(0, std::memory_order_relaxed);
     ctrl->cpu_start_layer.store(global_step++, std::memory_order_release);
 
@@ -589,8 +543,8 @@ void Engine::Impl::restore_deltanet_snapshot(int which) {
 
 PrepareResult Engine::Impl::prepare(const std::vector<int>& prompt, const PrefillProgress& progress) {
   const int n = static_cast<int>(prompt.size());
-  if (n < 2 || n > KV_MAX_POS - (N_SPEC_DRAFT - 1)) {
-    throw std::invalid_argument("prompt must hold between 2 and " + std::to_string(KV_MAX_POS - (N_SPEC_DRAFT - 1)) + " tokens, got " +
+  if (n < 2 || n > max_prompt_tokens()) {
+    throw std::invalid_argument("prompt must hold between 2 and " + std::to_string(max_prompt_tokens()) + " tokens, got " +
                                 std::to_string(n));
   }
   for (int id : prompt) {
@@ -613,13 +567,18 @@ PrepareResult Engine::Impl::prepare(const std::vector<int>& prompt, const Prefil
   PrepareResult result;
   result.reused_tokens = static_cast<int>(committed.size());
   const int total = n - 1 - result.reused_tokens;
-  for (int p = static_cast<int>(committed.size()); p < n - 1; ++p) {
-    const int token = prompt[p];
-    if (p >= 1) mtp_draft_at_pos(d_x, token, p - 1, d_mtp_hidden_chain0, /*compute_argmax=*/false);
-    run_single_token_pass(p, token, d_x);
-    committed.push_back(token);
-    anchor = prompt[p + 1];
-    ++result.prefilled_tokens;
+  std::vector<float> embeddings((size_t)prefiller->max_batch() * D_MODEL);
+  for (int p = static_cast<int>(committed.size()); p < n - 1;) {
+    const int count = std::min(prefiller->max_batch(), n - 1 - p);
+    for (int i = 0; i < count; ++i) {
+      const uint16_t* row = &embed_tokens_bf16[(size_t)prompt[p + i] * D_MODEL];
+      for (int d = 0; d < D_MODEL; ++d) embeddings[(size_t)i * D_MODEL + d] = bf16_to_fp32(row[d]);
+    }
+    prefiller->run(stream_main, embeddings.data(), count, p, p == 0 ? nullptr : d_x, d_x);
+    committed.insert(committed.end(), prompt.begin() + p, prompt.begin() + p + count);
+    p += count;
+    anchor = prompt[p];
+    result.prefilled_tokens += count;
     if (progress && !progress(result.prefilled_tokens, total)) return result;
   }
   result.completed = true;
@@ -640,7 +599,7 @@ EndReason Engine::Impl::generate(int max_new_tokens, const SamplingParams& sampl
   int emitted = 0;
   while (emitted < max_new_tokens) {
     const int cur_pos = static_cast<int>(committed.size());
-    if (cur_pos + N_SPEC_DRAFT > KV_MAX_POS) return EndReason::ContextFull;
+    if (cur_pos + N_SPEC_DRAFT > kv->max_pos()) return EndReason::ContextFull;
 
     const int draft0 = mtp_draft_at_pos(d_x, anchor, cur_pos - 1, d_mtp_hidden_chain0, /*compute_argmax=*/true);
     const int draft1 = mtp_draft_at_pos(d_mtp_hidden_chain0, draft0, cur_pos, d_mtp_hidden_chain1, /*compute_argmax=*/true);
@@ -714,12 +673,25 @@ std::unique_ptr<Engine> Engine::load(const std::string& repacked_dir, const Engi
   impl->load_weights(repacked_dir);
   impl->allocate_state();
   impl->start_workers();
+  KvConfig kv_config;
+  kv_config.max_pos = options.max_context;
+  kv_config.window = options.kv_window;
+  Engine::Impl* raw = impl.get();
+  impl->kv = std::make_unique<KvCache>(kv_config, [raw](const CpuAttnJob& job) { raw->run_cpu_attention(job); });
+  PrefillModel pm{impl->d_deltanet_layers.data(), impl->d_fullattn_layers.data(), impl->d_ffn_layers.data(), impl->d_mtp,
+                  impl->ram_cpu_neurons, impl->d_deltanet_states, impl->d_deltanet_conv_history};
+  impl->prefiller = std::make_unique<Prefiller>(pm, *impl->kv, std::min(options.prefill_batch, impl->kv->window()));
+  size_t free_b = 0, total_b = 0;
+  cudaMemGetInfo(&free_b, &total_b);
+  fprintf(stderr, "[engine] KV cache: window %d of %d positions, VRAM %.0f MiB, pinned host %.2f GiB; prefill batch %d, VRAM %.0f MiB; VRAM free %.0f MiB\n",
+          impl->kv->window(), impl->kv->max_pos(), impl->kv->device_bytes() / 1048576.0, impl->kv->host_bytes() / 1073741824.0,
+          impl->prefiller->max_batch(), impl->prefiller->device_bytes() / 1048576.0, free_b / 1048576.0);
   impl->reset_sequence();
   return std::unique_ptr<Engine>(new Engine(std::move(impl)));
 }
 
 int Engine::max_prompt_tokens() const {
-  return KV_MAX_POS - (N_SPEC_DRAFT - 1);
+  return impl_->max_prompt_tokens();
 }
 PrepareResult Engine::prepare(const std::vector<int>& prompt, const PrefillProgress& progress) {
   return impl_->prepare(prompt, progress);

@@ -1,4 +1,5 @@
 #include "../../include/qwen38_mtp_kernels.cuh"
+#include "src/kv/kv_cache.hpp"
 
 namespace qwen38 {
 
@@ -11,8 +12,7 @@ void launch_mtp_draft_step(
     float* d_qz_buf, float* d_kv_buf,
     float* d_attn_out, block_q8_K* d_attn_q8,
     float* d_mid_buf, block_q8_K* d_mid_q8,
-    float* d_kv_cache_base, int kv_num_pos, int write_pos,
-    float* d_scratch_kv_slot, int rope_pos,
+    KvCache& kv, int pos,
     float* d_mtp_hidden_out
 ) {
     // CRITICAL FIX: HF Qwen3_5 / Qwen3Next MTP concatenates [pre_fc_norm_embedding(inputs_embeds), pre_fc_norm_hidden(hidden_states)]!
@@ -41,13 +41,13 @@ void launch_mtp_draft_step(
     cuda_matvec_q5K_kernel<BLOCKS_PER_COL><<<128, 256, 0, stream>>>(
         w_mtp->attn.v_proj, d_cur_q8, d_kv_buf + ATTN_KV_DIM, ATTN_KV_DIM, false
     );
-    float* k_write = (write_pos >= 0) ? (d_kv_cache_base + (size_t)write_pos * (2 * ATTN_KV_DIM)) : d_scratch_kv_slot;
-    float* v_write = k_write + ATTN_KV_DIM;
     cuda_attn_process_q_k_kernel<<<24, 256, 0, stream>>>(
         d_qz_buf, d_kv_buf, d_kv_buf + ATTN_KV_DIM,
-        w_mtp->attn.q_norm, w_mtp->attn.k_norm, k_write, v_write, rope_pos
+        w_mtp->attn.q_norm, w_mtp->attn.k_norm, kv.ring_layer(FULL_ATTN_LAYERS), kv.ring_size(), pos, 0, 0, true
     );
-    cuda_attn_decode_kernel<<<24, 256, 0, stream>>>(d_qz_buf, d_kv_cache_base, d_attn_out, kv_num_pos);
+    float* qz[1] = { d_qz_buf };
+    float* out[1] = { d_attn_out };
+    kv.attend(stream, FULL_ATTN_LAYERS, 1, &pos, qz, out);
     cuda_quantize_vec_to_q8K_kernel<BLOCKS_ATTN_OUT><<<1, 32, 0, stream>>>(d_attn_out, d_attn_q8);
     cuda_matvec_q5K_kernel<BLOCKS_ATTN_OUT><<<640, 256, 0, stream>>>(
         w_mtp->attn.o_proj, d_attn_q8, d_cur, D_MODEL, true

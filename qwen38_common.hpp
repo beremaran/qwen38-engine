@@ -40,11 +40,8 @@ constexpr int ATTN_KV_HEADS     = 4;
 constexpr int ATTN_HEAD_DIM     = 256;
 constexpr int ROPE_DIM          = 64;    // partial_rotary_factor: 0.25 * 256 = 64
 constexpr int FULL_ATTN_LAYERS  = N_LAYERS / 4; // layers 3,7,...,63
-constexpr int KV_MAX_POS        = 8192;  // fp32 KV cache window: 136 KiB per position (16
-                                          // attention layers + the MTP head), 1.1 GiB total.
-                                          // The model's 262144-token context needs 34 GiB in
-                                          // fp32, so it needs a quantized and/or host-RAM KV
-                                          // cache plus batched prefill; see docs/server.md
+constexpr int KV_MAX_POS        = 262144; // the model's full context window
+constexpr int KV_LAYERS         = FULL_ATTN_LAYERS + 1; // 16 attention layers + the MTP head's one
 constexpr float RMS_NORM_EPS    = 1e-6f;
 constexpr float ROPE_THETA      = 10000000.0f;
 
@@ -190,38 +187,41 @@ inline void quantize_row_q8_K_5120(const float* __restrict__ x, block_q8_K* __re
 constexpr int BLOCKS_ATTN_OUT = ATTN_Q_DIM / QK_K; // 24 super-blocks
 
 // Pure CPU Spin-Sync Struct (lives in standard CPU L3 cache, never touched by PCIe DMA).
+struct KvPos;
+
+// A cold-range attention request for the CPU workers. `store` is one layer of the
+// host KV store; positions [0, cold_len) are read. q holds ntok query tensors in the
+// qz layout (head h at h*512). out receives ntok * 8 partial tensors, one per worker.
+struct CpuAttnJob {
+    const KvPos* store = nullptr;
+    const float* q = nullptr;
+    float*       out = nullptr;
+    int          ntok = 0;
+    int          cold_len = 0;
+};
+
+enum class CpuJob : int32_t { Ffn, ColdAttention };
+
 struct alignas(4096) CpuSpinControl {
     std::atomic<int32_t> cpu_start_layer{-1};
     std::atomic<int32_t> cpu_done_count{0};
     std::atomic<int32_t> shutdown_flag{0};
+    // Written by the driver before the release-store on cpu_start_layer.
+    CpuJob     job = CpuJob::Ffn;
+    int32_t    ffn_layer = 0;
+    CpuAttnJob attn;
 };
 
 // Pure DMA Data Buffer (allocated via cudaHostRegister on separate 4KB pages from SpinControl).
-// Slot dimension is always N_SPEC_DRAFT-wide; batch_mode tells the CPU
-// workers how many of the leading slots actually hold a candidate position
-// this dispatch (1 for an ordinary single-token pass, N_SPEC_DRAFT for a
-// speculative verify pass). active_bitmask is always the UNION across
-// whichever slots are in use: a neuron active for any one candidate gets
-// computed, correctly weighted, for all of them (same sparsity-approximation
-// philosophy as the existing single-token gate, just extended to a batch).
+// Slot dimension is always N_SPEC_DRAFT-wide. active_bitmask is the UNION across the
+// slots: a neuron active for any one candidate gets computed, correctly weighted, for all
+// of them (the sparsity-approximation philosophy of the gate, extended to a batch).
 struct alignas(4096) PinnedDmaData {
     alignas(64) uint64_t   active_bitmask[TOTAL_MASK_WORDS];
     alignas(64) float      gate_vals[N_SPEC_DRAFT][D_FFN_CPU_SLICE];
     alignas(64) block_q8_K x_q8[N_SPEC_DRAFT][BLOCKS_PER_COL];
     alignas(64) float      y_cpu_partials[8][N_SPEC_DRAFT][D_MODEL];
-    int32_t                batch_mode; // 1 or N_SPEC_DRAFT
 };
-
-// Defined in src/cpu/zen4_fused_ffn.cpp. Computes one core's share of the cold FFN
-// slice for the active neurons listed in active_list, accumulating into y_l1_out.
-void zen4_compute_cpu_ffn_slice(
-    const NeuronPacket_Q5K* __restrict__ packets,
-    const block_q8_K* __restrict__ x_q8,
-    const float* __restrict__ gate_vals,
-    const int* __restrict__ active_list,
-    int n_active,
-    float* __restrict__ y_l1_out
-);
 
 // N_SPEC_DRAFT-wide variant: reads each active neuron's Q5_K row from DDR5
 // once and dots it against all N_SPEC_DRAFT candidates' activations, the
@@ -239,8 +239,8 @@ void zen4_compute_cpu_ffn_slice_batch(
 
 // Defined in src/cpu/zen4_threadpool.cpp. One persistent worker per core: spins on
 // ctrl->cpu_start_layer, extracts this core's active-neuron slice from the DMA
-// bitmask, and calls zen4_compute_cpu_ffn_slice (or the batched variant, per
-// dma->batch_mode) for each step until shutdown_flag. The number of dispatches
+// bitmask, and calls zen4_compute_cpu_ffn_slice_batch (or, for a ColdAttention job,
+// cpu_attention_cold) for each step until shutdown_flag. The number of dispatches
 // is runtime-dependent (it depends on speculative accept/reject outcomes), so
 // there's no fixed step bound any more: the worker loops until shutdown_flag.
 void zen4_full_engine_worker(

@@ -1,13 +1,14 @@
-// Standalone numeric check for the Gated DeltaNet conv1d pre-pass kernel.
-// Feeds a short deterministic sequence of per-channel "raw qkv_mixed" values
-// into cuda_deltanet_conv_prep_kernel across several simulated token
+// Standalone numeric check for the Gated DeltaNet conv1d pre-pass kernel used by
+// prefill (cuda_prefill_deltanet_conv_kernel), which advances a whole batch of tokens
+// per launch. Feeds a short deterministic sequence of per-channel "raw qkv_mixed" values
+// across several launches of different batch sizes and simulated token
 // positions (so the causal conv1d ring buffer actually gets exercised across
 // timesteps, not just a single call against zero history) and compares
 // against a plain CPU implementation of the same math: 4-tap causal FIR,
 // SiLU, then L2-norm (x / sqrt(sum(x^2) + eps), no weight) on the Q and K
 // head-blocks only, V left un-normed.
 
-#include "../include/qwen38_deltanet_kernels.cuh"
+#include "../src/prefill/prefill_kernels.cuh"
 #include <cstdio>
 #include <cmath>
 #include <vector>
@@ -65,36 +66,42 @@ int main() {
 
     std::vector<float> h_hist_cpu(DELTANET_QKV_DIM * 3, 0.0f);
 
+    constexpr int kBatches[] = {1, 3, 2, 1};  // 7 tokens: more than the history depth (3), so every slot rotates, across launch boundaries
+    constexpr int kMaxBatch = 3;
     float *d_weight, *d_qkv, *d_hist;
     CUDA_CHECK(cudaMalloc(&d_weight, h_weight.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_qkv, DELTANET_QKV_DIM * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_qkv, (size_t)kMaxBatch * DELTANET_QKV_DIM * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_hist, DELTANET_QKV_DIM * 3 * sizeof(float)));
     CUDA_CHECK(cudaMemcpy(d_weight, h_weight.data(), h_weight.size() * sizeof(float), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemset(d_hist, 0, DELTANET_QKV_DIM * 3 * sizeof(float)));
 
-    constexpr int NUM_STEPS = 5; // exceeds the kernel-size-1 history depth (3), so every ring slot rotates through
     float max_abs_diff = 0.0f;
     int max_diff_step = -1, max_diff_chan = -1;
+    int step = 0;
+    for (int batch : kBatches) {
+        std::vector<std::vector<float>> h_qkv_cpu(batch, std::vector<float>(DELTANET_QKV_DIM));
+        std::vector<float> h_qkv_gpu((size_t)batch * DELTANET_QKV_DIM);
+        for (int t = 0; t < batch; ++t)
+            for (int c = 0; c < DELTANET_QKV_DIM; ++c) {
+                h_qkv_cpu[t][c] = rnd((step + t) * 100003 + c) * 2.0f;
+                h_qkv_gpu[(size_t)t * DELTANET_QKV_DIM + c] = h_qkv_cpu[t][c];
+            }
+        CUDA_CHECK(cudaMemcpy(d_qkv, h_qkv_gpu.data(), h_qkv_gpu.size() * sizeof(float), cudaMemcpyHostToDevice));
 
-    for (int step = 0; step < NUM_STEPS; ++step) {
-        std::vector<float> h_qkv_cpu(DELTANET_QKV_DIM);
-        for (int c = 0; c < DELTANET_QKV_DIM; ++c) h_qkv_cpu[c] = rnd(step * 100003 + c) * 2.0f;
-
-        std::vector<float> h_qkv_gpu = h_qkv_cpu; // same raw input goes to the GPU path
-        CUDA_CHECK(cudaMemcpy(d_qkv, h_qkv_gpu.data(), DELTANET_QKV_DIM * sizeof(float), cudaMemcpyHostToDevice));
-
-        cuda_deltanet_conv_prep_kernel<<<N_BLOCKS, 128>>>(d_weight, d_qkv, d_hist);
+        cuda_prefill_deltanet_conv_kernel<<<N_BLOCKS, 128>>>(d_weight, d_qkv, d_hist, batch);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
-        CUDA_CHECK(cudaMemcpy(h_qkv_gpu.data(), d_qkv, DELTANET_QKV_DIM * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_qkv_gpu.data(), d_qkv, h_qkv_gpu.size() * sizeof(float), cudaMemcpyDeviceToHost));
 
-        cpu_conv_prep_step(h_weight, h_qkv_cpu, h_hist_cpu);
-
-        for (int c = 0; c < DELTANET_QKV_DIM; ++c) {
-            float diff = std::fabs(h_qkv_gpu[c] - h_qkv_cpu[c]);
-            if (diff > max_abs_diff) { max_abs_diff = diff; max_diff_step = step; max_diff_chan = c; }
+        for (int t = 0; t < batch; ++t) {
+            cpu_conv_prep_step(h_weight, h_qkv_cpu[t], h_hist_cpu);
+            for (int c = 0; c < DELTANET_QKV_DIM; ++c) {
+                float diff = std::fabs(h_qkv_gpu[(size_t)t * DELTANET_QKV_DIM + c] - h_qkv_cpu[t][c]);
+                if (diff > max_abs_diff) { max_abs_diff = diff; max_diff_step = step + t; max_diff_chan = c; }
+            }
         }
-        printf("[step %d] max abs diff so far: %.3e (at step=%d chan=%d)\n", step, max_abs_diff, max_diff_step, max_diff_chan);
+        step += batch;
+        printf("[launch of %d tokens] max abs diff so far: %.3e (at token=%d chan=%d)\n", batch, max_abs_diff, max_diff_step, max_diff_chan);
     }
 
     std::vector<float> h_hist_gpu(DELTANET_QKV_DIM * 3);

@@ -18,6 +18,9 @@ Stop other programs that hold more than 2.5 GiB of VRAM first.
 | `--model-name` | `qwen3.8-27b` | Name returned by `/v1/models`. |
 | `--reasoning` | `xhigh` | Reasoning level when a request does not set one: `off`, `low`, `medium`, `xhigh`. |
 | `--gate-factor` | `0` | `0` runs every FFN neuron. `1.15` is the fast sparse mode. See "Quality". |
+| `--max-context` | `262144` | Positions the KV cache holds. Each costs 36 KiB of pinned host RAM (17 attention layers). The full window needs 9 GiB. |
+| `--kv-window` | `8192` | Newest positions kept in VRAM (about 36 KiB each). Older ones are attended on the CPU. A larger window is faster at long context and leaves less VRAM free. |
+| `--prefill-batch` | `512` | Prompt tokens per prefill pass, at most the KV window. |
 | `--repacked`, `--model-dir` | `repacked`, `model` | Weight and tokenizer directories. |
 
 ## Endpoints
@@ -58,30 +61,51 @@ The server keeps the reasoning of finished turns. It puts the reasoning back whe
 
 ## Limits
 
-| Limit | Value now | Needed |
+| Limit | Value |
+|---|---|
+| Context | 262144 tokens (`--max-context`) |
+| Prefill speed | about 900 tokens per second at short context, falling as the context grows (see "Long context") |
+| Decode speed | about 8 to 10 tokens per second (dense) |
+
+## KV cache and prefill
+
+The KV cache is quantized. Each position of each attention layer stores K and V as int8 in blocks of 32 values with an fp16 scale. That is 2176 bytes, against 8192 for fp32.
+
+| Tier | Holds | Used by |
 |---|---|---|
-| Context | 8192 tokens (`KV_MAX_POS`) | 262144 tokens |
-| Prefill speed | about 7 tokens per second (dense) | thousands |
-| Decode speed | about 8 tokens per second (dense), about 15 (sparse) | |
+| VRAM ring | The newest `--kv-window` positions of the 16 attention layers and the MTP head | GPU attention |
+| Host RAM store (pinned) | Every position. Each K/V write is copied here at once. | CPU attention over the old part, and streaming for prefill |
 
-Prefill reads one token at a time. A 10,000-token prompt takes about 25 minutes the first time. Later turns reuse the cache when the history is the same.
+Decode attends the old part (positions before `p - window + 1`) on the 8 pinned CPU workers while the GPU attends the window. A merge kernel joins the partials with the log-sum-exp rule. A context that fits in the window never uses the CPU.
 
-### Why 262144 tokens does not work yet
+Prefill runs many prompt tokens per pass on the GPU. Each pass reads every weight once.
 
-The KV cache is fp32. It costs 136 KiB per position.
+| Part | How |
+|---|---|
+| Projections and FFN | Tensor-core GEMM that dequantizes Q5_K tiles on the fly (fp16 activations, fp32 accumulation) |
+| Cold FFN weights | Streamed from host RAM through a double buffer while the previous layer computes. The FFN is always dense. |
+| DeltaNet | Batched conv and gates. The recurrence walks the tokens in order with the state in registers. |
+| Attention | Tensor-core flash attention over the ring, plus cold positions streamed in chunks of 4096 |
+| MTP head | Only its K and V are filled. Its output is not needed during prefill. |
 
-| KV format | 262144 positions | Fits in 2.3 GiB free VRAM? |
-|---|---|---|
-| fp32 | 34 GiB | no |
-| fp16 | 17 GiB | no |
-| q8 | 9 GiB | no |
+Quantized KV and fp16 activations change results a little. A near-tie token can flip against the older token-by-token path. A different `--kv-window` also changes the order of the sums in attention, so it can flip a near-tie token too (measured: a logit gap of 0.02 flipped between window 8 and the full window).
 
-The machine has 60 GiB of RAM. A full-context decode step must read all of the KV cache once.
-Over PCIe 4 this takes about 0.7 s per token for fp16. The work needed:
+## Long context
 
-1. Store the KV cache as fp16 or q8, in host RAM, with a VRAM window for recent positions.
-2. Compute attention over the host-resident part (CPU or streamed to the GPU).
-3. Prefill many tokens per pass. At 7 tokens per second, 262144 tokens take about 10 hours.
+Measured on 2026-11-09 with the defaults (`--kv-window 8192`, dense FFN). The prompt had 261,976 tokens. A codename sat at position 0 and a question about it sat at the end.
+
+| Measure | Result |
+|---|---|
+| Prefill, first 4k tokens | about 930 tokens per second |
+| Prefill, about 24k tokens | about 850 tokens per second |
+| Prefill, whole prompt | 697.9 s, 375 tokens per second on average |
+| Decode at 262k depth | 2.54 tokens per second (168 tokens in 66 s) |
+| Decode at 4k depth | about 10 tokens per second |
+| Needle at position 0 | Found. The answer was `amber-falcon-4417`. |
+
+Decode slows because the 8 CPU workers read the whole old part of the cache for each step. Prefill slows for the same reason: cold positions are streamed from host RAM in every attention layer.
+
+The measure was one run of one prompt. The speed numbers are not repeated runs.
 
 ## Quality
 
