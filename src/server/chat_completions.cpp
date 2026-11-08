@@ -60,18 +60,6 @@ Json usage_json(const GenerationResult& r) {
               {"completion_tokens_details", {{"reasoning_tokens", r.reasoning_tokens}}}};
 }
 
-const char* finish_name(FinishReason f) {
-  switch (f) {
-    case FinishReason::Length:
-      return "length";
-    case FinishReason::ToolCalls:
-      return "tool_calls";
-    case FinishReason::Stop:
-      return "stop";
-  }
-  return "stop";
-}
-
 Json tool_call_json(const chat::ToolCall& call, int index = -1) {
   Json out = {{"id", call.id}, {"type", "function"}, {"function", {{"name", call.name}, {"arguments", dump_json(call.arguments)}}}};
   if (index >= 0) out["index"] = index;

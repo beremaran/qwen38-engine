@@ -15,6 +15,26 @@ enum class EndReason {
   ContextFull,  // no room left in the KV window for another speculative step
 };
 
+// How the state a backend holds relates to a prompt, before prepare() touches it.
+struct PrefixMatch {
+  int state_tokens = 0;   // tokens the held state covers, pending token included; 0 on a fresh backend
+  int common_tokens = 0;  // leading tokens the state and the prompt share
+  bool reusable = false;  // the whole state is a prefix of the prompt, so prepare() keeps it
+  // Prompt tokens prepare() skips. The pending token is not a processed one.
+  int reused_tokens() const { return reusable ? state_tokens - 1 : 0; }
+};
+
+// Speculative decoding counters, cumulative over the backend's life. A step proposes
+// drafts and keeps the longest run the target model agrees with, plus one real token.
+struct DecodeStats {
+  long long steps = 0;
+  long long drafts_proposed = 0;
+  long long drafts_accepted = 0;
+  DecodeStats since(const DecodeStats& earlier) const {
+    return {steps - earlier.steps, drafts_proposed - earlier.drafts_proposed, drafts_accepted - earlier.drafts_accepted};
+  }
+};
+
 struct PrepareResult {
   int reused_tokens = 0;     // prompt tokens already in model state (prefix cache hit)
   int prefilled_tokens = 0;  // prompt tokens run through the model by this call
@@ -33,6 +53,11 @@ class InferenceBackend {
 
   // Longest prompt prepare() accepts.
   virtual int max_prompt_tokens() const = 0;
+
+  // Read-only preview of what prepare() would do with `prompt`.
+  virtual PrefixMatch match_prefix(const std::vector<int>& prompt) const = 0;
+
+  virtual DecodeStats decode_stats() const = 0;
 
   // Puts the model in the state "prompt consumed, last prompt token pending".
   // Reuses the previous state when it is a prefix of `prompt`; otherwise resets.

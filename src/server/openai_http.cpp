@@ -86,7 +86,8 @@ int main(int argc, char** argv) {
     const auto tokenizer = Tokenizer::load(model_dir + "/tokenizer.json");
     const auto engine = Engine::load(repacked, engine_options);
     config.context_tokens = engine->max_prompt_tokens();
-    server::Generator generator(*engine, *tokenizer);
+    server::ServerLog log;
+    server::Generator generator(*engine, *tokenizer, log);
 
     httplib::Server http;
     http.set_payload_max_length(256u * 1024 * 1024);

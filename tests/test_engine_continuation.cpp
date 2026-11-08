@@ -53,14 +53,28 @@ int main() {
   const std::vector<int> prompt = tok->encode("The capital of France is");
   constexpr int kN = 12;
 
+  {
+    const PrefixMatch fresh = engine->match_prefix(prompt);
+    CHECK_MSG(fresh.state_tokens == 0 && fresh.common_tokens == 0 && !fresh.reusable, "a fresh engine holds no state");
+  }
+
   // Baseline: one uninterrupted run.
   CHECK(engine->prepare(prompt, {}).completed);
   const std::vector<int> base = generate_all(*engine, kN);
   CHECK(base.size() == kN);
+  {
+    const DecodeStats d = engine->decode_stats();
+    CHECK_MSG(d.steps > 0 && d.steps <= kN && d.drafts_proposed == 2 * d.steps && d.drafts_accepted >= 0 &&
+                  d.drafts_accepted <= d.drafts_proposed,
+              "implausible decode stats: steps " << d.steps << " proposed " << d.drafts_proposed << " accepted " << d.drafts_accepted);
+  }
 
   // A different prompt cannot reuse state; coming back must match the baseline exactly.
   {
-    const PrepareResult other = engine->prepare(tok->encode("Water boils at a temperature of"), {});
+    const std::vector<int> other_prompt = tok->encode("Water boils at a temperature of");
+    const PrefixMatch miss = engine->match_prefix(other_prompt);
+    CHECK_MSG(!miss.reusable && miss.state_tokens > 0 && miss.common_tokens < miss.state_tokens, "unrelated prompt must be a miss");
+    const PrepareResult other = engine->prepare(other_prompt, {});
     CHECK(other.reused_tokens == 0);
     generate_all(*engine, 4);
     const PrepareResult back = engine->prepare(prompt, {});
@@ -78,7 +92,11 @@ int main() {
     });
     CHECK(first == slice(base, 0, 5));
 
-    const PrepareResult cont = engine->prepare(concat(prompt, first), {});
+    const std::vector<int> continued = concat(prompt, first);
+    const PrefixMatch hit = engine->match_prefix(continued);
+    CHECK_MSG(hit.reusable && hit.common_tokens == hit.state_tokens, "continuation must be a full match");
+    const PrepareResult cont = engine->prepare(continued, {});
+    CHECK(hit.reused_tokens() == cont.reused_tokens);
     CHECK(cont.completed);
     CHECK_MSG(cont.prefilled_tokens == 0, "stop token should stay pending, not be re-fed: prefilled " << cont.prefilled_tokens);
     CHECK(cont.reused_tokens == static_cast<int>(prompt.size() + first.size()) - 1);

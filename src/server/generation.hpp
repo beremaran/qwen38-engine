@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -8,6 +9,7 @@
 #include "src/chat/output_parser.hpp"
 #include "src/engine/backend.hpp"
 #include "src/server/api.hpp"
+#include "src/server/request_log.hpp"
 #include "src/tokenizer/tokenizer.hpp"
 
 namespace qwen38::server {
@@ -21,7 +23,8 @@ class ReasoningMemory {
   explicit ReasoningMemory(size_t capacity = 4096) : capacity_(capacity) {}
   void remember(const std::string& content, const std::vector<chat::ToolCall>& calls, const std::string& reasoning);
   // Fills empty reasoning on assistant messages whose turn was remembered.
-  void restore(chat::Conversation& conversation) const;
+  // Returns how many messages it filled.
+  int restore(chat::Conversation& conversation) const;
 
  private:
   static uint64_t key(const std::string& content, const std::vector<chat::ToolCall>& calls);
@@ -38,27 +41,34 @@ using ProgressCallback = std::function<bool(int done, int total)>;
 struct PromptPlan {
   GenerationRequest request;
   std::vector<int> prompt_ids;
+  RequestLog log;
 };
 
 class Generator {
  public:
-  Generator(InferenceBackend& backend, const Tokenizer& tokenizer) : backend_(backend), tokenizer_(tokenizer) {}
+  Generator(InferenceBackend& backend, const Tokenizer& tokenizer, ServerLog& log) : backend_(backend), tokenizer_(tokenizer), log_(log) {}
+
+  ServerLog& log() { return log_; }
 
   // Renders and tokenizes the prompt. Throws ApiError for requests that cannot
   // run (template rule broken, prompt too long), so a streaming caller can still
   // answer with a plain error status.
-  PromptPlan plan(GenerationRequest request);
+  PromptPlan plan(GenerationRequest request, RequestLog log);
 
-  // Generates. Serializes callers: the backend holds one conversation state.
+  // Generates and logs the request's stages. Serializes callers: the backend holds one conversation state.
   GenerationResult run(const PromptPlan& plan, const EventCallback& on_event, const ProgressCallback& on_progress);
 
   int max_prompt_tokens() const { return backend_.max_prompt_tokens(); }
 
  private:
+  GenerationResult run_locked(const PromptPlan& plan, const EventCallback& on_event, const ProgressCallback& on_progress);
+
   std::mutex memory_mutex_;
   std::mutex mutex_;
   InferenceBackend& backend_;
   const Tokenizer& tokenizer_;
+  ServerLog& log_;
+  std::atomic<uint64_t> running_id_{0};  // the request that holds mutex_; a hint for the queued line
   ReasoningMemory memory_;
 };
 

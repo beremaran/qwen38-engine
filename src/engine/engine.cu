@@ -221,6 +221,8 @@ struct Engine::Impl {
   void run_cpu_attention(const CpuAttnJob& job);
   int max_prompt_tokens() const { return kv->max_pos() - (N_SPEC_DRAFT - 1); }
 
+  PrefixMatch match_prefix(const std::vector<int>& prompt) const;
+  DecodeStats decode_stats() const { return {stats.steps, stats.steps * (N_SPEC_DRAFT - 1), stats.drafts_accepted}; }
   PrepareResult prepare(const std::vector<int>& prompt, const PrefillProgress& progress);
   EndReason generate(int max_new_tokens, const SamplingParams& sampling, const TokenSink& sink);
 };
@@ -541,6 +543,21 @@ void Engine::Impl::restore_deltanet_snapshot(int which) {
   CUDA_CHECK(cudaStreamSynchronize(stream_main));
 }
 
+// The held state is committed + anchor.
+PrefixMatch Engine::Impl::match_prefix(const std::vector<int>& prompt) const {
+  PrefixMatch match;
+  if (!has_anchor) return match;
+  match.state_tokens = static_cast<int>(committed.size()) + 1;
+  const size_t limit = std::min(committed.size(), prompt.size());
+  const size_t common = std::mismatch(committed.begin(), committed.begin() + limit, prompt.begin()).first - committed.begin();
+  match.common_tokens = static_cast<int>(common);
+  if (common == committed.size() && committed.size() < prompt.size() && prompt[committed.size()] == anchor) {
+    match.common_tokens = match.state_tokens;
+    match.reusable = true;
+  }
+  return match;
+}
+
 PrepareResult Engine::Impl::prepare(const std::vector<int>& prompt, const PrefillProgress& progress) {
   const int n = static_cast<int>(prompt.size());
   if (n < 2 || n > max_prompt_tokens()) {
@@ -551,14 +568,8 @@ PrepareResult Engine::Impl::prepare(const std::vector<int>& prompt, const Prefil
     if (id < 0 || id >= VOCAB_SIZE) throw std::invalid_argument("token id out of range: " + std::to_string(id));
   }
 
-  // The current state is reusable only when committed + anchor is a prefix of
-  // the prompt. DeltaNet state cannot be rewound, so any other case resets.
-  bool reuse = false;
-  if (has_anchor) {
-    const size_t m = committed.size() + 1;
-    reuse = m <= prompt.size() && std::equal(committed.begin(), committed.end(), prompt.begin()) && prompt[m - 1] == anchor;
-  }
-  if (!reuse) {
+  // DeltaNet state cannot be rewound, so any state that is not a prefix of the prompt resets.
+  if (!match_prefix(prompt).reusable) {
     reset_sequence();
     has_anchor = true;
     anchor = prompt[0];
@@ -692,6 +703,12 @@ std::unique_ptr<Engine> Engine::load(const std::string& repacked_dir, const Engi
 
 int Engine::max_prompt_tokens() const {
   return impl_->max_prompt_tokens();
+}
+DecodeStats Engine::decode_stats() const {
+  return impl_->decode_stats();
+}
+PrefixMatch Engine::match_prefix(const std::vector<int>& prompt) const {
+  return impl_->match_prefix(prompt);
 }
 PrepareResult Engine::prepare(const std::vector<int>& prompt, const PrefillProgress& progress) {
   return impl_->prepare(prompt, progress);

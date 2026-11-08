@@ -44,6 +44,8 @@ class Engine final : public InferenceBackend {
   ~Engine() override;
 
   int max_prompt_tokens() const override;
+  DecodeStats decode_stats() const override;
+  PrefixMatch match_prefix(const std::vector<int>& prompt) const override;
   PrepareResult prepare(const std::vector<int>& prompt, const PrefillProgress& progress) override;
   EndReason generate(int max_new_tokens, const SamplingParams& sampling, const TokenSink& sink) override;
 

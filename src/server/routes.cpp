@@ -26,10 +26,15 @@ void send_error(httplib::Response& res, const ApiError& e) {
   res.set_content(dump_json(e.body()), "application/json");
 }
 
-bool parse_body(const httplib::Request& req, httplib::Response& res, Json& body) {
+void reject(httplib::Response& res, const RequestLog& log, const ApiError& e) {
+  log.note(Stage::Rejected, strf("HTTP %d %s: %s", e.status(), e.code().c_str(), e.what()));
+  send_error(res, e);
+}
+
+bool parse_body(const httplib::Request& req, httplib::Response& res, const RequestLog& log, Json& body) {
   body = Json::parse(req.body, nullptr, /*allow_exceptions=*/false);
   if (body.is_discarded()) {
-    send_error(res, ApiError(400, "invalid_json", "request body is not valid JSON"));
+    reject(res, log, ApiError(400, "invalid_json", "request body is not valid JSON"));
     return false;
   }
   return true;
@@ -50,9 +55,9 @@ ProgressCallback prefill_keepalive(httplib::DataSink& sink) {
 
 // Shared by both endpoints. `Encoder` supplies open/event/close for the stream.
 template <typename MakeEncoder, typename BuildResponse>
-void serve_generation(const httplib::Request& req, httplib::Response& res, Generator& generator, GenerationRequest parsed,
-                      MakeEncoder make_encoder, BuildResponse build_response) {
-  auto plan = std::make_shared<PromptPlan>(generator.plan(std::move(parsed)));
+void serve_generation(const httplib::Request& req, httplib::Response& res, Generator& generator, const RequestLog& log,
+                      GenerationRequest parsed, MakeEncoder make_encoder, BuildResponse build_response) {
+  auto plan = std::make_shared<PromptPlan>(generator.plan(std::move(parsed), log));
 
   if (!plan->request.stream) {
     const GenerationResult result = generator.run(*plan, nullptr, [&](int, int) { return !req.is_connection_closed(); });
@@ -100,37 +105,41 @@ void register_routes(httplib::Server& server, Generator& generator, const Server
   });
 
   server.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
+    const RequestLog log = generator.log().begin();
+    log.note(Stage::Received, strf("POST /v1/chat/completions, %zu body bytes", req.body.size()));
     try {
       Json body;
-      if (!parse_body(req, res, body)) return;
+      if (!parse_body(req, res, log, body)) return;
       GenerationRequest parsed = parse_chat_completions(body, config.default_reasoning);
       const std::string id = random_hex("chatcmpl-");
       const int64_t created = std::time(nullptr);
       const bool usage = parsed.include_usage;
       serve_generation(
-          req, res, generator, std::move(parsed),
+          req, res, generator, log, std::move(parsed),
           [=, &config]() {
             return std::make_unique<ChatEncoderAdapter>(ChatEncoderAdapter{ChatStreamEncoder(id, created, config.model_name, usage)});
           },
           [&](const GenerationResult& r) { return chat_completion_response(r, id, created, config.model_name); });
     } catch (const ApiError& e) {
-      send_error(res, e);
+      reject(res, log, e);
     }
   });
 
   server.Post("/v1/responses", [&](const httplib::Request& req, httplib::Response& res) {
+    const RequestLog log = generator.log().begin();
+    log.note(Stage::Received, strf("POST /v1/responses, %zu body bytes", req.body.size()));
     try {
       Json body;
-      if (!parse_body(req, res, body)) return;
+      if (!parse_body(req, res, log, body)) return;
       GenerationRequest parsed = parse_responses(body, config.default_reasoning);
       const std::string id = random_hex("resp_");
       const int64_t created = std::time(nullptr);
       serve_generation(
-          req, res, generator, std::move(parsed),
+          req, res, generator, log, std::move(parsed),
           [=, &config]() { return std::make_unique<ResponsesEncoder>(body, config.model_name, id, created); },
           [&](const GenerationResult& r) { return ResponsesEncoder::build(body, config.model_name, id, created, r); });
     } catch (const ApiError& e) {
-      send_error(res, e);
+      reject(res, log, e);
     }
   });
 

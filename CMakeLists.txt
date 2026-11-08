@@ -111,6 +111,7 @@ target_link_libraries(qwen38_httplib PUBLIC Threads::Threads)
 
 add_library(qwen38_server_lib STATIC
   src/server/generation.cpp
+  src/server/request_log.cpp
   src/server/request_options.cpp
   src/server/wire.cpp
   src/server/chat_completions.cpp

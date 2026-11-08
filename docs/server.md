@@ -5,9 +5,11 @@
 ## Run
 
 ```
-cmake --build build -j
+make server
 ./bin/qwen38_server --port 8338
 ```
+
+`make` builds everything, `make test` builds and runs the tests, and `make run ARGS="--kv-window 16384"` builds and starts the server.
 
 Start it from the repository root. It reads `./model/tokenizer.json` and `./repacked/*`.
 Stop other programs that hold more than 2.5 GiB of VRAM first.
@@ -33,6 +35,36 @@ Stop other programs that hold more than 2.5 GiB of VRAM first.
 | `POST /v1/responses` | Streaming and non-streaming. `instructions`, `input` items (`message`, `reasoning`, `function_call`, `function_call_output`), function tools, `reasoning.effort`. `previous_response_id` is not supported: send the full input. |
 
 The server answers one request at a time. Other requests wait.
+
+## Log
+
+The server writes one line for each stage change of a request to stderr. All lines of a request have the same `req#N`.
+
+```
+00:51:49.149 req#6 received  POST /v1/chat/completions, 211 body bytes
+00:51:49.149 req#6 tokenized 68 prompt tokens in 0 ms | 3 messages, 0 tools, reasoning low, streaming, max output 80, restored reasoning on 0 turns
+00:51:49.149 req#6 cache     MISS earlier state held 44 tokens but only the first 1 match this prompt, prefilling all 67
+00:51:49.379 req#6 prefill   done: 67 tokens in 0.2 s, 290.7 tok/s
+00:51:49.621 req#6 decode    first token after 0.5 s in the request
+00:51:54.813 req#6 decode    59 tokens so far (59 thinking), 11.2 tok/s
+00:51:56.308 req#6 done      stop | prompt 68 (cached 0) | output 78 (thinking 73) | prefill 290.7 tok/s | decode 11.3 tok/s | total 7.2 s
+```
+
+| Stage | Meaning |
+|---|---|
+| `received` | The request arrived. |
+| `tokenized` | The prompt is ready. Shows the token count and the request shape. `restored reasoning` counts the turns that got their thinking back from the server memory. |
+| `queued` | Another request holds the engine. Shows which one, and how long this request waited. |
+| `cache` | `HIT`: the engine keeps the earlier state and reads only the new tokens. `MISS`: the earlier state is not a prefix of the prompt, so the engine reads all tokens again. The line shows how many leading tokens still matched. `COLD`: the engine has no earlier state. |
+| `prefill` | A progress line every 5 s (tokens done, speed since the last line, time left). Then one `done` line with the average speed. |
+| `decode` | The first token, then a progress line every 5 s with the speed since the last line. Each line also shows `tokens/step` and the share of drafts the model accepted (MTP speculation). More accepted drafts mean faster decode. |
+| `done` | The result and the average speeds. |
+| `cancelled` | The client left. Shows the stage and the time. |
+| `rejected` | The request got an HTTP 4xx error before generation. |
+| `failed` | The engine threw an error. |
+
+A `MISS` with a small match count means the prompt changed near the start (for example the system prompt or the reasoning level).
+A match count near the held-token count means only the end changed.
 
 ## Reasoning and sampling
 

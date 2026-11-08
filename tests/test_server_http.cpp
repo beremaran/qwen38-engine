@@ -1,6 +1,8 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <future>
+#include <mutex>
 #include <thread>
 
 #include "src/chat/text.hpp"
@@ -18,6 +20,13 @@ const int kImEnd = 248046;
 struct Fixture {
   std::unique_ptr<Tokenizer> tok = Tokenizer::load("model/tokenizer.json");
   qwen38_test::ScriptedBackend backend;
+  std::mutex log_mutex;
+  std::vector<std::string> log_lines;
+  server::ServerLog log{[this](const std::string& line) {
+                          std::lock_guard<std::mutex> lock(log_mutex);
+                          log_lines.push_back(line);
+                        },
+                        std::chrono::milliseconds(0)};
   std::unique_ptr<server::Generator> generator;
   server::ServerConfig config;
   httplib::Server http;
@@ -26,7 +35,7 @@ struct Fixture {
 
   Fixture() {
     config.context_tokens = backend.max_prompt_limit;
-    generator = std::make_unique<server::Generator>(backend, *tok);
+    generator = std::make_unique<server::Generator>(backend, *tok, log);
     server::register_routes(http, *generator, config);
     port = http.bind_to_any_port("127.0.0.1");
     thread = std::thread([this] { http.listen_after_bind(); });
@@ -52,6 +61,21 @@ struct Fixture {
   httplib::Result post_raw(const std::string& path, const std::string& body) {
     httplib::Client c("127.0.0.1", port);
     return c.Post(path, body, "application/json");
+  }
+  // True when one line carries the stage word and every fragment.
+  bool log_has(const std::string& stage, const std::vector<std::string>& fragments) {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    for (const std::string& line : log_lines) {
+      if (line.find(" " + stage + " ") == std::string::npos) continue;
+      bool all = true;
+      for (const std::string& f : fragments) all = all && line.find(f) != std::string::npos;
+      if (all) return true;
+    }
+    return false;
+  }
+  void clear_log() {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    log_lines.clear();
   }
   std::string last_prompt_text() const {
     std::string out;
@@ -511,13 +535,137 @@ int main() {
     server::GenerationRequest req;
     req.conversation.messages.push_back({chat::Role::User, "hi", "", {}});
     int seen = 0;
-    const auto plan = gen.plan(req);
+    const auto plan = gen.plan(req, f.log.begin());
     const auto before = f.backend.tokens_delivered;
     const auto result = gen.run(plan, [&](const server::StreamEvent&) { return ++seen < 3; }, nullptr);
     CHECK(result.cancelled);
     CHECK_MSG(f.backend.tokens_delivered - before < 40, "generation kept going after cancel");
+    CHECK_MSG(f.log_has("cancelled", {"during decode"}), "a client that left mid-decode is not logged");
     f.say("a\n</think>\n\nb");
     CHECK(f.post("/v1/chat/completions", chat_request("again"))->status == 200);
+  }
+
+  // A request logs its stages in order under one id, with the numbers an operator needs.
+  {
+    f.clear_log();
+    f.say("hmm\n</think>\n\nfine");
+    CHECK(f.post("/v1/chat/completions", chat_request("hello"))->status == 200);
+    std::lock_guard<std::mutex> lock(f.log_mutex);
+    const std::vector<std::string> order = {" received ", " tokenized ", " cache ", " decode ", " done "};
+    size_t at = 0;
+    for (const std::string& stage : order) {
+      while (at < f.log_lines.size() && f.log_lines[at].find(stage) == std::string::npos) ++at;
+      CHECK_MSG(at < f.log_lines.size(), "stage missing or out of order: " << stage);
+      ++at;
+    }
+    const std::string id = f.log_lines.empty() ? "" : f.log_lines.front().substr(f.log_lines.front().find("req#"), 6);
+    for (const std::string& line : f.log_lines) {
+      CHECK_MSG(line.find(id) != std::string::npos, "line without the request id: " << line);
+      CHECK_MSG(line.find("inf ") == std::string::npos && line.find("nan") == std::string::npos, "unmeasurable rate leaked: " << line);
+    }
+    CHECK(!f.log_lines.empty() && f.log_lines.back().find("prompt ") != std::string::npos &&
+          f.log_lines.back().find("output ") != std::string::npos && f.log_lines.back().find("decode ") != std::string::npos);
+  }
+
+  // Draft acceptance shows up in progress and summary lines, and a backend without steps prints none.
+  {
+    f.clear_log();
+    f.backend.per_generate_stats = {10, 20, 5};
+    f.say("hmm\n</think>\n\nfine");
+    CHECK(f.post("/v1/chat/completions", chat_request("hello"))->status == 200);
+    f.backend.per_generate_stats = {};
+    CHECK_MSG(f.log_has("done", {"1.50 tokens/step", "drafts accepted 25%"}), "summary lacks draft acceptance");
+    CHECK_MSG(f.log_has("decode", {"tokens so far", "tokens/step"}), "progress line lacks draft acceptance");
+
+    f.clear_log();
+    f.say("a\n</think>\n\nb");
+    CHECK(f.post("/v1/chat/completions", chat_request("hello"))->status == 200);
+    CHECK_MSG(!f.log_has("done", {"tokens/step"}), "no steps ran, so no acceptance should print");
+  }
+
+  // The cache line says why a prompt missed, and a cold start is not called a miss.
+  {
+    f.backend.reused_tokens = 5;
+    f.say("a\n</think>\n\nb");
+    CHECK(f.post("/v1/chat/completions", chat_request("hello"))->status == 200);
+    CHECK(f.log_has("cache", {"HIT", "reusing 5 of"}));
+    f.backend.reused_tokens = 0;
+
+    f.backend.state_tokens = 100;
+    f.backend.common_tokens = 12;
+    f.say("a\n</think>\n\nb");
+    CHECK(f.post("/v1/chat/completions", chat_request("hello"))->status == 200);
+    CHECK(f.log_has("cache", {"MISS", "held 100 tokens", "first 12 match"}));
+    f.backend.state_tokens = 0;
+    f.backend.common_tokens = 0;
+
+    f.say("a\n</think>\n\nb");
+    CHECK(f.post("/v1/chat/completions", chat_request("hello"))->status == 200);
+    CHECK(f.log_has("cache", {"COLD"}));
+  }
+
+  // Rejected requests are logged with the status, so a 400 is not silent.
+  {
+    f.clear_log();
+    CHECK(f.post_raw("/v1/chat/completions", "{nope")->status == 400);
+    CHECK(f.log_has("rejected", {"HTTP 400", "invalid_json"}));
+    f.backend.max_prompt_limit = 10;
+    CHECK(f.post("/v1/chat/completions", chat_request("hello"))->status == 400);
+    f.backend.max_prompt_limit = 100000;
+    CHECK(f.log_has("rejected", {"HTTP 400", "context_length_exceeded"}));
+  }
+
+  // A client that leaves during prefill, and a backend that throws, both leave a line behind.
+  {
+    server::Generator& gen = *f.generator;
+    server::GenerationRequest req;
+    req.conversation.messages.push_back({chat::Role::User, "hi", "", {}});
+    f.clear_log();
+    const auto plan = gen.plan(req, f.log.begin());
+    const auto left = gen.run(plan, nullptr, [](int, int) { return false; });
+    CHECK(left.cancelled);
+    CHECK(f.log_has("cancelled", {"during prefill"}));
+
+    f.backend.on_generate = [] { throw std::runtime_error("boom"); };
+    bool threw = false;
+    try {
+      gen.run(gen.plan(req, f.log.begin()), nullptr, nullptr);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    f.backend.on_generate = nullptr;
+    CHECK(threw);
+    CHECK(f.log_has("failed", {"boom"}));
+    f.say("a\n</think>\n\nb");
+    CHECK_MSG(f.post("/v1/chat/completions", chat_request("after the failure"))->status == 200, "engine lock leaked by a failed request");
+  }
+
+  // A second request says it is queued behind the first and then that it got the engine.
+  {
+    server::Generator& gen = *f.generator;
+    server::GenerationRequest req;
+    req.conversation.messages.push_back({chat::Role::User, "hi", "", {}});
+    f.clear_log();
+    std::promise<void> release;
+    std::shared_future<void> gate = release.get_future().share();
+    std::atomic<int> in_generate{0};
+    f.backend.on_generate = [&] {
+      if (in_generate.fetch_add(1) == 0) gate.wait();
+    };
+    const auto first_plan = gen.plan(req, f.log.begin());
+    const auto second_plan = gen.plan(req, f.log.begin());
+    std::thread first([&] { gen.run(first_plan, nullptr, nullptr); });
+    while (in_generate.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    std::thread second([&] { gen.run(second_plan, nullptr, nullptr); });
+    const std::string blocker = "waiting for req#" + std::to_string(first_plan.log.id());
+    for (int i = 0; i < 1000 && !f.log_has("queued", {blocker}); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK_MSG(f.log_has("queued", {blocker}), "the waiting request did not say who it waits for");
+    CHECK_MSG(!f.log_has("queued", {"engine is free"}), "the queued request ran while the engine was busy");
+    release.set_value();
+    first.join();
+    second.join();
+    f.backend.on_generate = nullptr;
+    CHECK(f.log_has("queued", {"engine is free"}));
   }
   return qwen38_test::finish();
 }
