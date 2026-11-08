@@ -1,7 +1,7 @@
 // OpenAI-compatible HTTP server for the Qwen3.8-27B engine.
 //   qwen38_server [--repacked DIR] [--model-dir DIR] [--host H] [--port P]
 //                 [--model-name NAME] [--reasoning off|low|medium|xhigh] [--gate-factor F]
-//                 [--max-context N] [--kv-window N] [--prefill-batch N]
+//                 [--max-context N] [--kv-window N] [--prefill-batch N] [--no-mtp]
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -24,7 +24,7 @@ void on_signal(int) {
                "%s\nusage: qwen38_server [--repacked DIR] [--model-dir DIR] [--host H] [--port P] [--model-name NAME]\n"
                "                     [--reasoning off|low|medium|xhigh] [--gate-factor F]   (F=0 runs every FFN neuron; 1.15 is the fast "
                "sparse mode)\n"
-               "                     [--max-context N] [--kv-window N] [--prefill-batch N]\n",
+               "                     [--max-context N] [--kv-window N] [--prefill-batch N] [--no-mtp]\n",
                complaint);
   std::exit(2);
 }
@@ -65,6 +65,8 @@ int main(int argc, char** argv) {
       engine_options.kv_window = std::atoi(value().c_str());
     else if (arg == "--prefill-batch")
       engine_options.prefill_batch = std::atoi(value().c_str());
+    else if (arg == "--no-mtp")
+      engine_options.mtp = false;
     else if (arg == "--reasoning") {
       const std::string v = value();
       if (v == "off")

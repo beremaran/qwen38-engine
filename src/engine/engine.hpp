@@ -32,6 +32,9 @@ struct EngineOptions {
   // Prompt tokens per prefill pass; clamped to the KV window. Each pass reads every
   // weight once, so larger batches prefill faster until compute bound.
   int prefill_batch = 512;
+  // MTP speculation: draft two extra tokens per step and keep the ones the model
+  // confirms. Off, every step commits exactly one token and no draft is computed.
+  bool mtp = true;
 };
 
 // The real engine: 64-layer hybrid GPU+CPU decode with MTP speculation.

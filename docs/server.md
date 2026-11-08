@@ -22,6 +22,7 @@ Stop other programs that hold more than 2.5 GiB of VRAM first.
 | `--gate-factor` | `0` | `0` runs every FFN neuron. `1.15` is the fast sparse mode. See "Quality". |
 | `--max-context` | `262144` | Positions the KV cache holds. Each costs 36 KiB of pinned host RAM (17 attention layers). The full window needs 9 GiB. |
 | `--kv-window` | `8192` | Newest positions kept in VRAM (about 36 KiB each). Older ones are attended on the CPU. A larger window is faster at long context and leaves less VRAM free. |
+| `--no-mtp` | off | Turn MTP speculation off. Every step commits one token. Decode is about half as fast: 3.5 tok/s against 7.0 tok/s in one measured run of 150 tokens (dense FFN, 22-token prompt). |
 | `--prefill-batch` | `512` | Prompt tokens per prefill pass, at most the KV window. |
 | `--repacked`, `--model-dir` | `repacked`, `model` | Weight and tokenizer directories. |
 

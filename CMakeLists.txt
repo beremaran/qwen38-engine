@@ -146,6 +146,7 @@ target_link_libraries(qwen38_full_bench PRIVATE qwen38_engine qwen38_tokenizer)
 
 qwen38_add_test(test_engine_continuation qwen38_engine qwen38_tokenizer)
 qwen38_add_test(test_engine_kv_tiering qwen38_engine qwen38_tokenizer)
+qwen38_add_test(test_engine_no_mtp qwen38_engine qwen38_tokenizer)
 qwen38_add_test(test_engine_prefill qwen38_engine qwen38_tokenizer)
 
 add_executable(qwen38_server src/server/openai_http.cpp)

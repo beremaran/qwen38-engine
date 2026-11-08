@@ -222,7 +222,7 @@ struct Engine::Impl {
   int max_prompt_tokens() const { return kv->max_pos() - (N_SPEC_DRAFT - 1); }
 
   PrefixMatch match_prefix(const std::vector<int>& prompt) const;
-  DecodeStats decode_stats() const { return {stats.steps, stats.steps * (N_SPEC_DRAFT - 1), stats.drafts_accepted}; }
+  DecodeStats decode_stats() const { return {stats.steps, options.mtp ? stats.steps * (N_SPEC_DRAFT - 1) : 0, stats.drafts_accepted}; }
   PrepareResult prepare(const std::vector<int>& prompt, const PrefillProgress& progress);
   EndReason generate(int max_new_tokens, const SamplingParams& sampling, const TokenSink& sink);
 };
@@ -612,8 +612,13 @@ EndReason Engine::Impl::generate(int max_new_tokens, const SamplingParams& sampl
     const int cur_pos = static_cast<int>(committed.size());
     if (cur_pos + N_SPEC_DRAFT > kv->max_pos()) return EndReason::ContextFull;
 
-    const int draft0 = mtp_draft_at_pos(d_x, anchor, cur_pos - 1, d_mtp_hidden_chain0, /*compute_argmax=*/true);
-    const int draft1 = mtp_draft_at_pos(d_mtp_hidden_chain0, draft0, cur_pos, d_mtp_hidden_chain1, /*compute_argmax=*/true);
+    // Without MTP the two trailing batch slots carry the anchor as filler. They are
+    // never verified, and the snapshot restore below discards their model state.
+    int draft0 = anchor, draft1 = anchor;
+    if (options.mtp) {
+      draft0 = mtp_draft_at_pos(d_x, anchor, cur_pos - 1, d_mtp_hidden_chain0, /*compute_argmax=*/true);
+      draft1 = mtp_draft_at_pos(d_mtp_hidden_chain0, draft0, cur_pos, d_mtp_hidden_chain1, /*compute_argmax=*/true);
+    }
 
     const int pos3[N_SPEC_DRAFT] = {cur_pos, cur_pos + 1, cur_pos + 2};
     const int fed[N_SPEC_DRAFT] = {anchor, draft0, draft1};
@@ -631,7 +636,7 @@ EndReason Engine::Impl::generate(int max_new_tokens, const SamplingParams& sampl
       if (sampling.repetition_penalty != 1.0f) history.all.insert(real_next[slot]);
     };
     sample_at(0);
-    if (real_next[0] == draft0) {
+    if (options.mtp && real_next[0] == draft0) {
       verified = 1;
       sample_at(1);
       if (real_next[1] == draft1) {
