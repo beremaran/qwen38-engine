@@ -54,6 +54,9 @@ target_link_libraries(verify_layer0 PRIVATE qwen38_arch_flags OpenMP::OpenMP_CXX
 add_executable(check_attn_decode tools/check_attn_decode.cu)
 target_link_libraries(check_attn_decode PRIVATE qwen38_arch_flags)
 
+add_executable(repack_head_and_mtp tools/repack_head_and_mtp.cpp)
+target_link_libraries(repack_head_and_mtp PRIVATE qwen38_arch_flags OpenMP::OpenMP_CXX)
+
 # --- milestone 7 (the real engine): driver + CPU workers + GPU kernels ---
 add_executable(qwen38_full_bench
   qwen38_full_64layer_bench.cu

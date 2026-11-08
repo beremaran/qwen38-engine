@@ -101,6 +101,36 @@ struct GPUFFNWeights {
     block_q5_K w_up_gpu[D_FFN_GPU_SLICE * BLOCKS_PER_COL];       // [4096, 5120]  Q5_K (Top 4,096 Hot Neurons)
     block_q5_K w_down_gpu[D_MODEL * BLOCKS_GPU_SLICE];           // [5120, 4096]  Q5_K (Row-major for fast GPU dot!)
 };
+
+// lm_head and the native multi-token-prediction (MTP) draft head. Both are
+// CPU-resident, not GPU VRAM: lm_head is one big one-shot matvec per step
+// (same shape of work as a cold FFN neuron row, just VOCAB_SIZE of them),
+// and the MTP head only runs on a handful of draft tokens per step, so
+// neither earns a place in the tightly-budgeted GPU weight set.
+constexpr int VOCAB_SIZE        = 248320;
+constexpr int MTP_FC_IN_DIM     = 2 * D_MODEL;            // concat(prev_hidden, next_token_embedding)
+constexpr int BLOCKS_MTP_FC_IN  = MTP_FC_IN_DIM / QK_K;    // 40 blocks
+
+// The MTP draft layer's MLP is a plain dense FFN (no hot/cold GPU/CPU split
+// like the main model's GPUFFNWeights): it only ever runs on a few draft
+// tokens per step, so the split's complexity buys nothing here.
+struct MTPDenseFFNWeights {
+    block_q5_K gate_proj[D_FFN * BLOCKS_PER_COL];                // [17408, 5120] Q5_K
+    block_q5_K up_proj[D_FFN * BLOCKS_PER_COL];                  // [17408, 5120] Q5_K
+    block_q5_K down_proj[D_MODEL * (D_FFN / QK_K)];               // [5120, 17408] Q5_K
+};
+
+// mtp.layers.0's self-attention sub-block is dimensionally identical to a
+// main-model full-attention layer (same ATTN_QZ_DIM/ATTN_KV_DIM/ATTN_Q_DIM),
+// so it reuses GPUFullAttnWeights directly instead of a near-duplicate type.
+struct MTPHeadWeights {
+    float          norm_weight[D_MODEL];               // mtp.norm.weight
+    float          pre_fc_norm_embedding[D_MODEL];     // mtp.pre_fc_norm_embedding.weight
+    float          pre_fc_norm_hidden[D_MODEL];         // mtp.pre_fc_norm_hidden.weight
+    block_q5_K     fc_weight[D_MODEL * BLOCKS_MTP_FC_IN]; // mtp.fc.weight [5120, 10240] Q5_K
+    GPUFullAttnWeights attn;                             // mtp.layers.0.{input_layernorm,self_attn.*,post_attention_layernorm}
+    MTPDenseFFNWeights ffn;                              // mtp.layers.0.mlp.*
+};
 #pragma pack(pop)
 
 inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {

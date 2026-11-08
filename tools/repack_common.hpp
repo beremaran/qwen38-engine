@@ -76,6 +76,30 @@ inline void quantize_block_q5_K(const float* __restrict__ x, block_q5_K* __restr
     }
 }
 
+// Inverse of quantize_block_q5_K. Only the repack self-checks need this;
+// the hot consumption path (AVX-512/CUDA warp dot products) never
+// dequantizes, it dots the packed blocks directly against Q8_K activations.
+inline void dequantize_block_q5_K(const block_q5_K* __restrict__ b, float* __restrict__ y) {
+    const float d   = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(b->d)));
+    const float min = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(b->dmin)));
+    const uint8_t* ql = b->qs;
+    const uint8_t* qh = b->qh;
+    int is = 0;
+    uint8_t u1 = 1, u2 = 2;
+    for (int j = 0; j < QK_K; j += 64) {
+        uint8_t sc1, m1, sc2, m2;
+        get_scale_min_k4(is + 0, b->scales, &sc1, &m1);
+        get_scale_min_k4(is + 1, b->scales, &sc2, &m2);
+        const float d1 = d * sc1, min1 = min * m1;
+        const float d2 = d * sc2, min2 = min * m2;
+        for (int l = 0; l < 32; ++l) {
+            y[j + l]      = d1 * ((ql[l] & 0x0F) + ((qh[l] & u1) ? 16 : 0)) - min1;
+            y[j + l + 32] = d2 * ((ql[l] >>   4) + ((qh[l] & u2) ? 16 : 0)) - min2;
+        }
+        ql += 32; is += 2; u1 <<= 2; u2 <<= 2;
+    }
+}
+
 // Quantize any row-major BF16 matrix [rows, cols] -> Q5_K in parallel.
 inline void quantize_matrix_bf16_to_q5K(const uint16_t* __restrict__ src_bf16, int rows, int cols, block_q5_K* __restrict__ dst_q5) {
     const int blocks_per_row = cols / QK_K;
