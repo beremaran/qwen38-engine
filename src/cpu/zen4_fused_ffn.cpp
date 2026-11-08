@@ -1,19 +1,45 @@
 #include "../../qwen38_common.hpp"
 #include "../../include/zen4_kernels.hpp"
 
-// The cold FFN slice's actual numeric work: for each active neuron, dot the
-// quantized activation against its gate-up row, scale by the gate value, and
-// accumulate its down-projection column into y_l1_out. Pure compute, no
-// threading or synchronization; src/cpu/zen4_threadpool.cpp owns that.
-
 namespace qwen38 {
 
-// One DDR5 read of a neuron's up/down rows, dotted against all N_SPEC_DRAFT
-// candidates' Q8_K activations before moving to the next neuron: the actual
-// mechanism behind "1 DDR5 read = N tokens". Ported from the proven
-// (synthetic-data) milestone4_pathA_bench.cu benchmark kernel
-// avx512_fused_4tok_neuron_q5_K_5120, generalized from its hardcoded
-// MTP_BATCH=4 to this project's N_SPEC_DRAFT=3.
+void zen4_compute_cpu_ffn_slice(
+    const NeuronPacket_Q5K* __restrict__ packets,
+    const block_q8_K* __restrict__ x_q8,
+    const float* __restrict__ gate_vals,
+    const int* __restrict__ active_list,
+    int n_active,
+    float* __restrict__ y_l1_out
+) {
+    for (int i = 0; i < D_MODEL; i += 16) {
+        _mm512_store_ps(&y_l1_out[i], _mm512_setzero_ps());
+    }
+
+    int pending_j = -1;
+    float pending_m = 0.0f;
+
+    for (int idx = 0; idx < n_active; ++idx) {
+        int j = active_list[idx];
+        float g = gate_vals[j];
+        if (g == 0.0f) continue;
+
+        float m = g * avx512_vec_dot_q5_K_q8_K_5120_fast(packets[j].w_up_row, x_q8);
+        // Stage-2 Exact Product Filter: if |SiLU(gate) * up| is negligible, skip reading W_down_col!
+        if (std::fabs(m) < 1e-4f) continue;
+
+        if (pending_j < 0) {
+            pending_j = j;
+            pending_m = m;
+        } else {
+            avx512_vec_mad_2x_q5_K_5120(y_l1_out, packets[pending_j].w_down_col, pending_m, packets[j].w_down_col, m);
+            pending_j = -1;
+        }
+    }
+    if (pending_j >= 0) {
+        avx512_vec_mad_1x_q5_K_5120(y_l1_out, packets[pending_j].w_down_col, pending_m);
+    }
+}
+
 static inline void avx512_fused_nspec_neuron_q5_K_5120(
     const NeuronPacket_Q5K& pkt,
     const block_q8_K x_q8[N_SPEC_DRAFT][BLOCKS_PER_COL],
@@ -48,6 +74,7 @@ static inline void avx512_fused_nspec_neuron_q5_K_5120(
             __m512 sc_vec = _mm512_mask_blend_ps(0xFF00, _mm512_set1_ps(d_w * sc1), _mm512_set1_ps(d_w * sc2));
 
             for (int t = 0; t < N_SPEC_DRAFT; ++t) {
+                if (g_tok[t] == 0.0f) continue;
                 __m512i dt = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u8_64, _mm512_loadu_si512((const __m512i*)(x_q8[t][b].qs + j)));
                 acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dt), _mm512_mul_ps(sc_vec, _mm512_set1_ps(x_q8[t][b].d)), acc[t]);
                 int bs0 = x_q8[t][b].bsums[j / 16] + x_q8[t][b].bsums[j / 16 + 1];
@@ -60,9 +87,17 @@ static inline void avx512_fused_nspec_neuron_q5_K_5120(
     }
 
     float m_tok[N_SPEC_DRAFT];
+    bool any_non_zero = false;
     for (int t = 0; t < N_SPEC_DRAFT; ++t) {
-        m_tok[t] = g_tok[t] * (_mm512_reduce_add_ps(acc[t]) - min_corr[t]);
+        if (g_tok[t] != 0.0f) {
+            m_tok[t] = g_tok[t] * (_mm512_reduce_add_ps(acc[t]) - min_corr[t]);
+            if (std::fabs(m_tok[t]) >= 1e-4f) any_non_zero = true;
+            else m_tok[t] = 0.0f;
+        } else {
+            m_tok[t] = 0.0f;
+        }
     }
+    if (!any_non_zero) return; // Skip reading w_down_col completely if all m_tok[t] are ~0!
 
     for (int b = 0; b < BLOCKS_PER_COL; ++b) {
         if (b + 1 < BLOCKS_PER_COL) _mm_prefetch((const char*)&pkt.w_down_col[b + 1], _MM_HINT_T0);
@@ -90,6 +125,7 @@ static inline void avx512_fused_nspec_neuron_q5_K_5120(
 
             int idx = b * QK_K + j;
             for (int t = 0; t < N_SPEC_DRAFT; ++t) {
+                if (m_tok[t] == 0.0f) continue;
                 __m512 vd1 = _mm512_set1_ps(d_base * sc1 * m_tok[t]);
                 __m512 vm1 = _mm512_set1_ps(-min_base * m1 * m_tok[t]);
                 __m512 vd2 = _mm512_set1_ps(d_base * sc2 * m_tok[t]);
