@@ -96,7 +96,7 @@ struct Vocab {
 
 int main() {
     using namespace qwen38;
-    printf("=== Qwen 3.8 27B FULL 64-LAYER ENGINE (Batched GPU+CPU Co-Execution) ===\n\n");
+    printf("=== Qwen 3.8 27B FULL 64-LAYER ENGINE (100%% 1-Read Batched GPU + CPU Co-Execution) ===\n\n");
 
     FILE* f_cpu = fopen("./repacked/qwen38_cpu_neurons.bin", "rb");
     if (!f_cpu) return 1;
@@ -229,15 +229,27 @@ int main() {
     CUDA_CHECK(cudaMemset(d_deltanet_states, 0, (size_t)48 * 48 * 128 * 128 * sizeof(float)));
     CUDA_CHECK(cudaMemset(d_deltanet_conv_history, 0, (size_t)48 * DELTANET_QKV_DIM * (CONV_KERNEL - 1) * sizeof(float)));
 
+    // 3-Token Speculative Batch Scratch Buffers
     float*      d_x_spec[N_SPEC_DRAFT];
+    float*      d_x_norm_spec[N_SPEC_DRAFT];
     block_q8_K* d_x_q8_spec[N_SPEC_DRAFT];
+    float*      d_qkv_spec[N_SPEC_DRAFT];
+    float*      d_z_spec[N_SPEC_DRAFT];
+    float*      d_attn_out_spec[N_SPEC_DRAFT];
+    block_q8_K* d_attn_q8_spec[N_SPEC_DRAFT];
     float*      d_mid_spec[N_SPEC_DRAFT];
     block_q8_K* d_mid_q8_spec[N_SPEC_DRAFT];
+
     for (int t = 0; t < N_SPEC_DRAFT; ++t) {
-        CUDA_CHECK(cudaMalloc(&d_x_spec[t],      D_MODEL * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_x_q8_spec[t],   BLOCKS_PER_COL * sizeof(block_q8_K)));
-        CUDA_CHECK(cudaMalloc(&d_mid_spec[t],    D_FFN_GPU_SLICE * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_mid_q8_spec[t], BLOCKS_GPU_SLICE * sizeof(block_q8_K)));
+        CUDA_CHECK(cudaMalloc(&d_x_spec[t],        D_MODEL * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_x_norm_spec[t],   D_MODEL * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_x_q8_spec[t],     BLOCKS_PER_COL * sizeof(block_q8_K)));
+        CUDA_CHECK(cudaMalloc(&d_qkv_spec[t],      ATTN_QZ_DIM * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_z_spec[t],        DELTANET_Z_DIM * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_attn_out_spec[t], ATTN_Q_DIM * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_attn_q8_spec[t],  BLOCKS_ATTN_OUT * sizeof(block_q8_K)));
+        CUDA_CHECK(cudaMalloc(&d_mid_spec[t],      D_FFN_GPU_SLICE * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_mid_q8_spec[t],   BLOCKS_GPU_SLICE * sizeof(block_q8_K)));
     }
     float* d_cpu_partials_spec;
     CUDA_CHECK(cudaMalloc(&d_cpu_partials_spec, 8 * N_SPEC_DRAFT * D_MODEL * sizeof(float)));
@@ -293,7 +305,7 @@ int main() {
     CUDA_CHECK(cudaStreamCreate(&stream_main));
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
-    printf("[3/3] Running MTP Speculative Decode (1-Read Batched GPU FFN/Gate + Concurrent CPU Overlap)...\n\n");
+    printf("[3/3] Running MTP Speculative Decode (100%% 1-Read Batched Attn + DeltaNet + FFN)...\n\n");
     fflush(stdout);
 
     int global_step = 0;
@@ -400,11 +412,9 @@ int main() {
         }
     };
 
-    // OPTIMIZED 3-TOKEN SPECULATIVE BATCH:
-    // 1. Evaluates Attention/DeltaNet for t=0..2.
-    // 2. Reads w_gate_cpu ONCE from VRAM for all 3 tokens (launch_ffn_gate_batch3_kernel).
-    // 3. Wakes the 7800X3D immediately!
-    // 4. CONCURRENTLY while 7800X3D runs: GPU reads w_gate_gpu, w_up_gpu, and w_down_gpu ONCE from VRAM for all 3 tokens!
+    // FULLY 1-READ BATCHED 3-TOKEN SPECULATIVE VERIFY PASS:
+    // Every single weight matrix in VRAM (DeltaNet, FullAttn, Gate, and Hot-FFN) and DDR5 (Cold-FFN)
+    // is read ONCE per layer for all 3 candidate tokens!
     auto run_speculative_batch = [&](const int pos[N_SPEC_DRAFT], const int tok_ids[N_SPEC_DRAFT]) -> std::array<int, N_SPEC_DRAFT> {
         for (int t = 0; t < N_SPEC_DRAFT; ++t) embed_to_device(tok_ids[t], d_x_spec[t]);
         dma->batch_mode = N_SPEC_DRAFT;
@@ -413,51 +423,52 @@ int main() {
         for (int l = 0; l < N_LAYERS; ++l) {
             const bool is_full_attn = ((l + 1) % 4 == 0);
 
-            for (int t = 0; t < N_SPEC_DRAFT; ++t) {
-                if (!is_full_attn) {
-                    float* state_slice = d_deltanet_states        + (size_t)dn_idx * (48 * 128 * 128);
-                    float* hist_slice  = d_deltanet_conv_history   + (size_t)dn_idx * (DELTANET_QKV_DIM * (CONV_KERNEL - 1));
-                    launch_deltanet_layer(
-                        stream_main, d_deltanet_layers[l], d_x_spec[t], d_x_norm, d_x_q8, d_qkv_z_buf, d_z_buf,
-                        state_slice, hist_slice, d_attn_out, d_attn_q8
-                    );
-                    if (t == 0) {
-                        CUDA_CHECK(cudaMemcpyAsync(d_deltanet_states_snap0 + (size_t)dn_idx * (48 * 128 * 128), state_slice,
-                                                    48 * 128 * 128 * sizeof(float), cudaMemcpyDeviceToDevice, stream_main));
-                        CUDA_CHECK(cudaMemcpyAsync(d_deltanet_hist_snap0 + (size_t)dn_idx * (DELTANET_QKV_DIM * (CONV_KERNEL - 1)), hist_slice,
-                                                    DELTANET_QKV_DIM * (CONV_KERNEL - 1) * sizeof(float), cudaMemcpyDeviceToDevice, stream_main));
-                    } else if (t == 1) {
-                        CUDA_CHECK(cudaMemcpyAsync(d_deltanet_states_snap1 + (size_t)dn_idx * (48 * 128 * 128), state_slice,
-                                                    48 * 128 * 128 * sizeof(float), cudaMemcpyDeviceToDevice, stream_main));
-                        CUDA_CHECK(cudaMemcpyAsync(d_deltanet_hist_snap1 + (size_t)dn_idx * (DELTANET_QKV_DIM * (CONV_KERNEL - 1)), hist_slice,
-                                                    DELTANET_QKV_DIM * (CONV_KERNEL - 1) * sizeof(float), cudaMemcpyDeviceToDevice, stream_main));
-                    }
-                } else {
-                    float* d_kv_layer = d_kv_cache + (size_t)fa_idx * (size_t)KV_MAX_POS * 2 * ATTN_KV_DIM;
-                    launch_full_attn_layer(
-                        stream_main, d_fullattn_layers[l], d_x_spec[t], d_x_norm, d_x_q8, d_qkv_z_buf, d_z_buf,
-                        d_kv_layer, pos[t], d_attn_out, d_attn_q8
-                    );
-                }
+            if (!is_full_attn) {
+                const size_t st_off   = (size_t)dn_idx * (48 * 128 * 128);
+                const size_t hist_off = (size_t)dn_idx * (DELTANET_QKV_DIM * (CONV_KERNEL - 1));
+                launch_deltanet_layer_batch3(
+                    stream_main, d_deltanet_layers[l],
+                    d_x_spec[0], d_x_spec[1], d_x_spec[2],
+                    d_x_norm_spec[0], d_x_norm_spec[1], d_x_norm_spec[2],
+                    d_x_q8_spec[0], d_x_q8_spec[1], d_x_q8_spec[2],
+                    d_qkv_spec[0], d_qkv_spec[1], d_qkv_spec[2],
+                    d_z_spec[0], d_z_spec[1], d_z_spec[2],
+                    d_deltanet_states + st_off, d_deltanet_states_snap0 + st_off, d_deltanet_states_snap1 + st_off,
+                    d_deltanet_conv_history + hist_off, d_deltanet_hist_snap0 + hist_off, d_deltanet_hist_snap1 + hist_off,
+                    d_attn_out_spec[0], d_attn_out_spec[1], d_attn_out_spec[2],
+                    d_attn_q8_spec[0], d_attn_q8_spec[1], d_attn_q8_spec[2]
+                );
+                dn_idx++;
+            } else {
+                float* d_kv_layer = d_kv_cache + (size_t)fa_idx * (size_t)KV_MAX_POS * 2 * ATTN_KV_DIM;
+                launch_full_attn_layer_batch3(
+                    stream_main, d_fullattn_layers[l],
+                    d_x_spec[0], d_x_spec[1], d_x_spec[2],
+                    d_x_norm,
+                    d_x_q8_spec[0], d_x_q8_spec[1], d_x_q8_spec[2],
+                    d_qkv_spec[0], d_qkv_spec[1], d_qkv_spec[2],
+                    d_z_spec[0], d_z_spec[1], d_z_spec[2],
+                    d_kv_layer, pos,
+                    d_attn_out_spec[0], d_attn_out_spec[1], d_attn_out_spec[2],
+                    d_attn_q8_spec[0], d_attn_q8_spec[1], d_attn_q8_spec[2]
+                );
+                fa_idx++;
             }
 
             GPUFFNWeights* w_ffn = d_ffn_layers[l];
             const float* post_norm_w = is_full_attn ? d_fullattn_layers[l]->post_attn_layernorm
                                                      : d_deltanet_layers[l]->post_attn_layernorm;
 
-            // 1. RMSNorm + Q8_K quantize all 3 tokens
             for (int t = 0; t < N_SPEC_DRAFT; ++t) {
                 cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream_main>>>(d_x_spec[t], post_norm_w, d_x_norm, d_x_q8_spec[t]);
             }
 
-            // 2. Read w_gate_cpu ONCE from VRAM for all 3 tokens!
             launch_ffn_gate_batch3_kernel(
                 stream_main, w_ffn->w_gate_cpu,
                 d_x_q8_spec[0], d_x_q8_spec[1], d_x_q8_spec[2],
                 d_gate_vals_3x, d_active_bitmask, ADAPTIVE_GATE_FACTOR
             );
 
-            // 3. Single DMA burst + Single sync to wake the 7800X3D immediately!
             for (int t = 0; t < N_SPEC_DRAFT; ++t) {
                 CUDA_CHECK(cudaMemcpyAsync(dma->x_q8[t], d_x_q8_spec[t], sizeof(dma->x_q8[t]), cudaMemcpyDeviceToHost, stream_main));
             }
@@ -468,8 +479,6 @@ int main() {
             ctrl->cpu_done_count.store(0, std::memory_order_relaxed);
             ctrl->cpu_start_layer.store(global_step++, std::memory_order_release);
 
-            // 4. CONCURRENTLY on GPU while 7800X3D streams DDR5:
-            //    Read w_gate_gpu, w_up_gpu, and w_down_gpu ONCE from VRAM for all 3 tokens!
             launch_ffn_gpu_hot_batch3_kernel(
                 stream_main, w_ffn->w_gate_gpu, w_ffn->w_up_gpu,
                 d_x_q8_spec[0], d_x_q8_spec[1], d_x_q8_spec[2],
@@ -485,7 +494,6 @@ int main() {
                 D_MODEL, true
             );
 
-            // 5. Wait for 7800X3D to finish and merge all 3 tokens!
             while (ctrl->cpu_done_count.load(std::memory_order_acquire) < 8) _mm_pause();
 
             CUDA_CHECK(cudaMemcpyAsync(d_cpu_partials_spec, dma->y_cpu_partials, sizeof(dma->y_cpu_partials), cudaMemcpyHostToDevice, stream_main));
@@ -494,8 +502,6 @@ int main() {
 
             for (int w = 0; w < TOTAL_MASK_WORDS; ++w) total_active_cpu_neurons += __builtin_popcountll(dma->active_bitmask[w]);
             total_layer_dispatches++;
-
-            if (!is_full_attn) dn_idx++; else fa_idx++;
         }
 
         return { lm_head_argmax(d_x_spec[0]), lm_head_argmax(d_x_spec[1]), lm_head_argmax(d_x_spec[2]) };

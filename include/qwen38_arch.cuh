@@ -337,4 +337,29 @@ void launch_ffn_gpu_hot_batch3_kernel(
     float* d_mid0_gpu, float* d_mid1_gpu, float* d_mid2_gpu
 );
 
+void launch_deltanet_layer_batch3(
+    cudaStream_t stream, const GPUDeltaNetWeights* w_dn,
+    float* d_x0, float* d_x1, float* d_x2,
+    float* d_x_norm0, float* d_x_norm1, float* d_x_norm2,
+    block_q8_K* d_x0_q8, block_q8_K* d_x1_q8, block_q8_K* d_x2_q8,
+    float* d_qkv0, float* d_qkv1, float* d_qkv2,
+    float* d_z0, float* d_z1, float* d_z2,
+    float* d_state_live, float* d_state_snap0, float* d_state_snap1,
+    float* d_hist_live,  float* d_hist_snap0,  float* d_hist_snap1,
+    float* d_attn_out0, float* d_attn_out1, float* d_attn_out2,
+    block_q8_K* d_attn0_q8, block_q8_K* d_attn1_q8, block_q8_K* d_attn2_q8
+);
+
+void launch_full_attn_layer_batch3(
+    cudaStream_t stream, const GPUFullAttnWeights* w_fa,
+    float* d_x0, float* d_x1, float* d_x2,
+    float* d_x_norm,
+    block_q8_K* d_x0_q8, block_q8_K* d_x1_q8, block_q8_K* d_x2_q8,
+    float* d_qz0, float* d_qz1, float* d_qz2,
+    float* d_kv0, float* d_kv1, float* d_kv2,
+    float* d_kv_layer, const int pos[3],
+    float* d_attn_out0, float* d_attn_out1, float* d_attn_out2,
+    block_q8_K* d_attn0_q8, block_q8_K* d_attn1_q8, block_q8_K* d_attn2_q8
+);
+
 } // namespace qwen38
