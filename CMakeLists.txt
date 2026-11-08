@@ -138,6 +138,7 @@ add_test(NAME check_attn_decode COMMAND check_attn_decode)
 add_test(NAME check_prefill_gemm COMMAND check_prefill_gemm)
 add_test(NAME check_deltanet_conv COMMAND check_deltanet_conv)
 add_test(NAME check_prefill_attention COMMAND check_prefill_attention)
+add_test(NAME check_mtp_head COMMAND check_mtp_head)
 
 add_executable(qwen38_full_bench qwen38_full_64layer_bench.cpp)
 target_link_libraries(qwen38_full_bench PRIVATE qwen38_engine qwen38_tokenizer)

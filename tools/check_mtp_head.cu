@@ -170,8 +170,9 @@ int main() {
     std::vector<float> normed_hidden(D_MODEL), normed_embed(D_MODEL), concat(MTP_FC_IN_DIM), cur(D_MODEL);
     cpu_rmsnorm_1pw(hidden_in.data(), pre_fc_norm_hidden.data(), D_MODEL, normed_hidden.data());
     cpu_rmsnorm_1pw(embed_in.data(), pre_fc_norm_embedding.data(), D_MODEL, normed_embed.data());
-    std::copy(normed_hidden.begin(), normed_hidden.end(), concat.begin());
-    std::copy(normed_embed.begin(), normed_embed.end(), concat.begin() + D_MODEL);
+    // The HF MTP head concatenates [normed embedding, normed hidden], in that order.
+    std::copy(normed_embed.begin(), normed_embed.end(), concat.begin());
+    std::copy(normed_hidden.begin(), normed_hidden.end(), concat.begin() + D_MODEL);
     cpu_matvec_q5k(fc_dq.data(), D_MODEL, MTP_FC_IN_DIM, concat.data(), cur.data(), false);
 
     std::vector<float> cur_norm(D_MODEL);
