@@ -25,7 +25,6 @@
 
 namespace qwen38 {
 
-// Fast GPU Argmax over 248,320 Vocabulary Logits in 0.015 ms!
 static __global__ void cuda_argmax_248320_kernel(
     const float* __restrict__ d_logits,
     int* __restrict__ d_best_id
@@ -97,13 +96,10 @@ struct Vocab {
 
 int main() {
     using namespace qwen38;
-    printf("=== Qwen 3.8 27B FULL 64-LAYER ENGINE (GPU lm_head + Fixed MTP Concat + Adaptive Sparsity) ===\n\n");
+    printf("=== Qwen 3.8 27B FULL 64-LAYER ENGINE (Batched GPU+CPU Co-Execution) ===\n\n");
 
     FILE* f_cpu = fopen("./repacked/qwen38_cpu_neurons.bin", "rb");
-    if (!f_cpu) {
-        fprintf(stderr, "Missing ./repacked/qwen38_cpu_neurons.bin!\n");
-        return 1;
-    }
+    if (!f_cpu) return 1;
     const size_t total_cpu_packets = (size_t)N_LAYERS * D_FFN_CPU_SLICE;
     const size_t total_cpu_bytes   = total_cpu_packets * sizeof(NeuronPacket_Q5K);
 
@@ -112,8 +108,7 @@ int main() {
     madvise(ram_cpu_neurons, total_cpu_bytes, MADV_HUGEPAGE);
 
     for (int l = 0; l < N_LAYERS; ++l) {
-        size_t nread = fread(ram_cpu_neurons + (size_t)l * D_FFN_CPU_SLICE, sizeof(NeuronPacket_Q5K), D_FFN_CPU_SLICE, f_cpu);
-        if (nread != D_FFN_CPU_SLICE) { fprintf(stderr, "Short read on CPU neurons!\n"); return 1; }
+        if (fread(ram_cpu_neurons + (size_t)l * D_FFN_CPU_SLICE, sizeof(NeuronPacket_Q5K), D_FFN_CPU_SLICE, f_cpu) != D_FFN_CPU_SLICE) return 1;
     }
     fclose(f_cpu);
     auto t_ram1 = std::chrono::high_resolution_clock::now();
@@ -156,7 +151,6 @@ int main() {
 
     auto t_head0 = std::chrono::high_resolution_clock::now();
 
-    // Load lm_head (0.81 GiB Q5_K) directly into GPU VRAM for 1.5 ms logit evaluation!
     block_q5_K* d_lm_head_q5k = nullptr;
     {
         std::vector<block_q5_K> lm_head_q5k((size_t)VOCAB_SIZE * BLOCKS_PER_COL);
@@ -176,9 +170,6 @@ int main() {
         fclose(f);
     }
 
-    // Load final_norm & mtp_norm into VRAM so cuda_rmsnorm_and_quant_q8K_kernel can run them on GPU!
-    // Note: since final_norm and mtp_norm are plain-multiply weights (w) while cuda_rmsnorm_and_quant_q8K_kernel
-    // computes (1.0f + w), we store (w - 1.0f) for plain-multiply norms, OR test raw w vs (w - 1.0f)!
     float *d_final_norm_1pw, *d_mtp_norm_1pw;
     CUDA_CHECK(cudaMalloc(&d_final_norm_1pw, D_MODEL * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_mtp_norm_1pw,   D_MODEL * sizeof(float)));
@@ -188,8 +179,6 @@ int main() {
         if (!f) return 1;
         if (fread(final_norm.data(), sizeof(float), D_MODEL, f) != (size_t)D_MODEL) return 1;
         fclose(f);
-        // Plain multiply w == (1.0f + (w - 1.0f)), OR if Qwen3_5RMSNorm is (1 + w) natively, keep as-is!
-        // Wait: in Qwen3_5RMSNorm, ALL RMSNorms in Qwen3_5 use (1.0f + w) in modeling_qwen3_5.py!
         CUDA_CHECK(cudaMemcpy(d_final_norm_1pw, final_norm.data(), D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
     }
 
@@ -213,7 +202,7 @@ int main() {
     printf("[2b/3] Loaded lm_head (0.81 GiB to VRAM) + embed_tokens (2.37 GiB RAM) + MTP in %.2f sec.\n",
            std::chrono::duration<double>(t_head1 - t_head0).count());
 
-    float *d_x, *d_x_norm, *d_qkv_z_buf, *d_z_buf, *d_attn_out, *d_mid_gpu, *d_gate_vals, *d_cpu_partials;
+    float *d_x, *d_x_norm, *d_qkv_z_buf, *d_z_buf, *d_attn_out, *d_mid_gpu, *d_gate_vals_3x, *d_cpu_partials;
     float *d_deltanet_states, *d_deltanet_conv_history, *d_kv_cache, *d_logits;
     int   *d_best_id;
     block_q8_K *d_x_q8, *d_attn_q8, *d_mid_q8;
@@ -225,7 +214,7 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_z_buf,           DELTANET_Z_DIM * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_attn_out,        ATTN_Q_DIM * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_mid_gpu,         D_FFN_GPU_SLICE * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_gate_vals,       D_FFN_CPU_SLICE * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_gate_vals_3x,    N_SPEC_DRAFT * D_FFN_CPU_SLICE * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_cpu_partials,    8 * D_MODEL * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_deltanet_states, (size_t)48 * 48 * 128 * 128 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_deltanet_conv_history, (size_t)48 * DELTANET_QKV_DIM * (CONV_KERNEL - 1) * sizeof(float)));
@@ -240,9 +229,15 @@ int main() {
     CUDA_CHECK(cudaMemset(d_deltanet_states, 0, (size_t)48 * 48 * 128 * 128 * sizeof(float)));
     CUDA_CHECK(cudaMemset(d_deltanet_conv_history, 0, (size_t)48 * DELTANET_QKV_DIM * (CONV_KERNEL - 1) * sizeof(float)));
 
-    float* d_x_spec[N_SPEC_DRAFT];
+    float*      d_x_spec[N_SPEC_DRAFT];
+    block_q8_K* d_x_q8_spec[N_SPEC_DRAFT];
+    float*      d_mid_spec[N_SPEC_DRAFT];
+    block_q8_K* d_mid_q8_spec[N_SPEC_DRAFT];
     for (int t = 0; t < N_SPEC_DRAFT; ++t) {
-        CUDA_CHECK(cudaMalloc(&d_x_spec[t], D_MODEL * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_x_spec[t],      D_MODEL * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_x_q8_spec[t],   BLOCKS_PER_COL * sizeof(block_q8_K)));
+        CUDA_CHECK(cudaMalloc(&d_mid_spec[t],    D_FFN_GPU_SLICE * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_mid_q8_spec[t], BLOCKS_GPU_SLICE * sizeof(block_q8_K)));
     }
     float* d_cpu_partials_spec;
     CUDA_CHECK(cudaMalloc(&d_cpu_partials_spec, 8 * N_SPEC_DRAFT * D_MODEL * sizeof(float)));
@@ -278,7 +273,6 @@ int main() {
     const int PROMPT_IDS[] = {760, 6511, 314, 9338, 369}; // "The capital of France is"
     constexpr int PROMPT_LEN = sizeof(PROMPT_IDS) / sizeof(PROMPT_IDS[0]);
     constexpr int NUM_GENERATE = 12;
-    // Relative adaptive sparsity factor: 1.15f * block_mean_abs (~35% cold neurons active in every layer!)
     constexpr float ADAPTIVE_GATE_FACTOR = 1.15f;
 
     std::vector<float> h_x_stage(D_MODEL);
@@ -299,7 +293,7 @@ int main() {
     CUDA_CHECK(cudaStreamCreate(&stream_main));
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
-    printf("[3/3] Running MTP Speculative Decode (GPU lm_head + Fixed [embed,hidden] MTP + 35%% Adaptive Sparsity)...\n\n");
+    printf("[3/3] Running MTP Speculative Decode (1-Read Batched GPU FFN/Gate + Concurrent CPU Overlap)...\n\n");
     fflush(stdout);
 
     int global_step = 0;
@@ -313,7 +307,6 @@ int main() {
         CUDA_CHECK(cudaMemcpy(d_target, h_x_stage.data(), D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
     };
 
-    // 1.5 ms GPU lm_head argmax!
     auto gpu_lm_head_argmax = [&](float* d_hidden, const float* d_norm_w) -> int {
         cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream_main>>>(d_hidden, d_norm_w, d_x_norm, d_x_q8);
         cuda_matvec_q5K_kernel<BLOCKS_PER_COL><<<VOCAB_SIZE / 8, 256, 0, stream_main>>>(
@@ -379,10 +372,10 @@ int main() {
                                                      : d_deltanet_layers[l]->post_attn_layernorm;
             cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream_main>>>(d_xt, post_norm_w, d_x_norm, d_x_q8);
 
-            launch_ffn_gate_kernel(stream_main, w_ffn->w_gate_cpu, d_x_q8, d_gate_vals, d_active_bitmask, ADAPTIVE_GATE_FACTOR);
+            launch_ffn_gate_kernel(stream_main, w_ffn->w_gate_cpu, d_x_q8, d_gate_vals_3x, d_active_bitmask, ADAPTIVE_GATE_FACTOR);
             CUDA_CHECK(cudaMemcpyAsync(dma->x_q8[0],        d_x_q8,           sizeof(dma->x_q8[0]),        cudaMemcpyDeviceToHost, stream_main));
             CUDA_CHECK(cudaMemcpyAsync(dma->active_bitmask, d_active_bitmask, sizeof(dma->active_bitmask), cudaMemcpyDeviceToHost, stream_main));
-            CUDA_CHECK(cudaMemcpyAsync(dma->gate_vals[0],   d_gate_vals,      sizeof(dma->gate_vals[0]),   cudaMemcpyDeviceToHost, stream_main));
+            CUDA_CHECK(cudaMemcpyAsync(dma->gate_vals[0],   d_gate_vals_3x,   sizeof(dma->gate_vals[0]),   cudaMemcpyDeviceToHost, stream_main));
             CUDA_CHECK(cudaStreamSynchronize(stream_main));
 
             ctrl->cpu_done_count.store(0, std::memory_order_relaxed);
@@ -407,11 +400,15 @@ int main() {
         }
     };
 
+    // OPTIMIZED 3-TOKEN SPECULATIVE BATCH:
+    // 1. Evaluates Attention/DeltaNet for t=0..2.
+    // 2. Reads w_gate_cpu ONCE from VRAM for all 3 tokens (launch_ffn_gate_batch3_kernel).
+    // 3. Wakes the 7800X3D immediately!
+    // 4. CONCURRENTLY while 7800X3D runs: GPU reads w_gate_gpu, w_up_gpu, and w_down_gpu ONCE from VRAM for all 3 tokens!
     auto run_speculative_batch = [&](const int pos[N_SPEC_DRAFT], const int tok_ids[N_SPEC_DRAFT]) -> std::array<int, N_SPEC_DRAFT> {
         for (int t = 0; t < N_SPEC_DRAFT; ++t) embed_to_device(tok_ids[t], d_x_spec[t]);
         dma->batch_mode = N_SPEC_DRAFT;
 
-        uint64_t mask_stage[N_SPEC_DRAFT][TOTAL_MASK_WORDS];
         int dn_idx = 0, fa_idx = 0;
         for (int l = 0; l < N_LAYERS; ++l) {
             const bool is_full_attn = ((l + 1) % 4 == 0);
@@ -442,32 +439,53 @@ int main() {
                         d_kv_layer, pos[t], d_attn_out, d_attn_q8
                     );
                 }
-
-                GPUFFNWeights* w_ffn = d_ffn_layers[l];
-                const float* post_norm_w = is_full_attn ? d_fullattn_layers[l]->post_attn_layernorm
-                                                         : d_deltanet_layers[l]->post_attn_layernorm;
-                cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream_main>>>(d_x_spec[t], post_norm_w, d_x_norm, d_x_q8);
-
-                launch_ffn_gate_kernel(stream_main, w_ffn->w_gate_cpu, d_x_q8, d_gate_vals, d_active_bitmask, ADAPTIVE_GATE_FACTOR);
-                CUDA_CHECK(cudaMemcpyAsync(dma->x_q8[t],      d_x_q8,           sizeof(dma->x_q8[t]),      cudaMemcpyDeviceToHost, stream_main));
-                CUDA_CHECK(cudaMemcpyAsync(mask_stage[t],     d_active_bitmask, sizeof(mask_stage[t]),     cudaMemcpyDeviceToHost, stream_main));
-                CUDA_CHECK(cudaMemcpyAsync(dma->gate_vals[t], d_gate_vals,      sizeof(dma->gate_vals[t]), cudaMemcpyDeviceToHost, stream_main));
-                CUDA_CHECK(cudaStreamSynchronize(stream_main));
-
-                launch_ffn_gpu_hot_kernel(stream_main, w_ffn->w_gate_gpu, w_ffn->w_up_gpu, d_x_q8, d_mid_gpu);
-                cuda_quantize_vec_to_q8K_kernel<BLOCKS_GPU_SLICE><<<1, 32, 0, stream_main>>>(d_mid_gpu, d_mid_q8);
-                cuda_matvec_q5K_kernel<BLOCKS_GPU_SLICE><<<640, 256, 0, stream_main>>>(
-                    w_ffn->w_down_gpu, d_mid_q8, d_x_spec[t], D_MODEL, true
-                );
             }
 
-            // Use the anchor token's adaptive mask (mask_stage[0]) rather than unioning 3 masks,
-            // keeping active CPU neurons around ~35% instead of 88%!
-            for (int w = 0; w < TOTAL_MASK_WORDS; ++w) {
-                dma->active_bitmask[w] = mask_stage[0][w];
+            GPUFFNWeights* w_ffn = d_ffn_layers[l];
+            const float* post_norm_w = is_full_attn ? d_fullattn_layers[l]->post_attn_layernorm
+                                                     : d_deltanet_layers[l]->post_attn_layernorm;
+
+            // 1. RMSNorm + Q8_K quantize all 3 tokens
+            for (int t = 0; t < N_SPEC_DRAFT; ++t) {
+                cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream_main>>>(d_x_spec[t], post_norm_w, d_x_norm, d_x_q8_spec[t]);
             }
+
+            // 2. Read w_gate_cpu ONCE from VRAM for all 3 tokens!
+            launch_ffn_gate_batch3_kernel(
+                stream_main, w_ffn->w_gate_cpu,
+                d_x_q8_spec[0], d_x_q8_spec[1], d_x_q8_spec[2],
+                d_gate_vals_3x, d_active_bitmask, ADAPTIVE_GATE_FACTOR
+            );
+
+            // 3. Single DMA burst + Single sync to wake the 7800X3D immediately!
+            for (int t = 0; t < N_SPEC_DRAFT; ++t) {
+                CUDA_CHECK(cudaMemcpyAsync(dma->x_q8[t], d_x_q8_spec[t], sizeof(dma->x_q8[t]), cudaMemcpyDeviceToHost, stream_main));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(dma->active_bitmask, d_active_bitmask, sizeof(dma->active_bitmask), cudaMemcpyDeviceToHost, stream_main));
+            CUDA_CHECK(cudaMemcpyAsync(dma->gate_vals,      d_gate_vals_3x,   sizeof(dma->gate_vals),      cudaMemcpyDeviceToHost, stream_main));
+            CUDA_CHECK(cudaStreamSynchronize(stream_main));
+
             ctrl->cpu_done_count.store(0, std::memory_order_relaxed);
             ctrl->cpu_start_layer.store(global_step++, std::memory_order_release);
+
+            // 4. CONCURRENTLY on GPU while 7800X3D streams DDR5:
+            //    Read w_gate_gpu, w_up_gpu, and w_down_gpu ONCE from VRAM for all 3 tokens!
+            launch_ffn_gpu_hot_batch3_kernel(
+                stream_main, w_ffn->w_gate_gpu, w_ffn->w_up_gpu,
+                d_x_q8_spec[0], d_x_q8_spec[1], d_x_q8_spec[2],
+                d_mid_spec[0], d_mid_spec[1], d_mid_spec[2]
+            );
+            for (int t = 0; t < N_SPEC_DRAFT; ++t) {
+                cuda_quantize_vec_to_q8K_kernel<BLOCKS_GPU_SLICE><<<1, 32, 0, stream_main>>>(d_mid_spec[t], d_mid_q8_spec[t]);
+            }
+            cuda_matvec_q5K_batch3_kernel<BLOCKS_GPU_SLICE><<<640, 256, 0, stream_main>>>(
+                w_ffn->w_down_gpu,
+                d_mid_q8_spec[0], d_mid_q8_spec[1], d_mid_q8_spec[2],
+                d_x_spec[0], d_x_spec[1], d_x_spec[2],
+                D_MODEL, true
+            );
+
+            // 5. Wait for 7800X3D to finish and merge all 3 tokens!
             while (ctrl->cpu_done_count.load(std::memory_order_acquire) < 8) _mm_pause();
 
             CUDA_CHECK(cudaMemcpyAsync(d_cpu_partials_spec, dma->y_cpu_partials, sizeof(dma->y_cpu_partials), cudaMemcpyHostToDevice, stream_main));

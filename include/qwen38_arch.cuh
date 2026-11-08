@@ -3,13 +3,6 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
-// Shared SM_89 device/kernel primitives used by more than one of
-// src/gpu/{deltanet_48.cu, full_attn_16.cu, gate_and_ffn_gpu.cu} and by the
-// engine driver's own per-layer orchestration loop. Non-template __global__
-// kernels here are marked `static`: without relocatable device code, each
-// .cu translation unit that includes this header needs its own private
-// copy, or the host-side launch stubs collide at link time.
-
 namespace qwen38 {
 
 __device__ __forceinline__ float warp_reduce_sum(float val) {
@@ -78,7 +71,6 @@ static __global__ void cuda_rmsnorm_and_quant_q8K_kernel(
     }
 }
 
-// EXACT 5-bit Q5_K * Q8_K warp dot product (matches the CPU AVX-512 kernel bit-for-bit).
 template<int N_BLOCKS>
 __device__ __forceinline__ float cuda_warp_dot_q5_K(
     const block_q5_K* __restrict__ w_row,
@@ -132,6 +124,72 @@ __device__ __forceinline__ float cuda_warp_dot_q5_K(
     return warp_reduce_sum(acc);
 }
 
+// SINGLE-VRAM-READ 3-TOKEN BATCHED WARP DOT PRODUCT!
+// Reads w_row[b] ONCE from GDDR6X VRAM and dots against 3 token activations simultaneously in registers!
+template<int N_BLOCKS>
+__device__ __forceinline__ void cuda_warp_dot_q5_K_batch3(
+    const block_q5_K* __restrict__ w_row,
+    const block_q8_K* __restrict__ d_x0_q8,
+    const block_q8_K* __restrict__ d_x1_q8,
+    const block_q8_K* __restrict__ d_x2_q8,
+    int lane_id,
+    float& out0, float& out1, float& out2
+) {
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+    for (int b = 0; b < N_BLOCKS; ++b) {
+        const float d_w   = __half2float(*reinterpret_cast<const __half*>(&w_row[b].d));
+        const float min_w = __half2float(*reinterpret_cast<const __half*>(&w_row[b].dmin));
+
+        const float d0 = d_w * d_x0_q8[b].d, m0 = min_w * d_x0_q8[b].d;
+        const float d1 = d_w * d_x1_q8[b].d, m1_s = min_w * d_x1_q8[b].d;
+        const float d2 = d_w * d_x2_q8[b].d, m2_s = min_w * d_x2_q8[b].d;
+
+        const uint8_t* ql = w_row[b].qs;
+        const uint8_t  qh_byte = w_row[b].qh[lane_id];
+
+        const int8_t* q8_0 = d_x0_q8[b].qs;
+        const int8_t* q8_1 = d_x1_q8[b].qs;
+        const int8_t* q8_2 = d_x2_q8[b].qs;
+
+        uint8_t u1 = 1, u2 = 2;
+        int is = 0;
+
+        #pragma unroll
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc1, m1, sc2, m2;
+            if (is < 4) {
+                sc1 = w_row[b].scales[is] & 63;     m1 = w_row[b].scales[is + 4] & 63;
+                sc2 = w_row[b].scales[is + 1] & 63; m2 = w_row[b].scales[is + 5] & 63;
+            } else {
+                sc1 = (w_row[b].scales[is + 4] & 0xF) | ((w_row[b].scales[is - 4] >> 6) << 4);
+                m1  = (w_row[b].scales[is + 4] >>  4) | ((w_row[b].scales[is - 0] >> 6) << 4);
+                sc2 = (w_row[b].scales[is + 5] & 0xF) | ((w_row[b].scales[is - 3] >> 6) << 4);
+                m2  = (w_row[b].scales[is + 5] >>  4) | ((w_row[b].scales[is + 1] >> 6) << 4);
+            }
+
+            uint8_t ql_byte = ql[lane_id];
+            int q1 = (ql_byte & 0x0F) + ((qh_byte & u1) ? 16 : 0);
+            int q2 = (ql_byte >>   4) + ((qh_byte & u2) ? 16 : 0);
+
+            int x0_1 = q8_0[j + lane_id], x0_2 = q8_0[j + 32 + lane_id];
+            int x1_1 = q8_1[j + lane_id], x1_2 = q8_1[j + 32 + lane_id];
+            int x2_1 = q8_2[j + lane_id], x2_2 = q8_2[j + 32 + lane_id];
+
+            acc0 += d0   * (sc1 * (q1 * x0_1) + sc2 * (q2 * x0_2)) - m0   * (m1 * x0_1 + m2 * x0_2);
+            acc1 += d1   * (sc1 * (q1 * x1_1) + sc2 * (q2 * x1_2)) - m1_s * (m1 * x1_1 + m2 * x1_2);
+            acc2 += d2   * (sc1 * (q1 * x2_1) + sc2 * (q2 * x2_2)) - m2_s * (m1 * x2_1 + m2 * x2_2);
+
+            ql += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    out0 = warp_reduce_sum(acc0);
+    out1 = warp_reduce_sum(acc1);
+    out2 = warp_reduce_sum(acc2);
+}
+
 template<int N_BLOCKS>
 __global__ void cuda_matvec_q5K_kernel(
     const block_q5_K* __restrict__ W,
@@ -147,6 +205,37 @@ __global__ void cuda_matvec_q5K_kernel(
         if (lane_id == 0) {
             if (add_residual) d_out[row] += sum;
             else              d_out[row]  = sum;
+        }
+    }
+}
+
+template<int N_BLOCKS>
+__global__ void cuda_matvec_q5K_batch3_kernel(
+    const block_q5_K* __restrict__ W,
+    const block_q8_K* __restrict__ d_x0_q8,
+    const block_q8_K* __restrict__ d_x1_q8,
+    const block_q8_K* __restrict__ d_x2_q8,
+    float* __restrict__ d_out0,
+    float* __restrict__ d_out1,
+    float* __restrict__ d_out2,
+    int n_rows,
+    bool add_residual = false
+) {
+    const int row     = blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
+    const int lane_id = threadIdx.x % 32;
+    if (row < n_rows) {
+        float s0, s1, s2;
+        cuda_warp_dot_q5_K_batch3<N_BLOCKS>(W + (size_t)row * N_BLOCKS, d_x0_q8, d_x1_q8, d_x2_q8, lane_id, s0, s1, s2);
+        if (lane_id == 0) {
+            if (add_residual) {
+                d_out0[row] += s0;
+                d_out1[row] += s1;
+                d_out2[row] += s2;
+            } else {
+                d_out0[row] = s0;
+                d_out1[row] = s1;
+                d_out2[row] = s2;
+            }
         }
     }
 }
@@ -191,11 +280,6 @@ static __global__ void cuda_add_cpu_partials_kernel(
     }
 }
 
-// N_SPEC_DRAFT-wide (fixed at 3) variant: d_cpu_partials_8xNx5120 matches
-// PinnedDmaData's y_cpu_partials layout ([8 cores][N_SPEC_DRAFT][D_MODEL]),
-// DMA'd in one block. Takes the 3 candidate positions' residual streams as
-// named pointers rather than an array-of-pointers kernel parameter, to keep
-// the by-value kernel-launch ABI unambiguous.
 static_assert(N_SPEC_DRAFT == 3, "cuda_add_cpu_partials_batch_kernel is hardcoded to 3 slots");
 static __global__ void cuda_add_cpu_partials_batch_kernel(
     float* __restrict__ d_x0, float* __restrict__ d_x1, float* __restrict__ d_x2,
@@ -215,9 +299,6 @@ static __global__ void cuda_add_cpu_partials_batch_kernel(
     }
 }
 
-// Per-layer-type launch sequences. Defined in their respective src/gpu/*.cu
-// so kernel-launch syntax (<<<>>>) stays confined to the file that owns the
-// kernel; the driver calls these as plain host functions.
 void launch_deltanet_layer(
     cudaStream_t stream, const GPUDeltaNetWeights* w_dn,
     float* d_x, float* d_x_norm, block_q8_K* d_x_q8,
@@ -239,9 +320,21 @@ void launch_ffn_gate_kernel(
     float* d_gate_vals, uint64_t* d_active_bitmask, float sparsity_threshold
 );
 
+void launch_ffn_gate_batch3_kernel(
+    cudaStream_t stream, const block_q5_K* w_gate_cpu,
+    const block_q8_K* d_x0_q8, const block_q8_K* d_x1_q8, const block_q8_K* d_x2_q8,
+    float* d_gate_vals_3x, uint64_t* d_active_bitmask, float sparsity_threshold
+);
+
 void launch_ffn_gpu_hot_kernel(
     cudaStream_t stream, const block_q5_K* w_gate_gpu, const block_q5_K* w_up_gpu,
     const block_q8_K* d_x_q8, float* d_mid_gpu
+);
+
+void launch_ffn_gpu_hot_batch3_kernel(
+    cudaStream_t stream, const block_q5_K* w_gate_gpu, const block_q5_K* w_up_gpu,
+    const block_q8_K* d_x0_q8, const block_q8_K* d_x1_q8, const block_q8_K* d_x2_q8,
+    float* d_mid0_gpu, float* d_mid1_gpu, float* d_mid2_gpu
 );
 
 } // namespace qwen38
