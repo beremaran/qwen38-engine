@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <atomic>
 #include <immintrin.h>
 
 namespace qwen38 {
@@ -118,5 +119,44 @@ inline float bf16_to_fp32(uint16_t b) {
     std::memcpy(&f, &u, sizeof(float));
     return f;
 }
+
+constexpr int BLOCKS_ATTN_OUT = ATTN_Q_DIM / QK_K; // 24 super-blocks
+
+// Pure CPU Spin-Sync Struct (lives in standard CPU L3 cache, never touched by PCIe DMA).
+struct alignas(4096) CpuSpinControl {
+    std::atomic<int32_t> cpu_start_layer{-1};
+    std::atomic<int32_t> cpu_done_count{0};
+    std::atomic<int32_t> shutdown_flag{0};
+};
+
+// Pure DMA Data Buffer (allocated via cudaHostRegister on separate 4KB pages from SpinControl).
+struct alignas(4096) PinnedDmaData {
+    alignas(64) uint64_t   active_bitmask[TOTAL_MASK_WORDS]; // 208 uint64_t words
+    alignas(64) float      gate_vals[D_FFN_CPU_SLICE];       // 13,312 floats
+    alignas(64) block_q8_K x_q8[BLOCKS_PER_COL];             // 20 blocks
+    alignas(64) float      y_cpu_partials[8][D_MODEL];       // 8 x 5120 partial sums
+};
+
+// Defined in src/cpu/zen4_fused_ffn.cpp. Computes one core's share of the cold FFN
+// slice for the active neurons listed in active_list, accumulating into y_l1_out.
+void zen4_compute_cpu_ffn_slice(
+    const NeuronPacket_Q5K* __restrict__ packets,
+    const block_q8_K* __restrict__ x_q8,
+    const float* __restrict__ gate_vals,
+    const int* __restrict__ active_list,
+    int n_active,
+    float* __restrict__ y_l1_out
+);
+
+// Defined in src/cpu/zen4_threadpool.cpp. One persistent worker per core: spins on
+// ctrl->cpu_start_layer, extracts this core's active-neuron slice from the DMA
+// bitmask, and calls zen4_compute_cpu_ffn_slice for each step until shutdown_flag.
+void zen4_full_engine_worker(
+    int core_id,
+    CpuSpinControl* ctrl,
+    PinnedDmaData* dma,
+    const NeuronPacket_Q5K* ram_cpu_neurons,
+    int total_steps
+);
 
 } // namespace qwen38
