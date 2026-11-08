@@ -191,6 +191,30 @@ static __global__ void cuda_add_cpu_partials_kernel(
     }
 }
 
+// N_SPEC_DRAFT-wide (fixed at 3) variant: d_cpu_partials_8xNx5120 matches
+// PinnedDmaData's y_cpu_partials layout ([8 cores][N_SPEC_DRAFT][D_MODEL]),
+// DMA'd in one block. Takes the 3 candidate positions' residual streams as
+// named pointers rather than an array-of-pointers kernel parameter, to keep
+// the by-value kernel-launch ABI unambiguous.
+static_assert(N_SPEC_DRAFT == 3, "cuda_add_cpu_partials_batch_kernel is hardcoded to 3 slots");
+static __global__ void cuda_add_cpu_partials_batch_kernel(
+    float* __restrict__ d_x0, float* __restrict__ d_x1, float* __restrict__ d_x2,
+    const float* __restrict__ d_cpu_partials_8xNx5120
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < D_MODEL) {
+        float sum0 = d_x0[idx], sum1 = d_x1[idx], sum2 = d_x2[idx];
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const float* base = d_cpu_partials_8xNx5120 + (size_t)c * (N_SPEC_DRAFT * D_MODEL);
+            sum0 += base[0 * D_MODEL + idx];
+            sum1 += base[1 * D_MODEL + idx];
+            sum2 += base[2 * D_MODEL + idx];
+        }
+        d_x0[idx] = sum0; d_x1[idx] = sum1; d_x2[idx] = sum2;
+    }
+}
+
 // Per-layer-type launch sequences. Defined in their respective src/gpu/*.cu
 // so kernel-launch syntax (<<<>>>) stays confined to the file that owns the
 // kernel; the driver calls these as plain host functions.
