@@ -198,7 +198,7 @@ void launch_deltanet_layer(
     cudaStream_t stream, const GPUDeltaNetWeights* w_dn,
     float* d_x, float* d_x_norm, block_q8_K* d_x_q8,
     float* d_qkv_z_buf, float* d_z_buf,
-    float* d_deltanet_state_slot,
+    float* d_deltanet_state_slot, float* d_conv_history_slot,
     float* d_attn_out, block_q8_K* d_attn_q8
 );
 

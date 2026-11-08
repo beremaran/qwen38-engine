@@ -1,7 +1,9 @@
-#include "../../include/qwen38_arch.cuh"
+#include "../../include/qwen38_deltanet_kernels.cuh"
 
 // Gated DeltaNet recurrent kernel and its per-layer launch sequence, for the
-// 48 linear-attention layers (every layer except 3, 7, 11, ..., 63).
+// 48 linear-attention layers (every layer except 3, 7, 11, ..., 63). The
+// conv1d pre-pass kernel lives in include/qwen38_deltanet_kernels.cuh, shared
+// with tools/check_deltanet_conv.cu's independent numeric check.
 
 namespace qwen38 {
 
@@ -54,12 +56,12 @@ static __global__ void cuda_fused_gated_deltanet_recurrent_kernel(
         s_beta      = 1.0f / (1.0f + expf(-b_val));
     }
 
-    float q_val = d_qkv[qk_h * 128 + tid];
-    float k_val = d_qkv[2048 + qk_h * 128 + tid];
-    float v_val = d_qkv[4096 + h * 128 + tid];
-    s_q[tid] = (q_val / (1.0f + expf(-q_val))) * 0.0883883476f;
-    s_k[tid] = (k_val / (1.0f + expf(-k_val)));
-    s_v[tid] = (v_val / (1.0f + expf(-v_val)));
+    // d_qkv already holds conv1d + SiLU (+ L2-norm for Q/K) output by this
+    // point, written by cuda_deltanet_conv_prep_kernel. The 1/sqrt(128) scale
+    // on Q matches the reference's post-L2-norm query scale.
+    s_q[tid] = d_qkv[qk_h * 128 + tid] * 0.0883883476f;
+    s_k[tid] = d_qkv[2048 + qk_h * 128 + tid];
+    s_v[tid] = d_qkv[4096 + h * 128 + tid];
     __syncthreads();
 
     float* state_col = d_state_48x128x128 + (size_t)h * (128 * 128) + tid * 128;
@@ -102,7 +104,7 @@ void launch_deltanet_layer(
     const GPUDeltaNetWeights* w_dn,
     float* d_x, float* d_x_norm, block_q8_K* d_x_q8,
     float* d_qkv_z_buf, float* d_z_buf,
-    float* d_deltanet_state_slot,
+    float* d_deltanet_state_slot, float* d_conv_history_slot,
     float* d_attn_out, block_q8_K* d_attn_q8
 ) {
     cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream>>>(
@@ -113,6 +115,9 @@ void launch_deltanet_layer(
     );
     cuda_matvec_q5K_kernel<BLOCKS_PER_COL><<<768, 256, 0, stream>>>(
         w_dn->in_proj_z, d_x_q8, d_z_buf, DELTANET_Z_DIM, false
+    );
+    cuda_deltanet_conv_prep_kernel<<<DELTANET_QKV_DIM / 128, 128, 0, stream>>>(
+        w_dn->conv1d_weight, d_qkv_z_buf, d_conv_history_slot
     );
     cuda_fused_gated_deltanet_recurrent_kernel<<<48, 128, 0, stream>>>(
         d_qkv_z_buf, d_z_buf, w_dn->in_proj_a, w_dn->in_proj_b, d_x_norm,

@@ -167,7 +167,7 @@ int main() {
            std::chrono::duration<double>(t_head1 - t_head0).count());
 
     float *d_x, *d_x_norm, *d_qkv_z_buf, *d_z_buf, *d_attn_out, *d_mid_gpu, *d_gate_vals, *d_cpu_partials;
-    float *d_deltanet_states, *d_kv_cache;
+    float *d_deltanet_states, *d_deltanet_conv_history, *d_kv_cache;
     block_q8_K *d_x_q8, *d_attn_q8, *d_mid_q8;
     uint64_t *d_active_bitmask;
 
@@ -180,6 +180,7 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_gate_vals,       D_FFN_CPU_SLICE * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_cpu_partials,    8 * D_MODEL * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_deltanet_states, (size_t)48 * 48 * 128 * 128 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_deltanet_conv_history, (size_t)48 * DELTANET_QKV_DIM * (CONV_KERNEL - 1) * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_kv_cache,        (size_t)FULL_ATTN_LAYERS * KV_MAX_POS * 2 * ATTN_KV_DIM * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_x_q8,            BLOCKS_PER_COL * sizeof(block_q8_K)));
     CUDA_CHECK(cudaMalloc(&d_attn_q8,         BLOCKS_ATTN_OUT * sizeof(block_q8_K)));
@@ -187,6 +188,7 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_active_bitmask,  TOTAL_MASK_WORDS * sizeof(uint64_t)));
 
     CUDA_CHECK(cudaMemset(d_deltanet_states, 0, (size_t)48 * 48 * 128 * 128 * sizeof(float)));
+    CUDA_CHECK(cudaMemset(d_deltanet_conv_history, 0, (size_t)48 * DELTANET_QKV_DIM * (CONV_KERNEL - 1) * sizeof(float)));
 
     // "The capital of France is" -> [760, 6511, 314, 9338, 369], via the
     // project's BPE vocab/merges (verified round-trip offline, see
@@ -252,6 +254,7 @@ int main() {
                 launch_deltanet_layer(
                     stream_main, w_dn, d_x, d_x_norm, d_x_q8, d_qkv_z_buf, d_z_buf,
                     d_deltanet_states + (size_t)dn_idx * (48 * 128 * 128),
+                    d_deltanet_conv_history + (size_t)dn_idx * (DELTANET_QKV_DIM * (CONV_KERNEL - 1)),
                     d_attn_out, d_attn_q8
                 );
                 dn_idx++;
@@ -345,6 +348,16 @@ int main() {
             }
             int best = 0;
             for (int v = 1; v < VOCAB_SIZE; ++v) if (logits[v] > logits[best]) best = v;
+
+#ifdef DEBUG_PARIS_RANK
+            if (tok == PROMPT_LEN - 1) {
+                constexpr int PARIS_ID = 11751; // "\xc4\xa0Paris" (GPT2 byte-level leading space)
+                int rank = 0;
+                for (int v = 0; v < VOCAB_SIZE; ++v) if (logits[v] > logits[PARIS_ID]) rank++;
+                printf("      [dbg] logits[The=%d]=%.4f  logits[Paris=%d]=%.4f  Paris rank=%d / %d\n",
+                       best, logits[best], PARIS_ID, logits[PARIS_ID], rank, VOCAB_SIZE);
+            }
+#endif
 
             next_input_id = best;
             generated_ids.push_back(best);
