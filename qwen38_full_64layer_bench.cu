@@ -497,9 +497,11 @@ __global__ void cuda_fused_full_gated_attn_kernel(
     }
     __syncthreads();
 
-    if (d < 8) {
-        float qt = warp_reduce_sum(s_red[d]);
-        float kt = warp_reduce_sum(s_q[d]);
+    if (d < 32) {
+        float qt_in = (d < 8) ? s_red[d] : 0.0f;
+        float kt_in = (d < 8) ? s_q[d]   : 0.0f;
+        float qt = warp_reduce_sum(qt_in);
+        float kt = warp_reduce_sum(kt_in);
         if (d == 0) {
             s_q_rms = rsqrtf(qt / 256.0f + RMS_NORM_EPS);
             s_k_rms = rsqrtf(kt / 256.0f + RMS_NORM_EPS);
