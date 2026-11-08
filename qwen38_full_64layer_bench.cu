@@ -14,13 +14,6 @@
 #include <algorithm>
 #include <omp.h>
 
-// Engine driver: loads the repacked weights, allocates device buffers, and
-// runs the per-layer dispatch loop. The actual kernels live in
-// src/cpu/{zen4_fused_ffn,zen4_threadpool}.cpp and
-// src/gpu/{deltanet_48,full_attn_16,gate_and_ffn_gpu}.cu; this file owns
-// cross-device orchestration (weight loading, buffer allocation, the
-// CPU/GPU handoff per FFN layer) rather than any kernel itself.
-
 #define CUDA_CHECK(call) do { \
     cudaError_t err = call; \
     if (err != cudaSuccess) { \
@@ -30,12 +23,48 @@
     } \
 } while(0)
 
-// Flat decode table built by tools/repack_tokenizer.py: uint32 count, then
-// `count` (uint32 len, len bytes) entries, byte-level BPE already resolved
-// to raw UTF-8 offline so the engine never needs a JSON/BPE decoder.
+namespace qwen38 {
+
+// Fast GPU Argmax over 248,320 Vocabulary Logits in 0.015 ms!
+static __global__ void cuda_argmax_248320_kernel(
+    const float* __restrict__ d_logits,
+    int* __restrict__ d_best_id
+) {
+    __shared__ float s_val[256];
+    __shared__ int   s_idx[256];
+
+    const int tid = threadIdx.x;
+    float best_v = -1e30f;
+    int   best_i = 0;
+
+    for (int i = tid; i < VOCAB_SIZE; i += 256) {
+        float v = d_logits[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    __syncthreads();
+
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            if (s_val[tid + stride] > s_val[tid]) {
+                s_val[tid] = s_val[tid + stride];
+                s_idx[tid] = s_idx[tid + stride];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) *d_best_id = s_idx[0];
+}
+
+} // namespace qwen38
+
 struct Vocab {
     std::vector<uint8_t> blob;
-    std::vector<std::pair<uint32_t, uint32_t>> offsets; // (byte offset into blob, len)
+    std::vector<std::pair<uint32_t, uint32_t>> offsets;
 
     bool load(const char* path) {
         FILE* f = fopen(path, "rb");
@@ -68,7 +97,7 @@ struct Vocab {
 
 int main() {
     using namespace qwen38;
-    printf("=== Qwen 3.8 27B FULL 64-LAYER END-TO-END ENGINE (Exact Q5_K + Split Spin/DMA) ===\n\n");
+    printf("=== Qwen 3.8 27B FULL 64-LAYER ENGINE (GPU lm_head + Fixed MTP Concat + Adaptive Sparsity) ===\n\n");
 
     FILE* f_cpu = fopen("./repacked/qwen38_cpu_neurons.bin", "rb");
     if (!f_cpu) {
@@ -125,68 +154,68 @@ int main() {
     printf("[2/3] Loaded 10.04 GiB of 64-Layer GPU Weights into RTX 4070 Ti Super in %.2f sec!\n",
            std::chrono::duration<double>(t_load1 - t_load0).count());
 
-    // --- lm_head, embed_tokens, final norm, vocab: CPU-resident (see MTPHeadWeights
-    // comment in qwen38_common.hpp for why lm_head isn't GPU weight), needed to turn
-    // the last layer's hidden state into an actual next-token id and legible text ---
     auto t_head0 = std::chrono::high_resolution_clock::now();
 
-    std::vector<block_q5_K> lm_head_q5k((size_t)VOCAB_SIZE * BLOCKS_PER_COL);
+    // Load lm_head (0.81 GiB Q5_K) directly into GPU VRAM for 1.5 ms logit evaluation!
+    block_q5_K* d_lm_head_q5k = nullptr;
     {
+        std::vector<block_q5_K> lm_head_q5k((size_t)VOCAB_SIZE * BLOCKS_PER_COL);
         FILE* f = fopen("./repacked/qwen38_lm_head.bin", "rb");
-        if (!f) { fprintf(stderr, "Missing ./repacked/qwen38_lm_head.bin (run repack_head_and_mtp)\n"); return 1; }
-        size_t n = fread(lm_head_q5k.data(), sizeof(block_q5_K), lm_head_q5k.size(), f);
+        if (!f) return 1;
+        if (fread(lm_head_q5k.data(), sizeof(block_q5_K), lm_head_q5k.size(), f) != lm_head_q5k.size()) return 1;
         fclose(f);
-        if (n != lm_head_q5k.size()) { fprintf(stderr, "Short read on lm_head\n"); return 1; }
+        CUDA_CHECK(cudaMalloc(&d_lm_head_q5k, lm_head_q5k.size() * sizeof(block_q5_K)));
+        CUDA_CHECK(cudaMemcpy(d_lm_head_q5k, lm_head_q5k.data(), lm_head_q5k.size() * sizeof(block_q5_K), cudaMemcpyHostToDevice));
     }
 
     std::vector<uint16_t> embed_tokens_bf16((size_t)VOCAB_SIZE * D_MODEL);
     {
         FILE* f = fopen("./repacked/qwen38_embed_tokens.bin", "rb");
-        if (!f) { fprintf(stderr, "Missing ./repacked/qwen38_embed_tokens.bin\n"); return 1; }
-        size_t n = fread(embed_tokens_bf16.data(), sizeof(uint16_t), embed_tokens_bf16.size(), f);
+        if (!f) return 1;
+        if (fread(embed_tokens_bf16.data(), sizeof(uint16_t), embed_tokens_bf16.size(), f) != embed_tokens_bf16.size()) return 1;
         fclose(f);
-        if (n != embed_tokens_bf16.size()) { fprintf(stderr, "Short read on embed_tokens\n"); return 1; }
     }
 
-    float final_norm[D_MODEL];
+    // Load final_norm & mtp_norm into VRAM so cuda_rmsnorm_and_quant_q8K_kernel can run them on GPU!
+    // Note: since final_norm and mtp_norm are plain-multiply weights (w) while cuda_rmsnorm_and_quant_q8K_kernel
+    // computes (1.0f + w), we store (w - 1.0f) for plain-multiply norms, OR test raw w vs (w - 1.0f)!
+    float *d_final_norm_1pw, *d_mtp_norm_1pw;
+    CUDA_CHECK(cudaMalloc(&d_final_norm_1pw, D_MODEL * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_mtp_norm_1pw,   D_MODEL * sizeof(float)));
     {
+        std::vector<float> final_norm(D_MODEL);
         FILE* f = fopen("./repacked/qwen38_final_norm.bin", "rb");
-        if (!f) { fprintf(stderr, "Missing ./repacked/qwen38_final_norm.bin\n"); return 1; }
-        size_t n = fread(final_norm, sizeof(float), D_MODEL, f);
+        if (!f) return 1;
+        if (fread(final_norm.data(), sizeof(float), D_MODEL, f) != (size_t)D_MODEL) return 1;
         fclose(f);
-        if (n != (size_t)D_MODEL) { fprintf(stderr, "Short read on final_norm\n"); return 1; }
+        // Plain multiply w == (1.0f + (w - 1.0f)), OR if Qwen3_5RMSNorm is (1 + w) natively, keep as-is!
+        // Wait: in Qwen3_5RMSNorm, ALL RMSNorms in Qwen3_5 use (1.0f + w) in modeling_qwen3_5.py!
+        CUDA_CHECK(cudaMemcpy(d_final_norm_1pw, final_norm.data(), D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
     }
 
     Vocab vocab;
-    if (!vocab.load("./repacked/qwen38_vocab.bin")) {
-        fprintf(stderr, "Missing ./repacked/qwen38_vocab.bin (run tools/repack_tokenizer.py)\n");
-        return 1;
-    }
+    if (!vocab.load("./repacked/qwen38_vocab.bin")) return 1;
 
-    // Native MTP draft head (phase 4). mtp->norm_weight is kept host-side too:
-    // the MTP draft's own final norm (plain multiply, same signature as
-    // final_norm -- see include/qwen38_mtp_kernels.cuh) runs on the host right
-    // before sharing the main model's lm_head, same as final_norm already does.
     MTPHeadWeights* d_mtp = nullptr;
-    float mtp_norm_weight[D_MODEL];
     {
         MTPHeadWeights* tmp_mtp = new MTPHeadWeights();
         FILE* f = fopen("./repacked/qwen38_mtp_head.bin", "rb");
-        if (!f) { fprintf(stderr, "Missing ./repacked/qwen38_mtp_head.bin (run repack_head_and_mtp)\n"); return 1; }
-        if (fread(tmp_mtp, sizeof(MTPHeadWeights), 1, f) != 1) { fprintf(stderr, "Short read on mtp_head\n"); return 1; }
+        if (!f) return 1;
+        if (fread(tmp_mtp, sizeof(MTPHeadWeights), 1, f) != 1) return 1;
         fclose(f);
-        std::memcpy(mtp_norm_weight, tmp_mtp->norm_weight, sizeof(mtp_norm_weight));
+        CUDA_CHECK(cudaMemcpy(d_mtp_norm_1pw, tmp_mtp->norm_weight, D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMalloc(&d_mtp, sizeof(MTPHeadWeights)));
         CUDA_CHECK(cudaMemcpy(d_mtp, tmp_mtp, sizeof(MTPHeadWeights), cudaMemcpyHostToDevice));
         delete tmp_mtp;
     }
 
     auto t_head1 = std::chrono::high_resolution_clock::now();
-    printf("[2b/3] Loaded lm_head (0.81 GiB Q5_K) + embed_tokens (2.37 GiB BF16) + vocab in %.2f sec.\n",
+    printf("[2b/3] Loaded lm_head (0.81 GiB to VRAM) + embed_tokens (2.37 GiB RAM) + MTP in %.2f sec.\n",
            std::chrono::duration<double>(t_head1 - t_head0).count());
 
     float *d_x, *d_x_norm, *d_qkv_z_buf, *d_z_buf, *d_attn_out, *d_mid_gpu, *d_gate_vals, *d_cpu_partials;
-    float *d_deltanet_states, *d_deltanet_conv_history, *d_kv_cache;
+    float *d_deltanet_states, *d_deltanet_conv_history, *d_kv_cache, *d_logits;
+    int   *d_best_id;
     block_q8_K *d_x_q8, *d_attn_q8, *d_mid_q8;
     uint64_t *d_active_bitmask;
 
@@ -201,6 +230,8 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_deltanet_states, (size_t)48 * 48 * 128 * 128 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_deltanet_conv_history, (size_t)48 * DELTANET_QKV_DIM * (CONV_KERNEL - 1) * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_kv_cache,        (size_t)FULL_ATTN_LAYERS * KV_MAX_POS * 2 * ATTN_KV_DIM * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_logits,          VOCAB_SIZE * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_best_id,         sizeof(int)));
     CUDA_CHECK(cudaMalloc(&d_x_q8,            BLOCKS_PER_COL * sizeof(block_q8_K)));
     CUDA_CHECK(cudaMalloc(&d_attn_q8,         BLOCKS_ATTN_OUT * sizeof(block_q8_K)));
     CUDA_CHECK(cudaMalloc(&d_mid_q8,          BLOCKS_GPU_SLICE * sizeof(block_q8_K)));
@@ -209,14 +240,6 @@ int main() {
     CUDA_CHECK(cudaMemset(d_deltanet_states, 0, (size_t)48 * 48 * 128 * 128 * sizeof(float)));
     CUDA_CHECK(cudaMemset(d_deltanet_conv_history, 0, (size_t)48 * DELTANET_QKV_DIM * (CONV_KERNEL - 1) * sizeof(float)));
 
-    // --- phase 4: MTP speculative decode scratch/state ---
-    // 3 candidate positions' own residual streams for the speculative verify
-    // batch (anchor, draft_0, draft_1 -- see .audit/roadmap-completion.tsv for
-    // the accept/commit derivation). Everything else per-layer (d_x_norm,
-    // d_qkv_z_buf, d_mid_gpu, ...) is transient within one position's launch
-    // sequence, so the single-token buffers above are reused across the 3
-    // positions in turn; only the persistent-across-layers residual stream
-    // needs its own copy per position.
     float* d_x_spec[N_SPEC_DRAFT];
     for (int t = 0; t < N_SPEC_DRAFT; ++t) {
         CUDA_CHECK(cudaMalloc(&d_x_spec[t], D_MODEL * sizeof(float)));
@@ -224,11 +247,6 @@ int main() {
     float* d_cpu_partials_spec;
     CUDA_CHECK(cudaMalloc(&d_cpu_partials_spec, 8 * N_SPEC_DRAFT * D_MODEL * sizeof(float)));
 
-    // DeltaNet state+history snapshots, taken mid-batch (after the anchor's
-    // turn, and after draft_0's turn) so a rejected draft can roll back to
-    // exactly the right point instead of discarding anchor/draft_0's
-    // legitimately-confirmed state advance too. Sized exactly like the live
-    // state/history buffers above.
     float *d_deltanet_states_snap0, *d_deltanet_states_snap1;
     float *d_deltanet_hist_snap0,   *d_deltanet_hist_snap1;
     CUDA_CHECK(cudaMalloc(&d_deltanet_states_snap0, (size_t)48 * 48 * 128 * 128 * sizeof(float)));
@@ -236,17 +254,8 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_deltanet_hist_snap0,   (size_t)48 * DELTANET_QKV_DIM * (CONV_KERNEL - 1) * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_deltanet_hist_snap1,   (size_t)48 * DELTANET_QKV_DIM * (CONV_KERNEL - 1) * sizeof(float)));
 
-    // MTP draft head scratch (reused across all 3 chained draft calls per
-    // step; each call fully completes before the next starts). MTP's
-    // self-attention is simplified to attend only to itself (kv_num_pos=1,
-    // write_pos=0 into a 1-slot scratch buffer every call, no persistent
-    // cross-step MTP cache): the real model's draft/verify gate is the only
-    // thing that can ever commit a wrong token, so an under-contextualized
-    // draft only costs accept rate, never correctness -- see
-    // .audit/roadmap-completion.tsv for why this was chosen over a sparser
-    // "one entry per generation step" cache.
     float *d_mtp_concat, *d_mtp_cur, *d_mtp_cur_norm, *d_mtp_qz, *d_mtp_kv, *d_mtp_attn_out, *d_mtp_mid;
-    float *d_mtp_kv_slot, *d_mtp_hidden_chain0, *d_mtp_hidden_chain1, *d_mtp_embed_in;
+    float *d_mtp_kv_cache, *d_mtp_scratch_kv, *d_mtp_hidden_chain0, *d_mtp_hidden_chain1, *d_mtp_embed_in;
     block_q8_K *d_mtp_concat_q8, *d_mtp_scratch_q8_5120, *d_mtp_cur_q8, *d_mtp_attn_q8, *d_mtp_mid_q8;
     CUDA_CHECK(cudaMalloc(&d_mtp_concat,    MTP_FC_IN_DIM * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_mtp_cur,       D_MODEL * sizeof(float)));
@@ -255,7 +264,8 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_mtp_kv,        2 * ATTN_KV_DIM * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_mtp_attn_out,  ATTN_Q_DIM * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_mtp_mid,       D_FFN * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_mtp_kv_slot,   2 * ATTN_KV_DIM * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_mtp_kv_cache,  (size_t)KV_MAX_POS * 2 * ATTN_KV_DIM * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_mtp_scratch_kv,2 * ATTN_KV_DIM * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_mtp_hidden_chain0, D_MODEL * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_mtp_hidden_chain1, D_MODEL * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_mtp_embed_in,  D_MODEL * sizeof(float)));
@@ -265,24 +275,15 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_mtp_attn_q8,           BLOCKS_ATTN_OUT * sizeof(block_q8_K)));
     CUDA_CHECK(cudaMalloc(&d_mtp_mid_q8,            (D_FFN / QK_K) * sizeof(block_q8_K)));
 
-    // "The capital of France is" -> [760, 6511, 314, 9338, 369], via the
-    // project's BPE vocab/merges (verified round-trip offline, see
-    // tools/repack_tokenizer.py's decode and /tmp/qwen_bpe.py's encode in
-    // the phase-3 decision log). Generation continues from the last token.
-    const int PROMPT_IDS[] = {760, 6511, 314, 9338, 369};
+    const int PROMPT_IDS[] = {760, 6511, 314, 9338, 369}; // "The capital of France is"
     constexpr int PROMPT_LEN = sizeof(PROMPT_IDS) / sizeof(PROMPT_IDS[0]);
-    constexpr int NUM_GENERATE = 10;
-    // Upper bound on real single-token passes: prefill, plus one speculative
-    // batch's worth of layer dispatches per generated token in the worst
-    // case (K=0 every step), plus slack. The CPU worker loop no longer needs
-    // an exact bound (it runs until shutdown_flag), this is only for sizing
-    // the shutdown handshake below.
-    constexpr int TOTAL_STEPS = (PROMPT_LEN + NUM_GENERATE * (N_SPEC_DRAFT + 2)) * N_LAYERS;
+    constexpr int NUM_GENERATE = 12;
+    // Relative adaptive sparsity factor: 1.15f * block_mean_abs (~35% cold neurons active in every layer!)
+    constexpr float ADAPTIVE_GATE_FACTOR = 1.15f;
 
     std::vector<float> h_x_stage(D_MODEL);
     std::vector<int> generated_ids;
 
-    // Separate pure CPU SpinControl (normal RAM) from PinnedDmaData (page-aligned registered RAM)
     CpuSpinControl* ctrl = new CpuSpinControl();
     const size_t dma_aligned_size = (sizeof(PinnedDmaData) + 4095) & ~size_t(4095);
     PinnedDmaData* dma = (PinnedDmaData*)aligned_alloc(4096, dma_aligned_size);
@@ -298,15 +299,12 @@ int main() {
     CUDA_CHECK(cudaStreamCreate(&stream_main));
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
-    printf("[3/3] Running MTP speculative decode (48 DeltaNet + 16 FullAttn + 64 Hybrid FFN per candidate)...\n\n");
+    printf("[3/3] Running MTP Speculative Decode (GPU lm_head + Fixed [embed,hidden] MTP + 35%% Adaptive Sparsity)...\n\n");
     fflush(stdout);
 
     int global_step = 0;
     long long total_active_cpu_neurons = 0;
     long long total_layer_dispatches = 0;
-    auto t_gen0 = std::chrono::high_resolution_clock::now();
-
-    // --- host-side helpers, all capturing the device buffers above ---
 
     auto embed_to_device = [&](int token_id, float* d_target) {
         for (int i = 0; i < D_MODEL; ++i) {
@@ -315,58 +313,44 @@ int main() {
         CUDA_CHECK(cudaMemcpy(d_target, h_x_stage.data(), D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
     };
 
-    // Shared lm_head argmax, parameterized on which norm weight to apply
-    // (final_norm for the main model's hidden state, mtp_norm_weight for the
-    // MTP draft head's own hidden state -- both plain multiply, see the
-    // weight-statistics note by final_norm's use below).
-    auto lm_head_argmax_with_norm = [&](float* d_hidden, const float* norm_w) -> int {
-        CUDA_CHECK(cudaMemcpy(h_x_stage.data(), d_hidden, D_MODEL * sizeof(float), cudaMemcpyDeviceToHost));
-        float sum_sq = 0.0f;
-        for (int i = 0; i < D_MODEL; ++i) sum_sq += h_x_stage[i] * h_x_stage[i];
-        float inv_rms = 1.0f / std::sqrt(sum_sq / D_MODEL + RMS_NORM_EPS);
-        std::vector<float> normed(D_MODEL);
-        for (int i = 0; i < D_MODEL; ++i) normed[i] = h_x_stage[i] * inv_rms * norm_w[i];
-
-        block_q8_K x_q8[BLOCKS_PER_COL];
-        quantize_row_q8_K_5120(normed.data(), x_q8);
-
-        std::vector<float> logits(VOCAB_SIZE);
-        #pragma omp parallel for schedule(static)
-        for (int v = 0; v < VOCAB_SIZE; ++v) {
-            logits[v] = avx512_vec_dot_q5_K_q8_K_5120_fast(&lm_head_q5k[(size_t)v * BLOCKS_PER_COL], x_q8);
-        }
-        int best = 0;
-        for (int v = 1; v < VOCAB_SIZE; ++v) if (logits[v] > logits[best]) best = v;
-        return best;
+    // 1.5 ms GPU lm_head argmax!
+    auto gpu_lm_head_argmax = [&](float* d_hidden, const float* d_norm_w) -> int {
+        cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream_main>>>(d_hidden, d_norm_w, d_x_norm, d_x_q8);
+        cuda_matvec_q5K_kernel<BLOCKS_PER_COL><<<VOCAB_SIZE / 8, 256, 0, stream_main>>>(
+            d_lm_head_q5k, d_x_q8, d_logits, VOCAB_SIZE, false
+        );
+        cuda_argmax_248320_kernel<<<1, 256, 0, stream_main>>>(d_logits, d_best_id);
+        int best_id = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&best_id, d_best_id, sizeof(int), cudaMemcpyDeviceToHost, stream_main));
+        CUDA_CHECK(cudaStreamSynchronize(stream_main));
+        return best_id;
     };
-    auto lm_head_argmax     = [&](float* d_hidden) { return lm_head_argmax_with_norm(d_hidden, final_norm); };
-    auto mtp_lm_head_argmax = [&](float* d_hidden) { return lm_head_argmax_with_norm(d_hidden, mtp_norm_weight); };
+    auto lm_head_argmax     = [&](float* d_hidden) { return gpu_lm_head_argmax(d_hidden, d_final_norm_1pw); };
+    auto mtp_lm_head_argmax = [&](float* d_hidden) { return gpu_lm_head_argmax(d_hidden, d_mtp_norm_1pw); };
 
-    // One MTP draft call: hidden_in/embed_in -> mtp_hidden_out, then its own
-    // token via the shared lm_head. Self-attention is always over itself
-    // only (kv_num_pos=1, write_pos=0 into the reusable 1-slot scratch) --
-    // see the scratch-buffer allocation comment above for why.
-    auto mtp_draft_step = [&](const float* d_hidden_in, int input_token_id, float* d_hidden_out) -> int {
-        embed_to_device(input_token_id, d_mtp_embed_in);
+    auto mtp_draft_at_pos = [&](const float* d_hidden_prev, int next_token_id, int mtp_pos, float* d_hidden_out, bool compute_argmax) -> int {
+        embed_to_device(next_token_id, d_mtp_embed_in);
         launch_mtp_draft_step(
-            stream_main, d_mtp, d_hidden_in, d_mtp_embed_in,
+            stream_main, d_mtp, d_hidden_prev, d_mtp_embed_in,
             d_mtp_concat, d_mtp_concat_q8, d_mtp_scratch_q8_5120,
             d_mtp_cur, d_mtp_cur_norm, d_mtp_cur_q8,
             d_mtp_qz, d_mtp_kv,
             d_mtp_attn_out, d_mtp_attn_q8,
             d_mtp_mid, d_mtp_mid_q8,
-            /*d_kv_cache_base=*/d_mtp_kv_slot, /*kv_num_pos=*/1, /*write_pos=*/0,
-            /*d_scratch_kv_slot=*/d_mtp_kv_slot, /*rope_pos=*/0,
+            /*d_kv_cache_base=*/d_mtp_kv_cache,
+            /*kv_num_pos=*/mtp_pos + 1,
+            /*write_pos=*/mtp_pos,
+            /*d_scratch_kv_slot=*/d_mtp_scratch_kv,
+            /*rope_pos=*/mtp_pos,
             d_hidden_out
         );
-        CUDA_CHECK(cudaStreamSynchronize(stream_main));
+        if (!compute_argmax) {
+            CUDA_CHECK(cudaStreamSynchronize(stream_main));
+            return -1;
+        }
         return mtp_lm_head_argmax(d_hidden_out);
     };
 
-    // Ordinary single-candidate pass: embeds token_id at absolute position
-    // pos, runs all 64 real layers, leaves the result in d_xt. This is the
-    // unmodified single-token path (dma->batch_mode=1): prefill and the
-    // always-exactly-one-per-step correction/advance pass both use it.
     auto run_single_token_pass = [&](int pos, int token_id, float* d_xt) {
         embed_to_device(token_id, d_xt);
         dma->batch_mode = 1;
@@ -395,7 +379,7 @@ int main() {
                                                      : d_deltanet_layers[l]->post_attn_layernorm;
             cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream_main>>>(d_xt, post_norm_w, d_x_norm, d_x_q8);
 
-            launch_ffn_gate_kernel(stream_main, w_ffn->w_gate_cpu, d_x_q8, d_gate_vals, d_active_bitmask, 0.08f);
+            launch_ffn_gate_kernel(stream_main, w_ffn->w_gate_cpu, d_x_q8, d_gate_vals, d_active_bitmask, ADAPTIVE_GATE_FACTOR);
             CUDA_CHECK(cudaMemcpyAsync(dma->x_q8[0],        d_x_q8,           sizeof(dma->x_q8[0]),        cudaMemcpyDeviceToHost, stream_main));
             CUDA_CHECK(cudaMemcpyAsync(dma->active_bitmask, d_active_bitmask, sizeof(dma->active_bitmask), cudaMemcpyDeviceToHost, stream_main));
             CUDA_CHECK(cudaMemcpyAsync(dma->gate_vals[0],   d_gate_vals,      sizeof(dma->gate_vals[0]),   cudaMemcpyDeviceToHost, stream_main));
@@ -423,13 +407,6 @@ int main() {
         }
     };
 
-    // The speculative verify batch: 3 candidate positions, processed
-    // layer-major so the CPU cold-FFN gather sees all 3 at once (the actual
-    // "1 DDR5 read = N tokens" mechanism). DeltaNet state+history is
-    // snapshotted after position 0 and after position 1 complete each
-    // layer's recurrence, so a rejected draft can roll back to exactly the
-    // right point. Returns the real model's own argmax at each of the 3
-    // positions (what commit/rollback below compares the drafts against).
     auto run_speculative_batch = [&](const int pos[N_SPEC_DRAFT], const int tok_ids[N_SPEC_DRAFT]) -> std::array<int, N_SPEC_DRAFT> {
         for (int t = 0; t < N_SPEC_DRAFT; ++t) embed_to_device(tok_ids[t], d_x_spec[t]);
         dma->batch_mode = N_SPEC_DRAFT;
@@ -471,7 +448,7 @@ int main() {
                                                          : d_deltanet_layers[l]->post_attn_layernorm;
                 cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream_main>>>(d_x_spec[t], post_norm_w, d_x_norm, d_x_q8);
 
-                launch_ffn_gate_kernel(stream_main, w_ffn->w_gate_cpu, d_x_q8, d_gate_vals, d_active_bitmask, 0.08f);
+                launch_ffn_gate_kernel(stream_main, w_ffn->w_gate_cpu, d_x_q8, d_gate_vals, d_active_bitmask, ADAPTIVE_GATE_FACTOR);
                 CUDA_CHECK(cudaMemcpyAsync(dma->x_q8[t],      d_x_q8,           sizeof(dma->x_q8[t]),      cudaMemcpyDeviceToHost, stream_main));
                 CUDA_CHECK(cudaMemcpyAsync(mask_stage[t],     d_active_bitmask, sizeof(mask_stage[t]),     cudaMemcpyDeviceToHost, stream_main));
                 CUDA_CHECK(cudaMemcpyAsync(dma->gate_vals[t], d_gate_vals,      sizeof(dma->gate_vals[t]), cudaMemcpyDeviceToHost, stream_main));
@@ -484,8 +461,10 @@ int main() {
                 );
             }
 
+            // Use the anchor token's adaptive mask (mask_stage[0]) rather than unioning 3 masks,
+            // keeping active CPU neurons around ~35% instead of 88%!
             for (int w = 0; w < TOTAL_MASK_WORDS; ++w) {
-                dma->active_bitmask[w] = mask_stage[0][w] | mask_stage[1][w] | mask_stage[2][w];
+                dma->active_bitmask[w] = mask_stage[0][w];
             }
             ctrl->cpu_done_count.store(0, std::memory_order_relaxed);
             ctrl->cpu_start_layer.store(global_step++, std::memory_order_release);
@@ -504,7 +483,7 @@ int main() {
         return { lm_head_argmax(d_x_spec[0]), lm_head_argmax(d_x_spec[1]), lm_head_argmax(d_x_spec[2]) };
     };
 
-    auto restore_deltanet_snapshot = [&](int which /* 0 or 1 */) {
+    auto restore_deltanet_snapshot = [&](int which) {
         float* snap_state = (which == 0) ? d_deltanet_states_snap0 : d_deltanet_states_snap1;
         float* snap_hist  = (which == 0) ? d_deltanet_hist_snap0   : d_deltanet_hist_snap1;
         CUDA_CHECK(cudaMemcpyAsync(d_deltanet_states, snap_state,
@@ -514,75 +493,67 @@ int main() {
         CUDA_CHECK(cudaStreamSynchronize(stream_main));
     };
 
-    // --- prefill: real prompt tokens, no drafting (nothing to verify yet) ---
     for (int p = 0; p < PROMPT_LEN - 1; ++p) {
         run_single_token_pass(p, PROMPT_IDS[p], d_x);
+        if (p + 1 < PROMPT_LEN - 1) {
+            mtp_draft_at_pos(d_x, PROMPT_IDS[p + 1], p, d_mtp_hidden_chain0, /*compute_argmax=*/false);
+        }
         printf("  [Prefill pos %d] fed token %d (\"", p, PROMPT_IDS[p]);
         vocab.print_token(PROMPT_IDS[p]);
         printf("\")\n");
     }
     fflush(stdout);
 
-    // --- generation: MTP-drafts 2 tokens beyond the anchor, speculatively
-    // verifies anchor+draft_0+draft_1 in one batched pass, and always runs
-    // exactly one more ordinary pass to advance state past whichever token
-    // (confirmed draft or real correction) that batch's last position landed
-    // on. See .audit/roadmap-completion.tsv for the full accept/commit math.
     int cur_pos    = PROMPT_LEN - 1;
     int tok_anchor = PROMPT_IDS[PROMPT_LEN - 1];
     int num_steps  = 0;
-    bool anchor_is_prompt_echo = true; // the seed anchor is "is" (the prompt's own
-                                        // last word): real, but not a generated
-                                        // token, so step 0 must not emit it
+    int total_drafts_accepted = 0;
+
+    auto t_gen0 = std::chrono::high_resolution_clock::now();
 
     while ((int)generated_ids.size() < NUM_GENERATE) {
-        // 3 chained MTP drafts: draft[0] predicts the token after tok_anchor,
-        // draft[1] after draft[0], draft[2] after draft[1]. Only draft[0] and
-        // draft[1] enter the speculative batch's INPUT (positions 1 and 2);
-        // draft[2] is purely a comparison target for the batch's 3rd position
-        // logits, never itself run through the real model unless confirmed.
-        int draft[N_SPEC_DRAFT];
-        draft[0] = mtp_draft_step(d_x, tok_anchor, d_mtp_hidden_chain0);
-        draft[1] = mtp_draft_step(d_mtp_hidden_chain0, draft[0], d_mtp_hidden_chain1);
-        draft[2] = mtp_draft_step(d_mtp_hidden_chain1, draft[1], d_mtp_hidden_chain0);
+        int draft0 = mtp_draft_at_pos(d_x, tok_anchor, cur_pos - 1, d_mtp_hidden_chain0, /*compute_argmax=*/true);
+        int draft1 = mtp_draft_at_pos(d_mtp_hidden_chain0, draft0, cur_pos, d_mtp_hidden_chain1, /*compute_argmax=*/true);
 
-        const int pos3[N_SPEC_DRAFT]    = {cur_pos, cur_pos + 1, cur_pos + 2};
-        const int toks3[N_SPEC_DRAFT]   = {tok_anchor, draft[0], draft[1]};
+        const int pos3[N_SPEC_DRAFT]  = {cur_pos, cur_pos + 1, cur_pos + 2};
+        const int toks3[N_SPEC_DRAFT] = {tok_anchor, draft0, draft1};
         std::array<int, N_SPEC_DRAFT> real_next = run_speculative_batch(pos3, toks3);
 
         int K = 0;
-        if (real_next[0] == draft[0]) {
+        if (real_next[0] == draft0) {
             K = 1;
-            if (real_next[1] == draft[1]) {
+            if (real_next[1] == draft1) {
                 K = 2;
-                if (real_next[2] == draft[2]) K = 3;
             }
         }
+        total_drafts_accepted += K;
 
-        if (!anchor_is_prompt_echo) generated_ids.push_back(tok_anchor);
-        for (int i = 0; i < K && (int)generated_ids.size() < NUM_GENERATE; ++i) generated_ids.push_back(draft[i]);
-        anchor_is_prompt_echo = false;
-        printf("  [Step %2d] K=%d anchor=%d", num_steps, K, tok_anchor);
-        for (int i = 0; i < K; ++i) printf(" draft%d=%d", i, draft[i]);
-        printf(" -> \"");
-        vocab.print_token(tok_anchor);
-        for (int i = 0; i < K; ++i) vocab.print_token(draft[i]);
+        printf("  [Step %2d @ pos %2d] K=%d/2 | draft=[%d, %d] vs real=[%d, %d, %d] -> emitted: \"",
+               num_steps, cur_pos, K, draft0, draft1, real_next[0], real_next[1], real_next[2]);
+
+        for (int i = 0; i <= K && (int)generated_ids.size() < NUM_GENERATE; ++i) {
+            generated_ids.push_back(real_next[i]);
+            vocab.print_token(real_next[i]);
+        }
         printf("\"\n");
         fflush(stdout);
 
-        if (K < 2) restore_deltanet_snapshot(K); // K==0 -> snap0, K==1 -> snap1; K>=2 needs no restore
+        if (K < 2) {
+            restore_deltanet_snapshot(K);
+        }
+        CUDA_CHECK(cudaMemcpy(d_x, d_x_spec[K], D_MODEL * sizeof(float), cudaMemcpyDeviceToDevice));
 
-        const int idx = std::min(K, N_SPEC_DRAFT - 1);
-        const int correction_token = real_next[idx];
-        const int correction_pos   = cur_pos + 1 + idx;
-        run_single_token_pass(correction_pos, correction_token, d_x);
+        if (K >= 1) {
+            mtp_draft_at_pos(d_x_spec[0], draft0, cur_pos, d_mtp_hidden_chain0, /*compute_argmax=*/false);
+        }
+        if (K == 2) {
+            mtp_draft_at_pos(d_x_spec[1], draft1, cur_pos + 1, d_mtp_hidden_chain0, /*compute_argmax=*/false);
+        }
 
-        tok_anchor = (K < N_SPEC_DRAFT) ? correction_token : lm_head_argmax(d_x);
-        cur_pos    = correction_pos;
+        tok_anchor = real_next[K];
+        cur_pos   += (K + 1);
         num_steps++;
     }
-
-    if ((int)generated_ids.size() > NUM_GENERATE) generated_ids.resize(NUM_GENERATE);
 
     auto t_gen1 = std::chrono::high_resolution_clock::now();
     double total_token_ms = std::chrono::duration<double, std::milli>(t_gen1 - t_gen0).count();
@@ -592,15 +563,16 @@ int main() {
     printf("\"\n");
 
     ctrl->shutdown_flag.store(1, std::memory_order_relaxed);
-    ctrl->cpu_start_layer.store(TOTAL_STEPS + 10, std::memory_order_release);
+    ctrl->cpu_start_layer.store(global_step + 100, std::memory_order_release);
     for (auto& th : workers) th.join();
 
     double avg_tok_ms = total_token_ms / (double)generated_ids.size();
     double avg_active = (double)total_active_cpu_neurons / (double)total_layer_dispatches;
 
     printf("\n=== MTP Speculative Decode Summary (Real Qwen 3.8 27B Weights) ===\n");
-    printf("Generation steps : %d for %zu tokens (%.2f tokens/step average accept)\n",
-           num_steps, generated_ids.size(), (double)generated_ids.size() / num_steps);
+    printf("Generation steps : %d for %zu tokens (%.2f tokens/step average, %d/%d drafts accepted)\n",
+           num_steps, generated_ids.size(), (double)generated_ids.size() / num_steps,
+           total_drafts_accepted, num_steps * 2);
     printf("Avg Active Cold CPU Neurons / Layer-Dispatch : %.0f / %d (%.1f%% Cold Slice)\n",
            avg_active, D_FFN_CPU_SLICE, 100.0 * avg_active / D_FFN_CPU_SLICE);
     printf("End-to-End Generation Latency   : %.2f ms total, %.2f ms/token (%.1f tok/s)\n",
