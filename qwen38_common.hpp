@@ -46,6 +46,14 @@ constexpr int KV_MAX_POS        = 2048;  // fp32 KV cache window, 256 MiB total 
 constexpr float RMS_NORM_EPS    = 1e-6f;
 constexpr float ROPE_THETA      = 10000000.0f;
 
+// MTP speculative decode (phase 4): the anchor token (always real) plus up
+// to 2 chained MTP drafts go through one real, layer-major, batched-DDR5
+// verification pass together (3 candidate positions); a 3rd chained draft
+// exists but is only verified by the one ordinary replay pass that always
+// follows, win or lose. See .audit/roadmap-completion.tsv for the full
+// accept/commit derivation.
+constexpr int N_SPEC_DRAFT      = 3;
+
 #pragma pack(push, 1)
 struct block_q5_K {
     uint16_t d;
@@ -187,11 +195,19 @@ struct alignas(4096) CpuSpinControl {
 };
 
 // Pure DMA Data Buffer (allocated via cudaHostRegister on separate 4KB pages from SpinControl).
+// Slot dimension is always N_SPEC_DRAFT-wide; batch_mode tells the CPU
+// workers how many of the leading slots actually hold a candidate position
+// this dispatch (1 for an ordinary single-token pass, N_SPEC_DRAFT for a
+// speculative verify pass). active_bitmask is always the UNION across
+// whichever slots are in use: a neuron active for any one candidate gets
+// computed, correctly weighted, for all of them (same sparsity-approximation
+// philosophy as the existing single-token gate, just extended to a batch).
 struct alignas(4096) PinnedDmaData {
-    alignas(64) uint64_t   active_bitmask[TOTAL_MASK_WORDS]; // 208 uint64_t words
-    alignas(64) float      gate_vals[D_FFN_CPU_SLICE];       // 13,312 floats
-    alignas(64) block_q8_K x_q8[BLOCKS_PER_COL];             // 20 blocks
-    alignas(64) float      y_cpu_partials[8][D_MODEL];       // 8 x 5120 partial sums
+    alignas(64) uint64_t   active_bitmask[TOTAL_MASK_WORDS];
+    alignas(64) float      gate_vals[N_SPEC_DRAFT][D_FFN_CPU_SLICE];
+    alignas(64) block_q8_K x_q8[N_SPEC_DRAFT][BLOCKS_PER_COL];
+    alignas(64) float      y_cpu_partials[8][N_SPEC_DRAFT][D_MODEL];
+    int32_t                batch_mode; // 1 or N_SPEC_DRAFT
 };
 
 // Defined in src/cpu/zen4_fused_ffn.cpp. Computes one core's share of the cold FFN
@@ -205,15 +221,31 @@ void zen4_compute_cpu_ffn_slice(
     float* __restrict__ y_l1_out
 );
 
+// N_SPEC_DRAFT-wide variant: reads each active neuron's Q5_K row from DDR5
+// once and dots it against all N_SPEC_DRAFT candidates' activations, the
+// actual throughput mechanism behind MTP speculative decoding. Ported from
+// the proven (synthetic-data) milestone4_pathA_bench.cu benchmark kernel
+// avx512_fused_4tok_neuron_q5_K_5120.
+void zen4_compute_cpu_ffn_slice_batch(
+    const NeuronPacket_Q5K* __restrict__ packets,
+    const block_q8_K x_q8[N_SPEC_DRAFT][BLOCKS_PER_COL],
+    const float gate_vals[N_SPEC_DRAFT][D_FFN_CPU_SLICE],
+    const int* __restrict__ active_list,
+    int n_active,
+    float y_l1_out[N_SPEC_DRAFT][D_MODEL]
+);
+
 // Defined in src/cpu/zen4_threadpool.cpp. One persistent worker per core: spins on
 // ctrl->cpu_start_layer, extracts this core's active-neuron slice from the DMA
-// bitmask, and calls zen4_compute_cpu_ffn_slice for each step until shutdown_flag.
+// bitmask, and calls zen4_compute_cpu_ffn_slice (or the batched variant, per
+// dma->batch_mode) for each step until shutdown_flag. The number of dispatches
+// is runtime-dependent (it depends on speculative accept/reject outcomes), so
+// there's no fixed step bound any more: the worker loops until shutdown_flag.
 void zen4_full_engine_worker(
     int core_id,
     CpuSpinControl* ctrl,
     PinnedDmaData* dma,
-    const NeuronPacket_Q5K* ram_cpu_neurons,
-    int total_steps
+    const NeuronPacket_Q5K* ram_cpu_neurons
 );
 
 } // namespace qwen38

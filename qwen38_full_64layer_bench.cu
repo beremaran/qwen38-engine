@@ -208,13 +208,14 @@ int main() {
     const size_t dma_aligned_size = (sizeof(PinnedDmaData) + 4095) & ~size_t(4095);
     PinnedDmaData* dma = (PinnedDmaData*)aligned_alloc(4096, dma_aligned_size);
     std::memset(dma, 0, dma_aligned_size);
+    dma->batch_mode = 1; // speculative batching (phase 4) lands in a later commit
     CUDA_CHECK(cudaHostRegister(dma, dma_aligned_size, cudaHostRegisterDefault));
 
     constexpr int TOTAL_STEPS = TOTAL_STEPS_TOK * N_LAYERS;
 
     std::vector<std::thread> workers;
     for (int c = 0; c < 8; ++c) {
-        workers.emplace_back(zen4_full_engine_worker, c, ctrl, dma, ram_cpu_neurons, TOTAL_STEPS);
+        workers.emplace_back(zen4_full_engine_worker, c, ctrl, dma, ram_cpu_neurons);
     }
 
     cudaStream_t stream_main;
@@ -230,15 +231,20 @@ int main() {
     for (int tok = 0; tok < TOTAL_STEPS_TOK; ++tok) {
         // Reset the residual stream to this position's own embedding. Only the
         // KV cache and the DeltaNet recurrent state carry across positions.
+        // During prefill (tok < PROMPT_LEN) the input is the real prompt token
+        // at this position, not whatever next_input_id last held -- next_input_id
+        // only becomes meaningful once generation starts feeding its own output
+        // back in, at tok >= PROMPT_LEN.
+        const int input_id = (tok < PROMPT_LEN) ? PROMPT_IDS[tok] : next_input_id;
         for (int i = 0; i < D_MODEL; ++i) {
-            h_x_stage[i] = bf16_to_fp32(embed_tokens_bf16[(size_t)next_input_id * D_MODEL + i]);
+            h_x_stage[i] = bf16_to_fp32(embed_tokens_bf16[(size_t)input_id * D_MODEL + i]);
         }
         CUDA_CHECK(cudaMemcpy(d_x, h_x_stage.data(), D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
 #ifdef DEBUG_HIDDEN_NORM
         if (tok == 0) {
             double sq = 0; for (float v : h_x_stage) sq += (double)v * v;
             printf("      [dbg] input_id=%d ||embed|| = %.4f  first4=[%.4f %.4f %.4f %.4f]\n",
-                   next_input_id, std::sqrt(sq), h_x_stage[0], h_x_stage[1], h_x_stage[2], h_x_stage[3]);
+                   input_id, std::sqrt(sq), h_x_stage[0], h_x_stage[1], h_x_stage[2], h_x_stage[3]);
         }
 #endif
 
@@ -278,9 +284,9 @@ int main() {
             );
 
             launch_ffn_gate_kernel(stream_main, w_ffn->w_gate_cpu, d_x_q8, d_gate_vals, d_active_bitmask, 0.08f);
-            CUDA_CHECK(cudaMemcpyAsync(dma->x_q8,           d_x_q8,           sizeof(dma->x_q8),           cudaMemcpyDeviceToHost, stream_main));
+            CUDA_CHECK(cudaMemcpyAsync(dma->x_q8[0],        d_x_q8,           sizeof(dma->x_q8[0]),        cudaMemcpyDeviceToHost, stream_main));
             CUDA_CHECK(cudaMemcpyAsync(dma->active_bitmask, d_active_bitmask, sizeof(dma->active_bitmask), cudaMemcpyDeviceToHost, stream_main));
-            CUDA_CHECK(cudaMemcpyAsync(dma->gate_vals,      d_gate_vals,      sizeof(dma->gate_vals),      cudaMemcpyDeviceToHost, stream_main));
+            CUDA_CHECK(cudaMemcpyAsync(dma->gate_vals[0],   d_gate_vals,      sizeof(dma->gate_vals[0]),   cudaMemcpyDeviceToHost, stream_main));
             CUDA_CHECK(cudaStreamSynchronize(stream_main));
 
             ctrl->cpu_done_count.store(0, std::memory_order_relaxed);
@@ -295,7 +301,13 @@ int main() {
             while (ctrl->cpu_done_count.load(std::memory_order_acquire) < 8) {
                 _mm_pause();
             }
-            CUDA_CHECK(cudaMemcpyAsync(d_cpu_partials, dma->y_cpu_partials, sizeof(dma->y_cpu_partials), cudaMemcpyHostToDevice, stream_main));
+            // y_cpu_partials is [8 cores][N_SPEC_DRAFT slots][D_MODEL]; slot 0 is this
+            // single-token pass's real data, so each core's copy is strided, not one
+            // flat memcpy.
+            for (int c = 0; c < 8; ++c) {
+                CUDA_CHECK(cudaMemcpyAsync(d_cpu_partials + (size_t)c * D_MODEL, dma->y_cpu_partials[c][0],
+                                            D_MODEL * sizeof(float), cudaMemcpyHostToDevice, stream_main));
+            }
             cuda_add_cpu_partials_kernel<<<20, 256, 0, stream_main>>>(d_x, d_cpu_partials);
             CUDA_CHECK(cudaStreamSynchronize(stream_main));
 
