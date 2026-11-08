@@ -100,7 +100,7 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_gate_vals,       D_FFN_CPU_SLICE * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_cpu_partials,    8 * D_MODEL * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_deltanet_states, (size_t)48 * 48 * 128 * 128 * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_kv_cache,        (size_t)16 * 2 * ATTN_KV_DIM * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_kv_cache,        (size_t)FULL_ATTN_LAYERS * KV_MAX_POS * 2 * ATTN_KV_DIM * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_x_q8,            BLOCKS_PER_COL * sizeof(block_q8_K)));
     CUDA_CHECK(cudaMalloc(&d_attn_q8,         BLOCKS_ATTN_OUT * sizeof(block_q8_K)));
     CUDA_CHECK(cudaMalloc(&d_mid_q8,          BLOCKS_GPU_SLICE * sizeof(block_q8_K)));
@@ -155,11 +155,11 @@ int main() {
                 dn_idx++;
             } else {
                 GPUFullAttnWeights* w_fa = d_fullattn_layers[l];
-                float* k_cache_slot = d_kv_cache + (size_t)fa_idx * 2 * ATTN_KV_DIM;
-                float* v_cache_slot = k_cache_slot + ATTN_KV_DIM;
+                const size_t kv_layer_stride = (size_t)KV_MAX_POS * 2 * ATTN_KV_DIM;
+                float* d_kv_layer = d_kv_cache + (size_t)fa_idx * kv_layer_stride;
                 launch_full_attn_layer(
                     stream_main, w_fa, d_x, d_x_norm, d_x_q8, d_qkv_z_buf, d_z_buf,
-                    k_cache_slot, v_cache_slot, tok, d_attn_out, d_attn_q8
+                    d_kv_layer, tok, d_attn_out, d_attn_q8
                 );
                 fa_idx++;
             }

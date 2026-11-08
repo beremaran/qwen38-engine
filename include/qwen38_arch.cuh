@@ -206,8 +206,7 @@ void launch_full_attn_layer(
     cudaStream_t stream, const GPUFullAttnWeights* w_fa,
     float* d_x, float* d_x_norm, block_q8_K* d_x_q8,
     float* d_qkv_z_buf, float* d_z_buf,
-    float* d_k_cache_slot, float* d_v_cache_slot,
-    int token_pos,
+    float* d_kv_layer, int pos,
     float* d_attn_out, block_q8_K* d_attn_q8
 );
 

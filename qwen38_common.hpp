@@ -38,6 +38,10 @@ constexpr int ATTN_Q_HEADS      = 24;
 constexpr int ATTN_KV_HEADS     = 4;
 constexpr int ATTN_HEAD_DIM     = 256;
 constexpr int ROPE_DIM          = 64;    // partial_rotary_factor: 0.25 * 256 = 64
+constexpr int FULL_ATTN_LAYERS  = N_LAYERS / 4; // layers 3,7,...,63
+constexpr int KV_MAX_POS        = 2048;  // fp32 KV cache window, 256 MiB total across
+                                          // all 16 layers; the full 262k context needs
+                                          // a quantized or spill-to-RAM KV cache later
 constexpr float RMS_NORM_EPS    = 1e-6f;
 constexpr float ROPE_THETA      = 10000000.0f;
 
