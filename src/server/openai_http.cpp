@@ -34,7 +34,7 @@ void on_signal(int) {
 int main(int argc, char** argv) {
   using namespace qwen38;
   std::string repacked = "repacked", model_dir = "model", host = "127.0.0.1";
-  int port = 8080;
+  int port = 8338;
   server::ServerConfig config;
   // Eval default: run every cold FFN neuron. The sparse gate (--gate-factor 1.15) is faster
   // but made tool calling fail on a 291-token prompt in testing.

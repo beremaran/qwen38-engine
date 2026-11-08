@@ -6,7 +6,7 @@
 
 ```
 cmake --build build -j
-./bin/qwen38_server --port 8080
+./bin/qwen38_server --port 8338
 ```
 
 Start it from the repository root. It reads `./model/tokenizer.json` and `./repacked/*`.
@@ -14,7 +14,7 @@ Stop other programs that hold more than 2.5 GiB of VRAM first.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--host`, `--port` | `127.0.0.1`, `8080` | Listen address. |
+| `--host`, `--port` | `127.0.0.1`, `8338` | Listen address. |
 | `--model-name` | `qwen3.8-27b` | Name returned by `/v1/models`. |
 | `--reasoning` | `xhigh` | Reasoning level when a request does not set one: `off`, `low`, `medium`, `xhigh`. |
 | `--gate-factor` | `0` | `0` runs every FFN neuron. `1.15` is the fast sparse mode. See "Quality". |
