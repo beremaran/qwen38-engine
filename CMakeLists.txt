@@ -66,4 +66,5 @@ add_executable(qwen38_full_bench
   src/gpu/full_attn_16.cu
   src/gpu/gate_and_ffn_gpu.cu
 )
-target_link_libraries(qwen38_full_bench PRIVATE qwen38_arch_flags)
+target_link_libraries(qwen38_full_bench PRIVATE qwen38_arch_flags OpenMP::OpenMP_CXX)
+target_compile_options(qwen38_full_bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp>)

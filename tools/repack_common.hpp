@@ -119,27 +119,6 @@ inline void convert_bf16_to_fp32_array(const uint16_t* src, int count, float* ds
     for (int i = 0; i < count; ++i) dst[i] = bf16_to_fp32(src[i]);
 }
 
-// Quantizes a dense D_MODEL-length fp32 activation vector to Q8_K, for repacker
-// self-checks that need to replay a layer's forward pass against a reference.
-inline void quantize_row_q8_K_5120(const float* __restrict__ x, block_q8_K* __restrict__ y) {
-    for (int b = 0; b < BLOCKS_PER_COL; ++b) {
-        const float* xb = x + b * QK_K;
-        float max_abs = 0.f;
-        for (int i = 0; i < QK_K; ++i) max_abs = std::max(max_abs, std::abs(xb[i]));
-        const float iscale = max_abs > 0.f ? 127.f / max_abs : 0.f;
-        y[b].d = max_abs / 127.f;
-        for (int j = 0; j < 16; ++j) {
-            int sum = 0;
-            for (int i = 0; i < 16; ++i) {
-                int v = std::clamp((int)std::round(xb[16 * j + i] * iscale), -127, 127);
-                y[b].qs[16 * j + i] = (int8_t)v;
-                sum += v;
-            }
-            y[b].bsums[j] = (int16_t)sum;
-        }
-    }
-}
-
 // Zero-dependency mmap reader for one safetensors shard's header + BF16 payload.
 struct MappedShard {
     int fd = -1;

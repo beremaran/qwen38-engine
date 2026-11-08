@@ -8,34 +8,11 @@
 
 namespace qwen38 {
 
-// 1. Quantize FP32 activation vector x[5120] -> 20 blocks of block_q8_K (stays in L1d cache!)
-void quantize_row_q8_K_5120(const float* __restrict__ x, block_q8_K* __restrict__ y) {
-    for (int b = 0; b < BLOCKS_PER_COL; ++b) {
-        const float* xb = x + b * QK_K;
-        float max_abs = 0.f;
-        for (int i = 0; i < QK_K; ++i) max_abs = std::max(max_abs, std::abs(xb[i]));
-
-        if (max_abs == 0.f) {
-            y[b].d = 0.f;
-            std::memset(y[b].qs, 0, sizeof(y[b].qs));
-            std::memset(y[b].bsums, 0, sizeof(y[b].bsums));
-            continue;
-        }
-        const float iscale = 127.f / max_abs;
-        y[b].d = max_abs / 127.f;
-
-        for (int j = 0; j < 16; ++j) {
-            int sum = 0;
-            for (int i = 0; i < 16; ++i) {
-                int v = (int)std::round(xb[16 * j + i] * iscale);
-                v = std::clamp(v, -127, 127);
-                y[b].qs[16 * j + i] = (int8_t)v;
-                sum += v;
-            }
-            y[b].bsums[j] = (int16_t)sum;
-        }
-    }
-}
+// quantize_row_q8_K_5120 now lives in qwen38_common.hpp (included above),
+// shared with the repacker self-checks and the engine's lm_head step; this
+// file's copy was functionally identical (the explicit max_abs==0 branch
+// here and the shared version's iscale=0 branch both produce an all-zero
+// block), so it's dropped rather than kept as a second copy.
 
 // 2. Zen 4 AVX-512 VNNI Dot Product: u_j = dot(W_up_row[j], x_q8) across 5,120 elements (20 blocks)
 inline float avx512_vec_dot_q5_K_q8_K_5120(

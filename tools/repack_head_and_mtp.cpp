@@ -80,6 +80,14 @@ int main() {
     printf("[3/4] Copied embed_tokens: %d x %d BF16 (%.2f GiB, lossless).\n",
            VOCAB_SIZE, D_MODEL, (size_t)VOCAB_SIZE * D_MODEL * sizeof(uint16_t) / (1024.0 * 1024.0 * 1024.0));
 
+    // --- final norm, applied right before lm_head; milestone 7b never packed this either ---
+    float final_norm[D_MODEL];
+    convert_bf16_to_fp32_array(loader.must_get("model.language_model.norm.weight"), D_MODEL, final_norm);
+    FILE* f_norm = fopen("./repacked/qwen38_final_norm.bin", "wb");
+    if (!f_norm) { fprintf(stderr, "Failed to open qwen38_final_norm.bin\n"); return 1; }
+    fwrite(final_norm, sizeof(float), D_MODEL, f_norm);
+    fclose(f_norm);
+
     // --- MTP draft head ---
     MTPHeadWeights* mtp = new MTPHeadWeights();
 
