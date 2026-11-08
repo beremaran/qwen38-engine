@@ -1,0 +1,523 @@
+#include <atomic>
+#include <chrono>
+#include <fstream>
+#include <thread>
+
+#include "src/chat/text.hpp"
+#include "src/server/routes.hpp"
+#include "tests/check.hpp"
+#include "tests/scripted_backend.hpp"
+
+using namespace qwen38;
+using server::Json;
+
+namespace {
+
+const int kImEnd = 248046;
+
+struct Fixture {
+  std::unique_ptr<Tokenizer> tok = Tokenizer::load("model/tokenizer.json");
+  qwen38_test::ScriptedBackend backend;
+  std::unique_ptr<server::Generator> generator;
+  server::ServerConfig config;
+  httplib::Server http;
+  std::thread thread;
+  int port = 0;
+
+  Fixture() {
+    config.context_tokens = backend.max_prompt_limit;
+    generator = std::make_unique<server::Generator>(backend, *tok);
+    server::register_routes(http, *generator, config);
+    port = http.bind_to_any_port("127.0.0.1");
+    thread = std::thread([this] { http.listen_after_bind(); });
+    http.wait_until_ready();
+  }
+  ~Fixture() {
+    http.stop();
+    thread.join();
+  }
+
+  // Queues what the "model" says next: text is encoded, then the end-of-turn token.
+  void say(const std::string& text) {
+    std::vector<int> ids = tok->encode(text);
+    ids.push_back(kImEnd);
+    backend.scripts.push_back(std::move(ids));
+  }
+
+  httplib::Result post(const std::string& path, const Json& body) {
+    httplib::Client c("127.0.0.1", port);
+    c.set_read_timeout(30, 0);
+    return c.Post(path, server::dump_json(body), "application/json");
+  }
+  httplib::Result post_raw(const std::string& path, const std::string& body) {
+    httplib::Client c("127.0.0.1", port);
+    return c.Post(path, body, "application/json");
+  }
+  std::string last_prompt_text() const {
+    std::string out;
+    for (int id : backend.prompts.back()) out += tok->token_bytes(id);
+    return out;
+  }
+};
+
+Json parse(const std::string& s) {
+  return Json::parse(s);
+}
+
+struct Sse {
+  std::vector<std::pair<std::string, Json>> events;  // (event name or "", data)
+  bool done = false;
+};
+
+Sse parse_sse(const std::string& body) {
+  Sse out;
+  size_t pos = 0;
+  while (pos < body.size()) {
+    size_t end = body.find("\n\n", pos);
+    if (end == std::string::npos) end = body.size();
+    const std::string block = body.substr(pos, end - pos);
+    pos = end + 2;
+    std::string name, data;
+    size_t line = 0;
+    while (line < block.size()) {
+      size_t eol = block.find('\n', line);
+      if (eol == std::string::npos) eol = block.size();
+      const std::string l = block.substr(line, eol - line);
+      if (l.rfind("event: ", 0) == 0)
+        name = l.substr(7);
+      else if (l.rfind("data: ", 0) == 0)
+        data = l.substr(6);
+      line = eol + 1;
+    }
+    if (data == "[DONE]")
+      out.done = true;
+    else if (!data.empty())
+      out.events.emplace_back(name, Json::parse(data));
+  }
+  return out;
+}
+
+Json chat_request(const std::string& user, Json extra = Json::object()) {
+  Json body = {{"model", "x"}, {"messages", Json::array({{{"role", "user"}, {"content", user}}})}};
+  for (auto& [k, v] : extra.items()) body[k] = v;
+  return body;
+}
+
+const Json kBashTool = Json::parse(
+    R"({"type":"function","function":{"name":"bash","description":"run","parameters":{"type":"object","properties":{"cmd":{"type":"string"},"timeout":{"type":"integer"}}}}})");
+const char* kToolCallText =
+    "Let me look.\n</think>\n\nRunning.\n\n<tool_call>\n<function=bash>\n<parameter=cmd>\nls "
+    "-la\n</parameter>\n<parameter=timeout>\n30\n</parameter>\n</function>\n</tool_call>";
+
+void expect_error(Fixture& f, const std::string& path, const Json& body, int status, const std::string& code, const std::string& label) {
+  const auto r = f.post(path, body);
+  CHECK_MSG(r && r->status == status, label << ": status " << (r ? r->status : -1));
+  if (r && r->status == status) CHECK_MSG(parse(r->body)["error"]["code"] == code, label << ": code " << r->body);
+}
+
+}  // namespace
+
+int main() {
+  if (!std::ifstream("model/tokenizer.json")) return 77;
+  Fixture f;
+
+  // Discovery.
+  {
+    const auto h = httplib::Client("127.0.0.1", f.port).Get("/health");
+    CHECK(h && h->status == 200);
+    const auto m = httplib::Client("127.0.0.1", f.port).Get("/v1/models");
+    CHECK(m && parse(m->body)["data"][0]["id"] == "qwen3.8-27b");
+    CHECK(m && parse(m->body)["data"][0]["max_model_len"] == f.backend.max_prompt_limit);
+  }
+
+  // Chat completion, thinking on: reasoning split from content, model-card sampling.
+  {
+    f.say("The user greets me.\n</think>\n\nHello there!");
+    const auto r = f.post("/v1/chat/completions", chat_request("Hi"));
+    CHECK(r && r->status == 200);
+    const Json j = parse(r->body);
+    CHECK(j["object"] == "chat.completion");
+    CHECK(j["choices"][0]["message"]["content"] == "Hello there!");
+    CHECK(j["choices"][0]["message"]["reasoning_content"] == "The user greets me.");
+    CHECK(j["choices"][0]["finish_reason"] == "stop");
+    CHECK(j["usage"]["prompt_tokens"] == static_cast<int>(f.backend.prompts.back().size()));
+    CHECK(j["usage"]["completion_tokens"] ==
+          static_cast<int>(f.backend.scripts.empty() ? f.tok->encode("The user greets me.\n</think>\n\nHello there!").size() : -1));
+    CHECK(j["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() > 0);
+    const SamplingParams& s = f.backend.sampling.back();
+    CHECK(s.temperature == 1.0f && s.top_p == 0.95f && s.top_k == 20 && s.min_p == 0.0f && s.presence_penalty == 0.0f &&
+          s.repetition_penalty == 1.0f);
+    CHECK(f.last_prompt_text().find("<|im_start|>assistant\n<think>\n") != std::string::npos);
+    CHECK(f.last_prompt_text().find("Reasoning effort is set to xhigh") != std::string::npos);
+  }
+
+  // Thinking off switches to the instruct sampling set and a closed think block.
+  {
+    f.say("Hello!");
+    const auto r = f.post("/v1/chat/completions", chat_request("Hi", {{"chat_template_kwargs", {{"enable_thinking", false}}}}));
+    CHECK(r && r->status == 200);
+    CHECK(parse(r->body)["choices"][0]["message"]["content"] == "Hello!");
+    CHECK(!parse(r->body)["choices"][0]["message"].contains("reasoning_content"));
+    const SamplingParams& s = f.backend.sampling.back();
+    CHECK(s.temperature == 0.7f && s.top_p == 0.8f && s.top_k == 20 && s.presence_penalty == 1.5f);
+    CHECK(f.last_prompt_text().find("<think>\n\n</think>\n\n") != std::string::npos);
+  }
+
+  // Explicit sampling fields win over mode defaults; reasoning effort reaches the template.
+  {
+    f.say("a\n</think>\n\nb");
+    const auto r = f.post("/v1/chat/completions", chat_request("Hi", {{"temperature", 0.2},
+                                                                      {"top_p", 0.5},
+                                                                      {"top_k", 5},
+                                                                      {"min_p", 0.1},
+                                                                      {"presence_penalty", 0.3},
+                                                                      {"repetition_penalty", 1.1},
+                                                                      {"seed", 99},
+                                                                      {"reasoning_effort", "low"}}));
+    CHECK(r && r->status == 200);
+    const SamplingParams& s = f.backend.sampling.back();
+    CHECK(s.temperature == 0.2f && s.top_p == 0.5f && s.top_k == 5 && s.min_p == 0.1f && s.presence_penalty == 0.3f &&
+          s.repetition_penalty == 1.1f);
+    CHECK(s.seed && *s.seed == 99);
+    CHECK(f.last_prompt_text().find("Reasoning effort is set to low") != std::string::npos);
+    f.say("a\n</think>\n\nb");
+    f.post("/v1/chat/completions", chat_request("Hi", {{"reasoning_effort", "medium"}}));
+    CHECK(f.last_prompt_text().find("Reasoning effort is set") == std::string::npos);
+  }
+
+  // Tool calls become structured, with a call id and JSON-string arguments.
+  {
+    f.say(kToolCallText);
+    const auto r = f.post("/v1/chat/completions", chat_request("list", {{"tools", Json::array({kBashTool})}}));
+    CHECK(r && r->status == 200);
+    const Json msg = parse(r->body)["choices"][0]["message"];
+    CHECK(parse(r->body)["choices"][0]["finish_reason"] == "tool_calls");
+    CHECK(msg["content"] == "Running.");
+    CHECK(msg["tool_calls"].size() == 1);
+    CHECK(msg["tool_calls"][0]["id"].get<std::string>().rfind("call_", 0) == 0);
+    CHECK(msg["tool_calls"][0]["function"]["name"] == "bash");
+    CHECK(parse(msg["tool_calls"][0]["function"]["arguments"].get<std::string>()) == parse(R"({"cmd":"ls -la","timeout":30})"));
+    CHECK(f.last_prompt_text().find("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\"") != std::string::npos);
+  }
+
+  // A tool call alone gives null content.
+  {
+    f.say("x\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=cmd>\npwd\n</parameter>\n</function>\n</tool_call>");
+    const auto r = f.post("/v1/chat/completions", chat_request("pwd", {{"tools", Json::array({kBashTool})}}));
+    CHECK(parse(r->body)["choices"][0]["message"]["content"].is_null());
+  }
+
+  // Tool results and prior calls render into the prompt.
+  {
+    f.say("done\n</think>\n\nOK");
+    const Json body = {
+        {"messages",
+         Json::array(
+             {{{"role", "user"}, {"content", "go"}},
+              {{"role", "assistant"},
+               {"content", nullptr},
+               {"reasoning_content", "plan"},
+               {"tool_calls",
+                Json::array({{{"id", "c1"}, {"type", "function"}, {"function", {{"name", "bash"}, {"arguments", "{\"cmd\":\"ls\"}"}}}}})}},
+              {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "file.txt"}}})},
+        {"tools", Json::array({kBashTool})}};
+    const auto r = f.post("/v1/chat/completions", body);
+    CHECK(r && r->status == 200);
+    const std::string p = f.last_prompt_text();
+    CHECK(p.find("<think>\nplan\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</"
+                 "tool_call><|im_end|>") != std::string::npos);
+    CHECK(p.find("<|im_start|>user\n<tool_response>\nfile.txt\n</tool_response><|im_end|>") != std::string::npos);
+  }
+
+  // preserve_thinking=false drops old thinking, default keeps it.
+  {
+    const Json history = Json::array({{{"role", "user"}, {"content", "q1"}},
+                                      {{"role", "assistant"}, {"content", "a1"}, {"reasoning_content", "old thought"}},
+                                      {{"role", "user"}, {"content", "q2"}}});
+    f.say("x\n</think>\n\ny");
+    f.post("/v1/chat/completions", {{"messages", history}});
+    CHECK(f.last_prompt_text().find("old thought") != std::string::npos);
+    f.say("x\n</think>\n\ny");
+    f.post("/v1/chat/completions", {{"messages", history}, {"chat_template_kwargs", {{"preserve_thinking", false}}}});
+    CHECK(f.last_prompt_text().find("old thought") == std::string::npos);
+  }
+
+  // Reasoning the client does not echo is restored, so the history matches what the model wrote.
+  {
+    f.say("my private plan\n</think>\n\nThe answer is 42.");
+    f.post("/v1/chat/completions", chat_request("What is the answer?"));
+    f.say("x\n</think>\n\ny");
+    const Json history = Json::array({{{"role", "user"}, {"content", "What is the answer?"}},
+                                      {{"role", "assistant"}, {"content", "The answer is 42."}},
+                                      {{"role", "user"}, {"content", "Sure?"}}});
+    f.post("/v1/chat/completions", {{"messages", history}});
+    CHECK_MSG(f.last_prompt_text().find("<think>\nmy private plan\n</think>\n\nThe answer is 42.") != std::string::npos,
+              f.last_prompt_text());
+  }
+
+  // Token limit ends the turn with finish_reason length.
+  {
+    f.say("long long thought without end");
+    const auto r = f.post("/v1/chat/completions", chat_request("Hi", {{"max_tokens", 3}}));
+    CHECK(r && parse(r->body)["choices"][0]["finish_reason"] == "length");
+    CHECK(parse(r->body)["usage"]["completion_tokens"] == 3);
+    CHECK(f.backend.max_new_requested.back() == 3);
+  }
+
+  // Streaming chat completion.
+  {
+    f.say(kToolCallText);
+    const auto r = f.post(
+        "/v1/chat/completions",
+        chat_request("list", {{"tools", Json::array({kBashTool})}, {"stream", true}, {"stream_options", {{"include_usage", true}}}}));
+    CHECK(r && r->status == 200);
+    CHECK(r && r->get_header_value("Content-Type").find("text/event-stream") == 0);
+    const Sse sse = parse_sse(r->body);
+    CHECK(sse.done);
+    CHECK(sse.events.front().second["choices"][0]["delta"]["role"] == "assistant");
+    std::string reasoning, content;
+    int tool_chunks = 0;
+    Json finish = nullptr;
+    for (const auto& [name, e] : sse.events) {
+      if (e["choices"].empty()) continue;
+      const Json& d = e["choices"][0]["delta"];
+      if (d.contains("reasoning_content")) reasoning += d["reasoning_content"].get<std::string>();
+      if (d.contains("content")) content += d["content"].get<std::string>();
+      if (d.contains("tool_calls")) {
+        ++tool_chunks;
+        CHECK(d["tool_calls"][0]["index"] == 0);
+      }
+      if (!e["choices"][0]["finish_reason"].is_null()) finish = e["choices"][0]["finish_reason"];
+    }
+    CHECK(reasoning == "Let me look.");
+    CHECK(content == "Running.");
+    CHECK(tool_chunks == 1);
+    CHECK(finish == "tool_calls");
+    CHECK(sse.events.back().second["choices"].empty() && sse.events.back().second["usage"]["total_tokens"].get<int>() > 0);
+  }
+
+  // Responses API, non-streaming: reasoning, message and function_call items.
+  {
+    f.say(kToolCallText);
+    const auto r = f.post(
+        "/v1/responses",
+        {{"input", "list"},
+         {"instructions", "Be brief."},
+         {"tools",
+          Json::array(
+              {{{"type", "function"}, {"name", "bash"}, {"description", "run"}, {"parameters", kBashTool["function"]["parameters"]}}})}});
+    CHECK(r && r->status == 200);
+    const Json j = parse(r->body);
+    CHECK(j["object"] == "response" && j["status"] == "completed");
+    CHECK(j["output"].size() == 3);
+    CHECK(j["output"][0]["type"] == "reasoning" && j["output"][0]["content"][0]["text"] == "Let me look.");
+    CHECK(j["output"][1]["type"] == "message" && j["output"][1]["content"][0]["text"] == "Running.");
+    CHECK(j["output"][2]["type"] == "function_call" && j["output"][2]["name"] == "bash");
+    CHECK(parse(j["output"][2]["arguments"].get<std::string>()) == parse(R"({"cmd":"ls -la","timeout":30})"));
+    CHECK(j["usage"]["input_tokens"] == static_cast<int>(f.backend.prompts.back().size()));
+    CHECK(f.last_prompt_text().find("<|im_start|>system\n") != std::string::npos &&
+          f.last_prompt_text().find("Be brief.") != std::string::npos);
+    CHECK(f.last_prompt_text().find("\"function\": {\"name\": \"bash\", \"description\": \"run\"") != std::string::npos);
+  }
+
+  // Responses input items: reasoning + function_call + function_call_output rebuild the history.
+  {
+    f.say("fine\n</think>\n\nall good");
+    const Json input =
+        Json::array({{{"type", "message"}, {"role", "user"}, {"content", Json::array({{{"type", "input_text"}, {"text", "go"}}})}},
+                     {{"type", "reasoning"},
+                      {"summary", Json::array()},
+                      {"content", Json::array({{{"type", "reasoning_text"}, {"text", "thinking hard"}}})}},
+                     {{"type", "function_call"}, {"call_id", "c9"}, {"name", "bash"}, {"arguments", "{\"cmd\":\"ls\"}"}},
+                     {{"type", "function_call_output"}, {"call_id", "c9"}, {"output", "a.txt"}}});
+    const auto r = f.post(
+        "/v1/responses",
+        {{"input", input}, {"tools", Json::array({{{"type", "function"}, {"name", "bash"}, {"parameters", {{"type", "object"}}}}})}});
+    CHECK(r && r->status == 200);
+    const std::string p = f.last_prompt_text();
+    CHECK_MSG(
+        p.find("<think>\nthinking hard\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=cmd>\nls\n</parameter>") != std::string::npos,
+        p);
+    CHECK(p.find("<tool_response>\na.txt\n</tool_response>") != std::string::npos);
+  }
+
+  // Responses reasoning object and incomplete status.
+  {
+    f.say("endless thought");
+    const auto r = f.post("/v1/responses", {{"input", "hi"}, {"reasoning", {{"effort", "low"}}}, {"max_output_tokens", 2}});
+    CHECK(r && r->status == 200);
+    CHECK(parse(r->body)["status"] == "incomplete" && parse(r->body)["incomplete_details"]["reason"] == "max_output_tokens");
+    CHECK(f.last_prompt_text().find("Reasoning effort is set to low") != std::string::npos);
+  }
+
+  // Responses streaming: event order, increasing sequence numbers, deltas that add up.
+  {
+    f.say(kToolCallText);
+    const auto r =
+        f.post("/v1/responses",
+               {{"input", "list"},
+                {"stream", true},
+                {"tools", Json::array({{{"type", "function"}, {"name", "bash"}, {"parameters", kBashTool["function"]["parameters"]}}})}});
+    CHECK(r && r->status == 200);
+    const Sse sse = parse_sse(r->body);
+    std::vector<std::string> names;
+    int last_seq = -1;
+    std::string reasoning, text, args;
+    for (const auto& [name, e] : sse.events) {
+      names.push_back(name);
+      CHECK(e["type"] == name);
+      CHECK_MSG(e["sequence_number"].get<int>() == last_seq + 1, "sequence jumped at " << name);
+      last_seq = e["sequence_number"];
+      if (name == "response.reasoning_text.delta") reasoning += e["delta"].get<std::string>();
+      if (name == "response.output_text.delta") text += e["delta"].get<std::string>();
+      if (name == "response.function_call_arguments.delta") args += e["delta"].get<std::string>();
+    }
+    CHECK(reasoning == "Let me look." && text == "Running.");
+    CHECK(parse(args) == parse(R"({"cmd":"ls -la","timeout":30})"));
+    CHECK(names.front() == "response.created" && names[1] == "response.in_progress" && names.back() == "response.completed");
+    const std::vector<std::string> order = {"response.output_item.added",
+                                            "response.reasoning_text.delta",
+                                            "response.reasoning_text.done",
+                                            "response.output_item.done",
+                                            "response.output_item.added",
+                                            "response.content_part.added",
+                                            "response.output_text.delta",
+                                            "response.output_text.done",
+                                            "response.content_part.done",
+                                            "response.output_item.done",
+                                            "response.output_item.added",
+                                            "response.function_call_arguments.delta",
+                                            "response.function_call_arguments.done",
+                                            "response.output_item.done"};
+    size_t at = 2;
+    for (const auto& want : order) {
+      while (at < names.size() && names[at] != want) ++at;
+      CHECK_MSG(at < names.size(), "missing event " << want);
+      ++at;
+    }
+    const Json& final_response = sse.events.back().second["response"];
+    CHECK(final_response["output"].size() == 3 && final_response["output"][2]["type"] == "function_call");
+  }
+
+  // Invalid UTF-8 from the model must not break JSON encoding.
+  {
+    int bad_byte_token = -1;
+    for (int id = 0; id < 248077 && bad_byte_token < 0; ++id) {
+      if (f.tok->token_bytes(id) == std::string(1, '\xff')) bad_byte_token = id;
+    }
+    CHECK(bad_byte_token >= 0);
+    std::vector<int> script = f.tok->encode("ok\n</think>\n\nbad: ");
+    script.push_back(bad_byte_token);
+    script.push_back(kImEnd);
+    f.backend.scripts.push_back(script);
+    const auto r = f.post("/v1/chat/completions", chat_request("x"));
+    CHECK(r && r->status == 200);
+    CHECK(r && parse(r->body)["choices"][0]["message"]["content"].get<std::string>().rfind("bad: ", 0) == 0);
+  }
+
+  // Concurrent requests are serialized, not interleaved or dropped.
+  {
+    for (int i = 0; i < 4; ++i) f.say("t\n</think>\n\nanswer");
+    std::vector<std::thread> threads;
+    std::atomic<int> ok{0};
+    for (int i = 0; i < 4; ++i) {
+      threads.emplace_back([&] {
+        const auto r = f.post("/v1/chat/completions", chat_request("parallel"));
+        if (r && r->status == 200 && parse(r->body)["choices"][0]["message"]["content"] == "answer") ++ok;
+      });
+    }
+    for (auto& t : threads) t.join();
+    CHECK(ok == 4);
+  }
+
+  // Rejections at the boundary. Each names the field and never reaches the backend.
+  {
+    const size_t calls_before = f.backend.prompts.size();
+    const Json user = Json::array({{{"role", "user"}, {"content", "x"}}});
+    CHECK(f.post_raw("/v1/chat/completions", "{not json")->status == 400);
+    CHECK(f.post_raw("/v1/chat/completions", "[1,2]")->status == 400);
+    expect_error(f, "/v1/chat/completions", {{"messages", Json::array()}}, 400, "invalid_value", "empty messages");
+    expect_error(f, "/v1/chat/completions", Json::object(), 400, "invalid_value", "missing messages");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"stop", "END"}}, 400, "unsupported_value", "stop");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"n", 2}}, 400, "unsupported_value", "n");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"logprobs", true}}, 400, "unsupported_value", "logprobs");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"frequency_penalty", 0.5}}, 400, "unsupported_value",
+                 "frequency_penalty");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"top_p", 0}}, 400, "invalid_value", "top_p 0");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"temperature", -1}}, 400, "invalid_value", "negative temperature");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"temperature", "hot"}}, 400, "invalid_type", "string temperature");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"top_k", 2.5}}, 400, "invalid_value", "fractional top_k");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"max_tokens", 0}}, 400, "invalid_value", "max_tokens 0");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"max_tokens", 1.5}}, 400, "invalid_value", "fractional max_tokens");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"reasoning_effort", "extreme"}}, 400, "invalid_value", "effort");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"chat_template_kwargs", "oops"}}, 400, "invalid_type", "kwargs type");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"tool_choice", "required"}}, 400, "unsupported_value", "tool_choice");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"tools", Json::array({{{"type", "retrieval"}}})}}, 400,
+                 "unsupported_value", "tool type");
+    expect_error(f, "/v1/chat/completions",
+                 {{"messages",
+                   Json::array({{{"role", "user"}, {"content", Json::array({{{"type", "image_url"}, {"image_url", {{"url", "x"}}}}})}}})}},
+                 400, "unsupported_value", "image");
+    expect_error(f, "/v1/chat/completions", {{"messages", Json::array({{{"role", "wizard"}, {"content", "x"}}})}}, 400, "invalid_value",
+                 "role");
+    expect_error(
+        f, "/v1/chat/completions",
+        {{"messages", Json::array({{{"role", "user"}, {"content", "x"}},
+                                   {{"role", "assistant"},
+                                    {"content", ""},
+                                    {"tool_calls", Json::array({{{"function", {{"name", "bash"}, {"arguments", "{broken"}}}}})}}})}},
+        400, "invalid_value", "bad arguments");
+    expect_error(f, "/v1/chat/completions", {{"messages", Json::array({{{"role", "assistant"}, {"content", "only assistant"}}})}}, 400,
+                 "invalid_conversation", "no user turn");
+    expect_error(f, "/v1/chat/completions",
+                 {{"messages", Json::array({{{"role", "user"}, {"content", "x"}}, {{"role", "system"}, {"content", "late"}}})}}, 400,
+                 "invalid_conversation", "late system");
+    expect_error(f, "/v1/responses", {{"input", "x"}, {"previous_response_id", "resp_1"}}, 400, "unsupported_value",
+                 "previous_response_id");
+    expect_error(f, "/v1/responses", Json::object(), 400, "invalid_value", "missing input");
+    expect_error(f, "/v1/responses", {{"input", 7}}, 400, "invalid_type", "input type");
+    expect_error(f, "/v1/responses", {{"input", Json::array({{{"type", "web_search_call"}}})}}, 400, "unsupported_value", "item type");
+    expect_error(f, "/v1/responses", {{"input", "x"}, {"tools", Json::array({{{"type", "web_search"}}})}}, 400, "unsupported_value",
+                 "hosted tool");
+    expect_error(f, "/v1/responses",
+                 {{"input", Json::array({{{"role", "user"}, {"content", Json::array({{{"type", "input_image"}, {"image_url", "x"}}})}}})}},
+                 400, "unsupported_value", "input_image");
+    CHECK_MSG(f.backend.prompts.size() == calls_before, "a rejected request reached the backend");
+
+    // Leading system messages merge instead of failing.
+    f.say("x\n</think>\n\ny");
+    const auto merged = f.post("/v1/chat/completions", {{"messages", Json::array({{{"role", "system"}, {"content", "A"}},
+                                                                                  {{"role", "developer"}, {"content", "B"}},
+                                                                                  {{"role", "user"}, {"content", "x"}}})}});
+    CHECK(merged && merged->status == 200);
+    CHECK(f.last_prompt_text().find("A\n\nB") != std::string::npos);
+  }
+
+  // Prompt longer than the window: a plain 400 for both modes, never a half-started stream.
+  {
+    f.backend.max_prompt_limit = 10;
+    expect_error(f, "/v1/chat/completions", chat_request("hello"), 400, "context_length_exceeded", "too long");
+    expect_error(f, "/v1/chat/completions", chat_request("hello", {{"stream", true}}), 400, "context_length_exceeded", "too long stream");
+    expect_error(f, "/v1/responses", {{"input", "hello"}, {"stream", true}}, 400, "context_length_exceeded", "too long responses stream");
+    f.backend.max_prompt_limit = 100000;
+  }
+
+  // A client that stops reading ends generation early and leaves the server healthy.
+  {
+    std::vector<int> script = f.tok->encode("think\n</think>\n\n" + std::string(400, 'x'));
+    for (int i = 0; i < 50; ++i) script.push_back(script.back());
+    f.backend.scripts.push_back(script);
+    server::Generator& gen = *f.generator;
+    server::GenerationRequest req;
+    req.conversation.messages.push_back({chat::Role::User, "hi", "", {}});
+    int seen = 0;
+    const auto plan = gen.plan(req);
+    const auto before = f.backend.tokens_delivered;
+    const auto result = gen.run(plan, [&](const server::StreamEvent&) { return ++seen < 3; }, nullptr);
+    CHECK(result.cancelled);
+    CHECK_MSG(f.backend.tokens_delivered - before < 40, "generation kept going after cancel");
+    f.say("a\n</think>\n\nb");
+    CHECK(f.post("/v1/chat/completions", chat_request("again"))->status == 200);
+  }
+  return qwen38_test::finish();
+}

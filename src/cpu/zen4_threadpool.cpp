@@ -1,7 +1,9 @@
 #include "../../qwen38_common.hpp"
 #include <pthread.h>
 #include <sched.h>
+#include <chrono>
 #include <cstring>
+#include <thread>
 
 // One persistent, core-pinned worker per Zen 4 core. Spins on the shared
 // CpuSpinControl struct (never touched by PCIe DMA, so it stays in local L3)
@@ -31,12 +33,27 @@ void zen4_full_engine_worker(
     const int word_start = core_id * MASK_WORDS_PER_CORE;
     const int word_end   = word_start + MASK_WORDS_PER_CORE;
 
+    // Spin budget before parking. Gaps inside a decode step stay far below this,
+    // so only an idle server ever sleeps, and it wakes within one sleep period.
+    constexpr auto kParkAfter = std::chrono::milliseconds(20);
+    constexpr auto kParkSleep = std::chrono::microseconds(200);
+    constexpr auto kDeepIdleAfter = std::chrono::seconds(1);
+    constexpr auto kDeepSleep = std::chrono::milliseconds(2);
+    auto idle_since = std::chrono::steady_clock::now();
+
     for (int step = 0; ; ++step) {
         // Spin on pure CPU atomic (never touched by PCIe DMA!)
+        unsigned spins = 0;
         while (ctrl->cpu_start_layer.load(std::memory_order_acquire) < step) {
             if (ctrl->shutdown_flag.load(std::memory_order_relaxed)) return;
             _mm_pause();
+            if ((++spins & 1023u) == 0) {
+                const auto idle = std::chrono::steady_clock::now() - idle_since;
+                if (idle > kDeepIdleAfter) std::this_thread::sleep_for(kDeepSleep);
+                else if (idle > kParkAfter) std::this_thread::sleep_for(kParkSleep);
+            }
         }
+        idle_since = std::chrono::steady_clock::now();
 
         const int layer_id = step % N_LAYERS;
         const NeuronPacket_Q5K* packets = ram_cpu_neurons + (size_t)layer_id * D_FFN_CPU_SLICE;
@@ -67,6 +84,7 @@ void zen4_full_engine_worker(
             }
         }
         ctrl->cpu_done_count.fetch_add(1, std::memory_order_release);
+        idle_since = std::chrono::steady_clock::now();
     }
 }
 

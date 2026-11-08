@@ -64,9 +64,9 @@ target_compile_options(check_mtp_head PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompi
 add_executable(repack_head_and_mtp tools/repack_head_and_mtp.cpp)
 target_link_libraries(repack_head_and_mtp PRIVATE qwen38_arch_flags OpenMP::OpenMP_CXX)
 
-# --- milestone 7 (the real engine): driver + CPU workers + GPU kernels ---
-add_executable(qwen38_full_bench
-  qwen38_full_64layer_bench.cu
+# --- the engine: GPU kernels + CPU workers + driver, shared by bench and server ---
+add_library(qwen38_engine STATIC
+  src/engine/engine.cu
   src/cpu/zen4_fused_ffn.cpp
   src/cpu/zen4_threadpool.cpp
   src/gpu/deltanet_48.cu
@@ -74,5 +74,61 @@ add_executable(qwen38_full_bench
   src/gpu/gate_and_ffn_gpu.cu
   src/gpu/mtp_head.cu
 )
-target_link_libraries(qwen38_full_bench PRIVATE qwen38_arch_flags OpenMP::OpenMP_CXX)
-target_compile_options(qwen38_full_bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp>)
+target_link_libraries(qwen38_engine PUBLIC qwen38_arch_flags OpenMP::OpenMP_CXX qwen38_sampler)
+target_compile_options(qwen38_engine PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp>)
+
+# --- server stack: tokenizer, chat, engine, HTTP ---
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
+pkg_check_modules(ICU REQUIRED IMPORTED_TARGET icu-uc)
+
+add_library(qwen38_sampler STATIC src/engine/sampler.cpp)
+target_include_directories(qwen38_sampler PUBLIC ${CMAKE_SOURCE_DIR})
+
+add_library(qwen38_tokenizer STATIC src/tokenizer/tokenizer.cpp)
+target_include_directories(qwen38_tokenizer PUBLIC ${CMAKE_SOURCE_DIR})
+target_link_libraries(qwen38_tokenizer PUBLIC PkgConfig::PCRE2 PkgConfig::ICU)
+target_compile_options(qwen38_tokenizer PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+
+add_library(qwen38_chat STATIC src/chat/prompt.cpp src/chat/text.cpp src/chat/output_parser.cpp)
+target_include_directories(qwen38_chat PUBLIC ${CMAKE_SOURCE_DIR})
+target_link_libraries(qwen38_chat PUBLIC qwen38_tokenizer)
+target_compile_options(qwen38_chat PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+
+add_library(qwen38_httplib STATIC third_party/cpp-httplib/httplib.cpp)
+target_include_directories(qwen38_httplib PUBLIC ${CMAKE_SOURCE_DIR})
+target_link_libraries(qwen38_httplib PUBLIC Threads::Threads)
+
+add_library(qwen38_server_lib STATIC
+  src/server/generation.cpp
+  src/server/request_options.cpp
+  src/server/wire.cpp
+  src/server/chat_completions.cpp
+  src/server/responses.cpp
+  src/server/routes.cpp
+)
+target_include_directories(qwen38_server_lib PUBLIC ${CMAKE_SOURCE_DIR})
+target_link_libraries(qwen38_server_lib PUBLIC qwen38_chat qwen38_sampler qwen38_httplib)
+target_compile_options(qwen38_server_lib PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+
+enable_testing()
+function(qwen38_add_test name)
+  add_executable(${name} tests/${name}.cpp)
+  target_link_libraries(${name} PRIVATE ${ARGN})
+  add_test(NAME ${name} COMMAND ${name} WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+endfunction()
+
+qwen38_add_test(test_tokenizer qwen38_tokenizer)
+qwen38_add_test(test_sampler qwen38_sampler)
+qwen38_add_test(test_prompt qwen38_chat)
+qwen38_add_test(test_output_parser qwen38_chat)
+qwen38_add_test(test_server_http qwen38_server_lib)
+
+add_executable(qwen38_full_bench qwen38_full_64layer_bench.cpp)
+target_link_libraries(qwen38_full_bench PRIVATE qwen38_engine qwen38_tokenizer)
+
+qwen38_add_test(test_engine_continuation qwen38_engine qwen38_tokenizer)
+
+add_executable(qwen38_server src/server/openai_http.cpp)
+target_link_libraries(qwen38_server PRIVATE qwen38_server_lib qwen38_engine)

@@ -1,0 +1,1999 @@
+[
+ {
+  "name": "plain-user-xhigh",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello"
+   }
+  ],
+  "tools": [],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "system-user-xhigh",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are terse."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": [],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nYou are terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "tools-system-xhigh",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be careful."
+   },
+   {
+    "role": "user",
+    "content": "list files"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   }
+  ],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nBe careful.<|im_end|>\n<|im_start|>user\nlist files<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "tools-nosystem-xhigh",
+  "messages": [
+   {
+    "role": "user",
+    "content": "list files"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Edit \"a\" file\nwith newline\t tab",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "ratio": {
+        "type": "number",
+        "default": 1.0
+       },
+       "tiny": {
+        "type": "number",
+        "default": 1e-05
+       },
+       "big": {
+        "type": "integer",
+        "default": 12345678901234
+       },
+       "on": {
+        "type": "boolean",
+        "default": true
+       },
+       "none": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "default": null
+       }
+      }
+     }
+    }
+   }
+  ],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"edit\", \"description\": \"Edit \\\"a\\\" file\\nwith newline\\t tab\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"ratio\": {\"type\": \"number\", \"default\": 1.0}, \"tiny\": {\"type\": \"number\", \"default\": 1e-05}, \"big\": {\"type\": \"integer\", \"default\": 12345678901234}, \"on\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"type\": [\"string\", \"null\"], \"default\": null}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nlist files<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "plain-user-medium",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello"
+   }
+  ],
+  "tools": [],
+  "reasoning": "medium",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "system-user-medium",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are terse."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": [],
+  "reasoning": "medium",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "tools-system-medium",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be careful."
+   },
+   {
+    "role": "user",
+    "content": "list files"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   }
+  ],
+  "reasoning": "medium",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nBe careful.<|im_end|>\n<|im_start|>user\nlist files<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "tools-nosystem-medium",
+  "messages": [
+   {
+    "role": "user",
+    "content": "list files"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Edit \"a\" file\nwith newline\t tab",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "ratio": {
+        "type": "number",
+        "default": 1.0
+       },
+       "tiny": {
+        "type": "number",
+        "default": 1e-05
+       },
+       "big": {
+        "type": "integer",
+        "default": 12345678901234
+       },
+       "on": {
+        "type": "boolean",
+        "default": true
+       },
+       "none": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "default": null
+       }
+      }
+     }
+    }
+   }
+  ],
+  "reasoning": "medium",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"edit\", \"description\": \"Edit \\\"a\\\" file\\nwith newline\\t tab\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"ratio\": {\"type\": \"number\", \"default\": 1.0}, \"tiny\": {\"type\": \"number\", \"default\": 1e-05}, \"big\": {\"type\": \"integer\", \"default\": 12345678901234}, \"on\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"type\": [\"string\", \"null\"], \"default\": null}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nlist files<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "plain-user-low",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello"
+   }
+  ],
+  "tools": [],
+  "reasoning": "low",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "system-user-low",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are terse."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": [],
+  "reasoning": "low",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.\n\nYou are terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "tools-system-low",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be careful."
+   },
+   {
+    "role": "user",
+    "content": "list files"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   }
+  ],
+  "reasoning": "low",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nBe careful.<|im_end|>\n<|im_start|>user\nlist files<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "tools-nosystem-low",
+  "messages": [
+   {
+    "role": "user",
+    "content": "list files"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Edit \"a\" file\nwith newline\t tab",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "ratio": {
+        "type": "number",
+        "default": 1.0
+       },
+       "tiny": {
+        "type": "number",
+        "default": 1e-05
+       },
+       "big": {
+        "type": "integer",
+        "default": 12345678901234
+       },
+       "on": {
+        "type": "boolean",
+        "default": true
+       },
+       "none": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "default": null
+       }
+      }
+     }
+    }
+   }
+  ],
+  "reasoning": "low",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"edit\", \"description\": \"Edit \\\"a\\\" file\\nwith newline\\t tab\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"ratio\": {\"type\": \"number\", \"default\": 1.0}, \"tiny\": {\"type\": \"number\", \"default\": 1e-05}, \"big\": {\"type\": \"integer\", \"default\": 12345678901234}, \"on\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"type\": [\"string\", \"null\"], \"default\": null}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nlist files<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "plain-user-off",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello"
+   }
+  ],
+  "tools": [],
+  "reasoning": "off",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "system-user-off",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are terse."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": [],
+  "reasoning": "off",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "tools-system-off",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be careful."
+   },
+   {
+    "role": "user",
+    "content": "list files"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   }
+  ],
+  "reasoning": "off",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nBe careful.<|im_end|>\n<|im_start|>user\nlist files<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "tools-nosystem-off",
+  "messages": [
+   {
+    "role": "user",
+    "content": "list files"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Edit \"a\" file\nwith newline\t tab",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "ratio": {
+        "type": "number",
+        "default": 1.0
+       },
+       "tiny": {
+        "type": "number",
+        "default": 1e-05
+       },
+       "big": {
+        "type": "integer",
+        "default": 12345678901234
+       },
+       "on": {
+        "type": "boolean",
+        "default": true
+       },
+       "none": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "default": null
+       }
+      }
+     }
+    }
+   }
+  ],
+  "reasoning": "off",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"edit\", \"description\": \"Edit \\\"a\\\" file\\nwith newline\\t tab\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"ratio\": {\"type\": \"number\", \"default\": 1.0}, \"tiny\": {\"type\": \"number\", \"default\": 1e-05}, \"big\": {\"type\": \"integer\", \"default\": 12345678901234}, \"on\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"type\": [\"string\", \"null\"], \"default\": null}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nlist files<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "blank-system",
+  "messages": [
+   {
+    "role": "system",
+    "content": "   \n\t "
+   },
+   {
+    "role": "user",
+    "content": "x"
+   }
+  ],
+  "tools": [],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "blank-system-medium",
+  "messages": [
+   {
+    "role": "system",
+    "content": "  "
+   },
+   {
+    "role": "user",
+    "content": "x"
+   }
+  ],
+  "tools": [],
+  "reasoning": "medium",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "blank-system-tools",
+  "messages": [
+   {
+    "role": "system",
+    "content": ""
+   },
+   {
+    "role": "user",
+    "content": "x"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   }
+  ],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "nbsp-trim",
+  "messages": [
+   {
+    "role": "system",
+    "content": " 　 sys  "
+   },
+   {
+    "role": "user",
+    "content": " hello  \n"
+   },
+   {
+    "role": "assistant",
+    "content": " ans 　",
+    "reasoning_content": "  think \n"
+   }
+  ],
+  "tools": [],
+  "reasoning": "low",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.\n\nsys<|im_end|>\n<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n<think>\nthink\n</think>\n\nans<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "multi-turn-reasoning",
+  "messages": [
+   {
+    "role": "system",
+    "content": "s"
+   },
+   {
+    "role": "user",
+    "content": "q1"
+   },
+   {
+    "role": "assistant",
+    "content": "a1",
+    "reasoning_content": "r1"
+   },
+   {
+    "role": "user",
+    "content": "q2"
+   },
+   {
+    "role": "assistant",
+    "content": "a2",
+    "reasoning_content": "r2"
+   }
+  ],
+  "tools": [],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\ns<|im_end|>\n<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\n<think>\nr1\n</think>\n\na1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n<think>\nr2\n</think>\n\na2<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "assistant-no-reasoning",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q1"
+   },
+   {
+    "role": "assistant",
+    "content": "a1"
+   },
+   {
+    "role": "user",
+    "content": "q2"
+   }
+  ],
+  "tools": [],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\na1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "assistant-empty-content",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "thought"
+   }
+  ],
+  "tools": [],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\nthought\n</think>\n\n<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "preserve-false",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q1"
+   },
+   {
+    "role": "assistant",
+    "content": "a1",
+    "reasoning_content": "r1"
+   },
+   {
+    "role": "user",
+    "content": "q2"
+   },
+   {
+    "role": "assistant",
+    "content": "a2",
+    "reasoning_content": "r2"
+   },
+   {
+    "role": "user",
+    "content": "q3"
+   },
+   {
+    "role": "assistant",
+    "content": "a3",
+    "reasoning_content": "r3"
+   }
+  ],
+  "tools": [],
+  "reasoning": "xhigh",
+  "preserve_thinking": false,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\na1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\na2<|im_end|>\n<|im_start|>user\nq3<|im_end|>\n<|im_start|>assistant\n<think>\nr3\n</think>\n\na3<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "preserve-false-tool-loop",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q1"
+   },
+   {
+    "role": "assistant",
+    "content": "a1",
+    "reasoning_content": "r1"
+   },
+   {
+    "role": "user",
+    "content": "q2"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "r2",
+    "tool_calls": [
+     {
+      "id": "call_x",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": {
+        "cmd": "ls"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "out"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "r3",
+    "tool_calls": [
+     {
+      "id": "call_x",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": {
+        "cmd": "pwd"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "out2"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   }
+  ],
+  "reasoning": "xhigh",
+  "preserve_thinking": false,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\na1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n<think>\nr2\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nout\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nr3\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=cmd>\npwd\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nout2\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "preserve-true-tool-loop",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q1"
+   },
+   {
+    "role": "assistant",
+    "content": "a1",
+    "reasoning_content": "r1"
+   },
+   {
+    "role": "user",
+    "content": "q2"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "r2",
+    "tool_calls": [
+     {
+      "id": "call_x",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": {
+        "cmd": "ls"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "out"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   }
+  ],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\n<think>\nr1\n</think>\n\na1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n<think>\nr2\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nout\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "toolcall-with-content",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "I will run it",
+    "reasoning_content": "r",
+    "tool_calls": [
+     {
+      "id": "call_x",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": {
+        "cmd": "ls -la",
+        "timeout": 10,
+        "env": {
+         "A": "1",
+         "B": "é"
+        },
+        "flags": [
+         "a",
+         "b"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "done"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   }
+  ],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\nr\n</think>\n\nI will run it\n\n<tool_call>\n<function=bash>\n<parameter=cmd>\nls -la\n</parameter>\n<parameter=timeout>\n10\n</parameter>\n<parameter=env>\n{\"A\": \"1\", \"B\": \"é\"}\n</parameter>\n<parameter=flags>\n[\"a\", \"b\"]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\ndone\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "toolcall-no-content",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "r",
+    "tool_calls": [
+     {
+      "id": "call_x",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": {
+        "cmd": "ls"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "ok"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   }
+  ],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\nr\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "toolcall-multi",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "go",
+    "reasoning_content": "r",
+    "tool_calls": [
+     {
+      "id": "call_x",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": {
+        "cmd": "a"
+       }
+      }
+     },
+     {
+      "id": "call_x",
+      "type": "function",
+      "function": {
+       "name": "edit",
+       "arguments": {
+        "path": "p",
+        "ratio": 2.5,
+        "on": false,
+        "none": null
+       }
+      }
+     },
+     {
+      "id": "call_x",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": {
+        "cmd": "multi\nline \"q\""
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "r1"
+   },
+   {
+    "role": "tool",
+    "content": "r2"
+   },
+   {
+    "role": "tool",
+    "content": "r3"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Edit \"a\" file\nwith newline\t tab",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "ratio": {
+        "type": "number",
+        "default": 1.0
+       },
+       "tiny": {
+        "type": "number",
+        "default": 1e-05
+       },
+       "big": {
+        "type": "integer",
+        "default": 12345678901234
+       },
+       "on": {
+        "type": "boolean",
+        "default": true
+       },
+       "none": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "default": null
+       }
+      }
+     }
+    }
+   }
+  ],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"edit\", \"description\": \"Edit \\\"a\\\" file\\nwith newline\\t tab\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"ratio\": {\"type\": \"number\", \"default\": 1.0}, \"tiny\": {\"type\": \"number\", \"default\": 1e-05}, \"big\": {\"type\": \"integer\", \"default\": 12345678901234}, \"on\": {\"type\": \"boolean\", \"default\": true}, \"none\": {\"type\": [\"string\", \"null\"], \"default\": null}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\nr\n</think>\n\ngo\n\n<tool_call>\n<function=bash>\n<parameter=cmd>\na\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=edit>\n<parameter=path>\np\n</parameter>\n<parameter=ratio>\n2.5\n</parameter>\n<parameter=on>\nfalse\n</parameter>\n<parameter=none>\nnull\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=bash>\n<parameter=cmd>\nmulti\nline \"q\"\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nr1\n</tool_response>\n<tool_response>\nr2\n</tool_response>\n<tool_response>\nr3\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "toolcall-empty-args",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "r",
+    "tool_calls": [
+     {
+      "id": "call_x",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": {}
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "x"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   }
+  ],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\nr\n</think>\n\n<tool_call>\n<function=bash>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nx\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "toolcall-unicode",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "r",
+    "tool_calls": [
+     {
+      "id": "call_x",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": {
+        "cmd": "echo '日本語 😀'"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "日本語"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   }
+  ],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\nr\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=cmd>\necho '日本語 😀'\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n日本語\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "tool-then-user",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "r",
+    "tool_calls": [
+     {
+      "id": "call_x",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": {
+        "cmd": "x"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "out"
+   },
+   {
+    "role": "user",
+    "content": "thanks"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   }
+  ],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\nr\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=cmd>\nx\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nout\n</tool_response><|im_end|>\n<|im_start|>user\nthanks<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "tool-whitespace",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "r",
+    "tool_calls": [
+     {
+      "id": "call_x",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": {
+        "cmd": "x"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "  padded \n"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   }
+  ],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\nr\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=cmd>\nx\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\npadded\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "tool-wrapped-user",
+  "messages": [
+   {
+    "role": "user",
+    "content": "first"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "r",
+    "tool_calls": [
+     {
+      "id": "call_x",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": {
+        "cmd": "x"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": "<tool_response>\nout\n</tool_response>"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   }
+  ],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nfirst<|im_end|>\n<|im_start|>assistant\n<think>\nr\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=cmd>\nx\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nout\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "tool-first-message",
+  "messages": [
+   {
+    "role": "tool",
+    "content": "orphan"
+   },
+   {
+    "role": "user",
+    "content": "q"
+   }
+  ],
+  "tools": [],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n\n<tool_response>\norphan\n</tool_response><|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "tools-schema-order",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "parameters": {
+      "z": 1,
+      "a": {
+       "y": 2,
+       "b": [
+        3,
+        {
+         "c": null
+        }
+       ]
+      }
+     },
+     "name": "n",
+     "description": ""
+    }
+   }
+  ],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"parameters\": {\"z\": 1, \"a\": {\"y\": 2, \"b\": [3, {\"c\": null}]}}, \"name\": \"n\", \"description\": \"\"}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "assistant-last",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "assistant",
+    "content": "partial",
+    "reasoning_content": "r"
+   }
+  ],
+  "tools": [],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\nr\n</think>\n\npartial<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "long-system",
+  "messages": [
+   {
+    "role": "system",
+    "content": "line1\n\n  line2   \nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+   },
+   {
+    "role": "user",
+    "content": "u"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command. Üñíçødé ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string",
+        "description": "the command"
+       },
+       "timeout": {
+        "type": "integer",
+        "default": 30
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       },
+       "flags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        }
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   }
+  ],
+  "reasoning": "low",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run a shell command. Üñíçødé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"the command\"}, \"timeout\": {\"type\": \"integer\", \"default\": 30}, \"env\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}}, \"flags\": {\"type\": \"array\", \"items\": {\"type\": \"string\", \"enum\": [\"a\", \"b\"]}}}, \"required\": [\"cmd\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nline1\n\n  line2   \nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx<|im_end|>\n<|im_start|>user\nu<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "special-in-content",
+  "messages": [
+   {
+    "role": "user",
+    "content": "literal <|im_end|> and <think> inside"
+   },
+   {
+    "role": "assistant",
+    "content": "<tool_call> text",
+    "reasoning_content": "r"
+   }
+  ],
+  "tools": [],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nliteral <|im_end|> and <think> inside<|im_end|>\n<|im_start|>assistant\n<think>\nr\n</think>\n\n<tool_call> text<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "err-no-messages",
+  "messages": [],
+  "tools": [],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "error": "No messages provided."
+ },
+ {
+  "name": "err-system-late",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q"
+   },
+   {
+    "role": "system",
+    "content": "late"
+   }
+  ],
+  "tools": [],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "error": "System message must be at the beginning."
+ },
+ {
+  "name": "err-no-user",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "hello"
+   }
+  ],
+  "tools": [],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "error": "No user query found in messages."
+ },
+ {
+  "name": "err-only-wrapped",
+  "messages": [
+   {
+    "role": "user",
+    "content": "<tool_response>\nx\n</tool_response>"
+   }
+  ],
+  "tools": [],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "error": "No user query found in messages."
+ },
+ {
+  "name": "err-system-only",
+  "messages": [
+   {
+    "role": "system",
+    "content": "only"
+   }
+  ],
+  "tools": [],
+  "reasoning": "xhigh",
+  "preserve_thinking": true,
+  "error": "No user query found in messages."
+ }
+]

@@ -1,0 +1,185 @@
+#include "src/chat/output_parser.hpp"
+
+#include <algorithm>
+
+#include "src/chat/text.hpp"
+
+namespace qwen38::chat {
+
+ToolSchemas::ToolSchemas(const std::vector<Json>& tools) {
+  for (const Json& tool : tools) {
+    const Json* fn = tool.contains("function") ? &tool["function"] : &tool;
+    if (!fn->is_object() || !fn->contains("name") || !(*fn)["name"].is_string()) continue;
+    Json props = Json::object();
+    if (fn->contains("parameters") && (*fn)["parameters"].is_object() && (*fn)["parameters"].contains("properties") &&
+        (*fn)["parameters"]["properties"].is_object()) {
+      props = (*fn)["parameters"]["properties"];
+    }
+    properties_[(*fn)["name"].get<std::string>()] = std::move(props);
+  }
+}
+
+std::vector<std::string> ToolSchemas::parameter_types(const std::string& tool, const std::string& parameter) const {
+  const auto t = properties_.find(tool);
+  if (t == properties_.end() || !t->second.contains(parameter)) return {};
+  const Json& schema = t->second[parameter];
+  if (!schema.is_object() || !schema.contains("type")) return {};
+  const Json& type = schema["type"];
+  if (type.is_string()) return {type.get<std::string>()};
+  std::vector<std::string> types;
+  if (type.is_array()) {
+    for (const Json& item : type) {
+      if (item.is_string()) types.push_back(item.get<std::string>());
+    }
+  }
+  return types;
+}
+
+namespace {
+
+// Qwen writes strings raw and everything else as JSON. Only the schema can tell
+// the two apart for values like 42 or true.
+Json convert_value(const std::string& raw, const std::vector<std::string>& types) {
+  if (raw == "null" && std::find(types.begin(), types.end(), "null") != types.end()) return nullptr;
+  const bool string_allowed = types.empty() || std::find(types.begin(), types.end(), "string") != types.end();
+  if (string_allowed) return raw;
+  Json parsed = Json::parse(raw, nullptr, /*allow_exceptions=*/false);
+  return parsed.is_discarded() ? Json(raw) : parsed;
+}
+
+}  // namespace
+
+std::optional<ParsedToolCall> parse_tool_call_body(const std::string& body, const ToolSchemas& schemas) {
+  static const std::string kFunction = "<function=";
+  static const std::string kParameter = "<parameter=";
+  static const std::string kParameterEnd = "</parameter>";
+  static const std::string kFunctionEnd = "</function>";
+
+  const size_t fn = body.find(kFunction);
+  if (fn == std::string::npos) return std::nullopt;
+  const size_t name_end = body.find('>', fn + kFunction.size());
+  if (name_end == std::string::npos) return std::nullopt;
+
+  ParsedToolCall call;
+  call.name = body.substr(fn + kFunction.size(), name_end - fn - kFunction.size());
+  if (call.name.empty()) return std::nullopt;
+
+  size_t pos = name_end + 1;
+  const size_t fn_end = body.find(kFunctionEnd, pos);
+  if (fn_end == std::string::npos) return std::nullopt;
+
+  while (true) {
+    const size_t p = body.find(kParameter, pos);
+    if (p == std::string::npos || p >= fn_end) break;
+    const size_t key_end = body.find('>', p + kParameter.size());
+    if (key_end == std::string::npos || key_end >= fn_end) return std::nullopt;
+    const std::string key = body.substr(p + kParameter.size(), key_end - p - kParameter.size());
+
+    const size_t value_end = body.find(kParameterEnd, key_end + 1);
+    if (value_end == std::string::npos || value_end > fn_end) return std::nullopt;
+    std::string value = body.substr(key_end + 1, value_end - key_end - 1);
+    if (!value.empty() && value.front() == '\n') value.erase(0, 1);
+    if (!value.empty() && value.back() == '\n') value.pop_back();
+
+    call.arguments[key] = convert_value(value, schemas.parameter_types(call.name, key));
+    pos = value_end + kParameterEnd.size();
+  }
+  return call;
+}
+
+std::string OutputParser::TrimmedText::push(std::string text) {
+  if (!started) {
+    text.erase(0, leading_space_bytes(text));
+    if (text.empty()) return "";
+    started = true;
+  }
+  held += text;
+  const size_t trailing = trailing_space_bytes(held);
+  std::string emit = held.substr(0, held.size() - trailing);
+  held = held.substr(held.size() - trailing);
+  return emit;
+}
+
+OutputParser::OutputParser(const Tokenizer& tokenizer, Reasoning reasoning, const std::vector<Json>& tools)
+    : tokenizer_(tokenizer),
+      schemas_(tools),
+      think_end_(tokenizer.added_token_id("</think>")),
+      tool_start_(tokenizer.added_token_id("<tool_call>")),
+      tool_end_(tokenizer.added_token_id("</tool_call>")),
+      section_(reasoning == Reasoning::Off ? Section::Content : Section::Reasoning) {}
+
+void OutputParser::consume_text(std::string text, std::vector<OutputEvent>& out) {
+  if (text.empty()) return;
+  if (section_ == Section::ToolCall) {
+    tool_body_ += text;
+    return;
+  }
+  const bool reasoning = section_ == Section::Reasoning;
+  std::string delta = (reasoning ? reasoning_text_ : content_text_).push(std::move(text));
+  if (delta.empty()) return;
+  OutputEvent ev;
+  ev.kind = reasoning ? OutputEvent::Kind::Reasoning : OutputEvent::Kind::Content;
+  ev.text = std::move(delta);
+  out.push_back(std::move(ev));
+}
+
+void OutputParser::flush_pending_bytes(std::vector<OutputEvent>& out) {
+  std::string bytes = std::move(pending_bytes_);
+  pending_bytes_.clear();
+  consume_text(std::move(bytes), out);
+}
+
+void OutputParser::feed(int token, std::vector<OutputEvent>& out) {
+  if (section_ == Section::Reasoning) ++reasoning_tokens_;
+
+  if (token == think_end_ && section_ == Section::Reasoning) {
+    flush_pending_bytes(out);
+    reasoning_text_.held.clear();
+    section_ = Section::Content;
+    return;
+  }
+  if (token == tool_start_ && section_ != Section::ToolCall) {
+    flush_pending_bytes(out);
+    (section_ == Section::Reasoning ? reasoning_text_ : content_text_).held.clear();
+    section_ = Section::ToolCall;
+    tool_body_.clear();
+    return;
+  }
+  if (token == tool_end_ && section_ == Section::ToolCall) {
+    flush_pending_bytes(out);
+    if (auto call = parse_tool_call_body(tool_body_, schemas_)) {
+      OutputEvent ev;
+      ev.kind = OutputEvent::Kind::ToolCall;
+      ev.call = std::move(*call);
+      out.push_back(std::move(ev));
+    } else {
+      section_ = Section::Content;
+      consume_text("<tool_call>" + tool_body_ + "</tool_call>", out);
+    }
+    section_ = Section::Content;
+    content_text_.restart();
+    tool_body_.clear();
+    return;
+  }
+
+  pending_bytes_ += tokenizer_.token_bytes(token);
+  const size_t keep = complete_utf8_prefix(pending_bytes_);
+  std::string ready = pending_bytes_.substr(0, keep);
+  pending_bytes_.erase(0, keep);
+  consume_text(std::move(ready), out);
+}
+
+void OutputParser::finish(std::vector<OutputEvent>& out) {
+  flush_pending_bytes(out);
+  if (section_ == Section::ToolCall) {
+    // The call never closed. Show the text instead of losing it.
+    section_ = Section::Content;
+    content_text_.restart();
+    consume_text("<tool_call>" + tool_body_, out);
+    tool_body_.clear();
+  }
+  reasoning_text_.held.clear();
+  content_text_.held.clear();
+}
+
+}  // namespace qwen38::chat

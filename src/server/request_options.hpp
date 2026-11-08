@@ -1,0 +1,32 @@
+#pragma once
+
+#include "src/server/api.hpp"
+
+namespace qwen38::server {
+
+// Reasoning-related fields as clients send them. Absent fields stay nullopt.
+struct ReasoningFields {
+  std::optional<std::string> effort;  // reasoning_effort
+  std::optional<bool> enable_thinking;
+  std::optional<bool> preserve_thinking;
+};
+
+// Throws ApiError for an unknown effort. "high" maps to xhigh; "none" and
+// "minimal" turn thinking off. enable_thinking=false always wins.
+void apply_reasoning(const ReasoningFields& fields, chat::Conversation& conversation, chat::Reasoning server_default);
+
+// Reads effort / enable_thinking / preserve_thinking from the top level of
+// `body` and from `chat_template_kwargs` (which wins).
+ReasoningFields reasoning_fields_from_body(const Json& body);
+
+// Model-card sampling: thinking and instruct modes differ.
+SamplingParams default_sampling(chat::Reasoning reasoning);
+
+// Applies temperature, top_p, top_k, min_p, presence_penalty, repetition_penalty
+// and seed from `body`, then validates. Throws ApiError.
+void apply_sampling_overrides(const Json& body, SamplingParams& sampling);
+
+// Rejects fields the engine cannot honor (n > 1, logprobs, stop, frequency_penalty, ...).
+void reject_unsupported(const Json& body);
+
+}  // namespace qwen38::server

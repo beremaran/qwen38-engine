@@ -1,0 +1,7 @@
+BasedOnStyle: Google
+ColumnLimit: 140
+IndentWidth: 2
+PointerAlignment: Left
+DerivePointerAlignment: false
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: WithoutElse

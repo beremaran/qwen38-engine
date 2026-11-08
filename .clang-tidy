@@ -1,0 +1,10 @@
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  performance-*,
+  readability-container-size-empty,
+  misc-unused-using-decls
+WarningsAsErrors: ''
+HeaderFilterRegex: '^.*/(src|tests)/.*'

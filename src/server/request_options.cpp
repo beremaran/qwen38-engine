@@ -1,0 +1,116 @@
+#include "src/server/request_options.hpp"
+
+#include <cmath>
+
+namespace qwen38::server {
+
+namespace {
+
+std::optional<bool> read_bool(const Json& obj, const char* key) {
+  if (!obj.is_object() || !obj.contains(key) || obj[key].is_null()) return std::nullopt;
+  if (!obj[key].is_boolean()) throw ApiError(400, "invalid_type", std::string(key) + " must be a boolean", key);
+  return obj[key].get<bool>();
+}
+
+std::optional<std::string> read_string(const Json& obj, const char* key) {
+  if (!obj.is_object() || !obj.contains(key) || obj[key].is_null()) return std::nullopt;
+  if (!obj[key].is_string()) throw ApiError(400, "invalid_type", std::string(key) + " must be a string", key);
+  return obj[key].get<std::string>();
+}
+
+std::optional<double> read_number(const Json& body, const char* key) {
+  if (!body.contains(key) || body[key].is_null()) return std::nullopt;
+  if (!body[key].is_number()) throw ApiError(400, "invalid_type", std::string(key) + " must be a number", key);
+  return body[key].get<double>();
+}
+
+}  // namespace
+
+ReasoningFields reasoning_fields_from_body(const Json& body) {
+  ReasoningFields f;
+  f.effort = read_string(body, "reasoning_effort");
+  f.enable_thinking = read_bool(body, "enable_thinking");
+  f.preserve_thinking = read_bool(body, "preserve_thinking");
+  if (body.contains("chat_template_kwargs") && !body["chat_template_kwargs"].is_null()) {
+    const Json& kw = body["chat_template_kwargs"];
+    if (!kw.is_object()) throw ApiError(400, "invalid_type", "chat_template_kwargs must be an object", "chat_template_kwargs");
+    if (auto v = read_string(kw, "reasoning_effort")) f.effort = v;
+    if (auto v = read_bool(kw, "enable_thinking")) f.enable_thinking = v;
+    if (auto v = read_bool(kw, "preserve_thinking")) f.preserve_thinking = v;
+  }
+  return f;
+}
+
+void apply_reasoning(const ReasoningFields& f, chat::Conversation& conv, chat::Reasoning server_default) {
+  using chat::Reasoning;
+  Reasoning mode = server_default;
+  if (f.effort) {
+    const std::string& e = *f.effort;
+    if (e == "xhigh" || e == "high")
+      mode = Reasoning::XHigh;
+    else if (e == "medium")
+      mode = Reasoning::Medium;
+    else if (e == "low")
+      mode = Reasoning::Low;
+    else if (e == "none" || e == "minimal")
+      mode = Reasoning::Off;
+    else
+      throw ApiError(400, "invalid_value", "reasoning effort must be one of xhigh, high, medium, low, minimal, none; got '" + e + "'",
+                     "reasoning_effort");
+  } else if (f.enable_thinking.value_or(false) && mode == Reasoning::Off) {
+    mode = Reasoning::XHigh;
+  }
+  if (f.enable_thinking == false) mode = Reasoning::Off;
+  conv.reasoning = mode;
+  conv.preserve_thinking = f.preserve_thinking.value_or(true);
+}
+
+SamplingParams default_sampling(chat::Reasoning reasoning) {
+  SamplingParams p;
+  if (reasoning == chat::Reasoning::Off) {
+    p.temperature = 0.7f;
+    p.top_p = 0.8f;
+    p.presence_penalty = 1.5f;
+  }
+  return p;
+}
+
+void apply_sampling_overrides(const Json& body, SamplingParams& s) {
+  if (auto v = read_number(body, "temperature")) s.temperature = static_cast<float>(*v);
+  if (auto v = read_number(body, "top_p")) s.top_p = static_cast<float>(*v);
+  if (auto v = read_number(body, "top_k")) {
+    if (*v != std::floor(*v)) throw ApiError(400, "invalid_value", "top_k must be an integer", "top_k");
+    s.top_k = static_cast<int>(*v);
+  }
+  if (auto v = read_number(body, "min_p")) s.min_p = static_cast<float>(*v);
+  if (auto v = read_number(body, "presence_penalty")) s.presence_penalty = static_cast<float>(*v);
+  if (auto v = read_number(body, "repetition_penalty")) s.repetition_penalty = static_cast<float>(*v);
+  if (auto v = read_number(body, "seed")) s.seed = static_cast<uint64_t>(static_cast<int64_t>(*v));
+  if (const auto problem = s.validate()) throw ApiError(400, "invalid_value", *problem);
+}
+
+void reject_unsupported(const Json& body) {
+  if (body.contains("n") && body["n"].is_number() && body["n"].get<double>() != 1) {
+    throw ApiError(400, "unsupported_value", "only n=1 is supported", "n");
+  }
+  if (body.contains("logprobs") && !body["logprobs"].is_null() && body["logprobs"] != false) {
+    throw ApiError(400, "unsupported_value", "logprobs are not supported", "logprobs");
+  }
+  if (body.contains("top_logprobs") && !body["top_logprobs"].is_null()) {
+    throw ApiError(400, "unsupported_value", "top_logprobs are not supported", "top_logprobs");
+  }
+  if (body.contains("frequency_penalty") && body["frequency_penalty"].is_number() && body["frequency_penalty"].get<double>() != 0) {
+    throw ApiError(400, "unsupported_value", "frequency_penalty is not supported; use presence_penalty or repetition_penalty",
+                   "frequency_penalty");
+  }
+  if (body.contains("stop") && !body["stop"].is_null()) {
+    const Json& stop = body["stop"];
+    const bool empty = (stop.is_string() && stop.get<std::string>().empty()) || (stop.is_array() && stop.empty());
+    if (!empty) throw ApiError(400, "unsupported_value", "stop sequences are not supported", "stop");
+  }
+  if (body.contains("response_format") && body["response_format"].is_object() && body["response_format"].value("type", "text") != "text") {
+    throw ApiError(400, "unsupported_value", "only response_format text is supported", "response_format");
+  }
+}
+
+}  // namespace qwen38::server
