@@ -149,3 +149,5 @@ qwen38_add_test(test_engine_prefill qwen38_engine qwen38_tokenizer)
 
 add_executable(qwen38_server src/server/openai_http.cpp)
 target_link_libraries(qwen38_server PRIVATE qwen38_server_lib qwen38_engine)
+add_executable(bench_depth tools/bench_depth.cu src/prefill/prefill_attention.cu src/kv/kv_cache.cu src/kv/cpu_attention.cpp)
+target_link_libraries(bench_depth PRIVATE qwen38_arch_flags)
