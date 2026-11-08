@@ -57,6 +57,10 @@ target_link_libraries(check_attn_decode PRIVATE qwen38_arch_flags)
 add_executable(check_deltanet_conv tools/check_deltanet_conv.cu)
 target_link_libraries(check_deltanet_conv PRIVATE qwen38_arch_flags)
 
+add_executable(check_mtp_head tools/check_mtp_head.cu src/gpu/mtp_head.cu)
+target_link_libraries(check_mtp_head PRIVATE qwen38_arch_flags OpenMP::OpenMP_CXX)
+target_compile_options(check_mtp_head PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp>)
+
 add_executable(repack_head_and_mtp tools/repack_head_and_mtp.cpp)
 target_link_libraries(repack_head_and_mtp PRIVATE qwen38_arch_flags OpenMP::OpenMP_CXX)
 
@@ -68,6 +72,7 @@ add_executable(qwen38_full_bench
   src/gpu/deltanet_48.cu
   src/gpu/full_attn_16.cu
   src/gpu/gate_and_ffn_gpu.cu
+  src/gpu/mtp_head.cu
 )
 target_link_libraries(qwen38_full_bench PRIVATE qwen38_arch_flags OpenMP::OpenMP_CXX)
 target_compile_options(qwen38_full_bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp>)
