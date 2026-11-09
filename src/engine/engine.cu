@@ -476,16 +476,14 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
                                   (size_t)dn_idx * (DELTANET_QKV_DIM * (CONV_KERNEL - 1)));
       dn_idx++;
     } else {
-      launch_full_attn_layer_batch(stream_main, d_fullattn_layers[l], spec, d_x_norm, *kv, fa_idx, pos);
+      launch_full_attn_layer_batch(stream_main, d_fullattn_layers[l], spec, *kv, fa_idx, pos);
       fa_idx++;
     }
 
     GPUFFNWeights* w_ffn = d_ffn_layers[l];
     const float* post_norm_w = is_full_attn ? d_fullattn_layers[l]->post_attn_layernorm : d_deltanet_layers[l]->post_attn_layernorm;
 
-    for (int t = 0; t < N_SPEC_DRAFT; ++t) {
-      cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream_main>>>(spec.x[t], post_norm_w, d_x_norm, spec.x_q8[t]);
-    }
+    cuda_rmsnorm_and_quant_q8K_batch_kernel<<<N_SPEC_DRAFT, 256, 0, stream_main>>>(spec.x, post_norm_w, SlotPtrs<float>{}, spec.x_q8);
 
     // The CPU starts its up pass as soon as x is on the host; the gate follows while it runs.
     for (int t = 0; t < N_SPEC_DRAFT; ++t) {
@@ -503,15 +501,15 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
     ctrl->ffn_layer = l;
     ctrl->cpu_done_count.store(0, std::memory_order_relaxed);
     ctrl->cpu_start_layer.store(ffn_step, std::memory_order_release);
-    CUDA_CHECK(cudaEventSynchronize(ev_gate_on_host));
-    ctrl->gate_ready.store(ffn_step, std::memory_order_release);
 
+    // Queued before the gate wait, so the GPU goes from the gate copies straight into the hot FFN.
     launch_ffn_gpu_hot_batch_kernel(stream_main, w_ffn->w_gate_gpu, w_ffn->w_up_gpu, spec.x_q8, spec.mid);
-    for (int t = 0; t < N_SPEC_DRAFT; ++t) {
-      cuda_quantize_vec_to_q8K_kernel<BLOCKS_GPU_SLICE><<<1, 32, 0, stream_main>>>(spec.mid[t], spec.mid_q8[t]);
-    }
+    cuda_quantize_vec_to_q8K_batch_kernel<<<dim3(BLOCKS_GPU_SLICE, N_SPEC_DRAFT), 32, 0, stream_main>>>(spec.mid, spec.mid_q8);
     cuda_matvec_q5K_batch_kernel<BLOCKS_GPU_SLICE>
         <<<D_MODEL / 8, 256, 0, stream_main>>>(w_ffn->w_down_gpu, spec.mid_q8, spec.x, D_MODEL, true);
+
+    CUDA_CHECK(cudaEventSynchronize(ev_gate_on_host));
+    ctrl->gate_ready.store(ffn_step, std::memory_order_release);
 
     while (ctrl->cpu_done_count.load(std::memory_order_acquire) < 8) _mm_pause();
 

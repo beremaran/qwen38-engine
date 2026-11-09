@@ -21,9 +21,38 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
   return val;
 }
 
-static __global__ void cuda_rmsnorm_and_quant_q8K_kernel(const float* __restrict__ d_x, const float* __restrict__ d_norm_w,
-                                                         float* __restrict__ d_x_norm_out, block_q8_K* __restrict__ d_x_q8) {
-  __shared__ float s_sum_sq[32];
+// One warp quantizes 256 floats into one Q8_K block. Lane l owns elements 8l..8l+7.
+__device__ __forceinline__ void warp_quantize_q8K_block(const float* __restrict__ xb, block_q8_K* __restrict__ out, int lane) {
+  float v[8];
+  float max_abs = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    v[i] = xb[lane * 8 + i];
+    max_abs = fmaxf(max_abs, fabsf(v[i]));
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) max_abs = fmaxf(max_abs, __shfl_xor_sync(0xffffffff, max_abs, offset));
+  const float id = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+  int bsum = 0;
+  uint32_t packed[2] = {0, 0};
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int q = max(-127, min(127, __float2int_rn(v[i] * id)));
+    bsum += q;
+    packed[i / 4] |= (uint32_t)(uint8_t)(int8_t)q << (8 * (i % 4));
+  }
+  bsum += __shfl_xor_sync(0xffffffff, bsum, 1);
+  uint32_t* qs = reinterpret_cast<uint32_t*>(out->qs) + lane * 2;
+  qs[0] = packed[0];
+  qs[1] = packed[1];
+  if (lane % 2 == 0) out->bsums[lane / 2] = (int16_t)bsum;
+  if (lane == 0) out->d = max_abs / 127.0f;
+}
+
+// RMS norm of one D_MODEL vector by a 256-thread block, then Q8_K. d_x_norm_out may be null.
+__device__ __forceinline__ void block_rmsnorm_and_quant_q8K(const float* __restrict__ d_x, const float* __restrict__ d_norm_w,
+                                                            float* __restrict__ d_x_norm_out, block_q8_K* __restrict__ d_x_q8) {
+  __shared__ float s_sum_sq[8];
   __shared__ float s_inv_rms;
   __shared__ float s_norm[D_MODEL];
 
@@ -51,29 +80,24 @@ static __global__ void cuda_rmsnorm_and_quant_q8K_kernel(const float* __restrict
   for (int i = tid; i < D_MODEL; i += 256) {
     float val = d_x[i] * inv_rms * (1.0f + d_norm_w[i]);
     s_norm[i] = val;
-    d_x_norm_out[i] = val;
+    if (d_x_norm_out) d_x_norm_out[i] = val;
   }
   __syncthreads();
 
-  if (tid < BLOCKS_PER_COL) {
-    const int b = tid;
-    const float* xb = s_norm + b * QK_K;
-    float max_abs = 0.0f;
-    for (int i = 0; i < QK_K; ++i) max_abs = fmaxf(max_abs, fabsf(xb[i]));
-    float d = max_abs / 127.0f;
-    float id = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+  for (int b = warp_id; b < BLOCKS_PER_COL; b += 8) warp_quantize_q8K_block(s_norm + b * QK_K, d_x_q8 + b, lane_id);
+}
 
-    d_x_q8[b].d = d;
-    for (int j = 0; j < 16; ++j) {
-      int bsum = 0;
-      for (int i = 0; i < 16; ++i) {
-        int q = max(-127, min(127, __float2int_rn(xb[16 * j + i] * id)));
-        d_x_q8[b].qs[16 * j + i] = (int8_t)q;
-        bsum += q;
-      }
-      d_x_q8[b].bsums[j] = (int16_t)bsum;
-    }
-  }
+// Launch with 256 threads.
+static __global__ void cuda_rmsnorm_and_quant_q8K_kernel(const float* __restrict__ d_x, const float* __restrict__ d_norm_w,
+                                                         float* __restrict__ d_x_norm_out, block_q8_K* __restrict__ d_x_q8) {
+  block_rmsnorm_and_quant_q8K(d_x, d_norm_w, d_x_norm_out, d_x_q8);
+}
+
+// Launch with N_SPEC_DRAFT blocks of 256 threads, one block per slot. Null x_norm slots are not written.
+static __global__ void cuda_rmsnorm_and_quant_q8K_batch_kernel(SlotPtrs<float> x, const float* __restrict__ d_norm_w,
+                                                               SlotPtrs<float> x_norm, SlotPtrs<block_q8_K> x_q8) {
+  const int t = blockIdx.x;
+  block_rmsnorm_and_quant_q8K(x[t], d_norm_w, x_norm[t], x_q8[t]);
 }
 
 // One warp dots a Q5_K row against NT Q8_K vectors, reading each weight once.
@@ -164,26 +188,15 @@ __global__ void cuda_matvec_q5K_batch_kernel(const block_q5_K* __restrict__ W, S
   }
 }
 
-template <int N_BLOCKS>
-__global__ void cuda_quantize_vec_to_q8K_kernel(const float* __restrict__ d_vec, block_q8_K* __restrict__ d_vec_q8) {
-  const int b = threadIdx.x;
-  if (b < N_BLOCKS) {
-    const float* xb = d_vec + b * QK_K;
-    float max_abs = 0.0f;
-    for (int i = 0; i < QK_K; ++i) max_abs = fmaxf(max_abs, fabsf(xb[i]));
-    float d = max_abs / 127.0f;
-    float id = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
-    d_vec_q8[b].d = d;
-    for (int j = 0; j < 16; ++j) {
-      int bsum = 0;
-      for (int i = 0; i < 16; ++i) {
-        int q = max(-127, min(127, __float2int_rn(xb[16 * j + i] * id)));
-        d_vec_q8[b].qs[16 * j + i] = (int8_t)q;
-        bsum += q;
-      }
-      d_vec_q8[b].bsums[j] = (int16_t)bsum;
-    }
-  }
+// Launch with grid N_BLOCKS and 32 threads.
+static __global__ void cuda_quantize_vec_to_q8K_kernel(const float* __restrict__ d_vec, block_q8_K* __restrict__ d_vec_q8) {
+  warp_quantize_q8K_block(d_vec + blockIdx.x * QK_K, d_vec_q8 + blockIdx.x, threadIdx.x);
+}
+
+// Launch with grid (N_BLOCKS, N_SPEC_DRAFT) and 32 threads.
+static __global__ void cuda_quantize_vec_to_q8K_batch_kernel(SlotPtrs<float> vec, SlotPtrs<block_q8_K> vec_q8) {
+  const int t = blockIdx.y;
+  warp_quantize_q8K_block(vec[t] + blockIdx.x * QK_K, vec_q8[t] + blockIdx.x, threadIdx.x);
 }
 
 // x[t] += sum over the 8 CPU workers of their partial FFN output for slot t.
@@ -223,7 +236,7 @@ void launch_ffn_gpu_hot_batch_kernel(cudaStream_t stream, const block_q5_K* w_ga
 void launch_deltanet_layer_batch(cudaStream_t stream, const GPUDeltaNetWeights* w_dn, const SpecBuffers& b, const DeltaNetState& dn,
                                  size_t state_offset, size_t hist_offset);
 
-void launch_full_attn_layer_batch(cudaStream_t stream, const GPUFullAttnWeights* w_fa, const SpecBuffers& b, float* d_x_norm, KvCache& kv,
-                                  int kv_layer, const int pos[N_SPEC_DRAFT]);
+void launch_full_attn_layer_batch(cudaStream_t stream, const GPUFullAttnWeights* w_fa, const SpecBuffers& b, KvCache& kv, int kv_layer,
+                                  const int pos[N_SPEC_DRAFT]);
 
 }  // namespace qwen38

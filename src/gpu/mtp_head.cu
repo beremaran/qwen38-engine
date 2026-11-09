@@ -12,7 +12,7 @@ void launch_mtp_draft_step(cudaStream_t stream, const MTPHeadWeights* w_mtp, con
   cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream>>>(d_embed_in, w_mtp->pre_fc_norm_embedding, d_concat_buf, d_scratch_q8_5120);
   cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream>>>(d_hidden_in, w_mtp->pre_fc_norm_hidden, d_concat_buf + D_MODEL,
                                                            d_scratch_q8_5120);
-  cuda_quantize_vec_to_q8K_kernel<BLOCKS_MTP_FC_IN><<<1, 40, 0, stream>>>(d_concat_buf, d_concat_q8);
+  cuda_quantize_vec_to_q8K_kernel<<<BLOCKS_MTP_FC_IN, 32, 0, stream>>>(d_concat_buf, d_concat_q8);
   cuda_matvec_q5K_kernel<BLOCKS_MTP_FC_IN><<<640, 256, 0, stream>>>(w_mtp->fc_weight, d_concat_q8, d_cur, D_MODEL, false);
 
   // 2. mtp.layers.0 self-attention (uses standard Qwen3_5 (1+w) QK-norm + RoPE)
@@ -25,13 +25,13 @@ void launch_mtp_draft_step(cudaStream_t stream, const MTPHeadWeights* w_mtp, con
   float* qz[1] = {d_qz_buf};
   float* out[1] = {d_attn_out};
   kv.attend(stream, FULL_ATTN_LAYERS, 1, &pos, qz, out);
-  cuda_quantize_vec_to_q8K_kernel<BLOCKS_ATTN_OUT><<<1, 32, 0, stream>>>(d_attn_out, d_attn_q8);
+  cuda_quantize_vec_to_q8K_kernel<<<BLOCKS_ATTN_OUT, 32, 0, stream>>>(d_attn_out, d_attn_q8);
   cuda_matvec_q5K_kernel<BLOCKS_ATTN_OUT><<<640, 256, 0, stream>>>(w_mtp->attn.o_proj, d_attn_q8, d_cur, D_MODEL, true);
 
   // 3. mtp.layers.0 dense FFN
   cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream>>>(d_cur, w_mtp->attn.post_attn_layernorm, d_cur_norm, d_cur_q8);
   cuda_mtp_dense_ffn_mid_kernel<<<2176, 256, 0, stream>>>(w_mtp->ffn.gate_proj, w_mtp->ffn.up_proj, d_cur_q8, d_mid_buf);
-  cuda_quantize_vec_to_q8K_kernel<D_FFN / QK_K><<<1, D_FFN / QK_K, 0, stream>>>(d_mid_buf, d_mid_q8);
+  cuda_quantize_vec_to_q8K_kernel<<<D_FFN / QK_K, 32, 0, stream>>>(d_mid_buf, d_mid_q8);
   cuda_matvec_q5K_kernel<D_FFN / QK_K><<<640, 256, 0, stream>>>(w_mtp->ffn.down_proj, d_mid_q8, d_cur, D_MODEL, true);
 
   cudaMemcpyAsync(d_mtp_hidden_out, d_cur, D_MODEL * sizeof(float), cudaMemcpyDeviceToDevice, stream);
