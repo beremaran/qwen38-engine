@@ -186,7 +186,18 @@ The measure was one run of one prompt. The speed numbers are not repeated runs.
 | Budget 1024 | 32.7 tokens per second | −0.0007 ± 0.0024 | 93–94% / 99.8% |
 | Budget 2048 | 33.0 tokens per second | −0.0029 ± 0.0022 | 94–95% / 99.7% |
 
-The mean NLL does not change. Near-tie tokens flip about twice as often as between two exact configurations. Text that copies random strings (hex hashes) changes most. The 225k depth and the long-context tasks were not measured.
+The mean NLL does not change. Near-tie tokens flip about twice as often as between two exact configurations. Text that copies random strings (hex hashes) changes most. Long-context tasks with budget 2048 (Q4_K, window 32768, greedy, thinking off, one run each):
+
+| Task | Prompt | Budget 2048 | Exact |
+|---|---|---|---|
+| Needle at 25% depth | 230,117 tokens | Pass | Not run |
+| Needle at 25% depth | 112,555 tokens | Pass | Not run |
+| Multi-key needle (4 keys) | 112,609 tokens | Pass | Not run |
+| Multi-value needle (4 values) | about 112k tokens | Pass, 4 of 4 | Not run |
+| Variable tracking (5-step chain) | about 112k tokens | Fail, 2 of 5 | Fail, the same 2 of 5 |
+| 10 most common words in a list | about 107k tokens | Pass, 10 of 10 | Not run |
+
+The variable-tracking failure is the model's: exact attention gives the same answer.
 
 ## Quality
 
