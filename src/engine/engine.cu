@@ -119,14 +119,14 @@ struct FileCloser {
 };
 using FilePtr = std::unique_ptr<FILE, FileCloser>;
 
-// A size mismatch means the file was packed for other layout constants (for example another hot-slice width).
+// A size mismatch means the file was packed for other layout constants (another quant or hot-slice width).
 FilePtr open_file(const std::string& path, size_t expected_bytes) {
   FilePtr f(fopen(path.c_str(), "rb"));
   if (!f) throw std::runtime_error("cannot open " + path);
   struct stat st;
   if (fstat(fileno(f.get()), &st) != 0 || (size_t)st.st_size != expected_bytes)
     throw std::runtime_error(path + " has " + std::to_string(st.st_size) + " bytes, expected " + std::to_string(expected_bytes) +
-                             "; repack the model");
+                             "; repack the model for this build (make repack QUANT=" QWEN38_QUANT_NAME ")");
   return f;
 }
 
@@ -147,14 +147,14 @@ struct Engine::Impl {
   int* d_penalty_ids = nullptr;
 
   // Host weights
-  NeuronPacket_Q5K* ram_cpu_neurons = nullptr;
+  NeuronPacket* ram_cpu_neurons = nullptr;
   std::vector<uint16_t> embed_tokens_bf16;
 
   // Device weights
   std::vector<GPUDeltaNetWeights*> d_deltanet_layers = std::vector<GPUDeltaNetWeights*>(N_LAYERS, nullptr);
   std::vector<GPUFullAttnWeights*> d_fullattn_layers = std::vector<GPUFullAttnWeights*>(N_LAYERS, nullptr);
   std::vector<GPUFFNWeights*> d_ffn_layers = std::vector<GPUFFNWeights*>(N_LAYERS, nullptr);
-  block_q5_K* d_lm_head_q5k = nullptr;
+  block_qw* d_lm_head_qw = nullptr;
   float* d_final_norm_1pw = nullptr;
   float* d_mtp_norm_1pw = nullptr;
   MTPHeadWeights* d_mtp = nullptr;
@@ -242,13 +242,13 @@ void Engine::Impl::load_weights(const std::string& dir) {
   const auto t_ram0 = std::chrono::high_resolution_clock::now();
   {
     const std::string path = dir + "/qwen38_cpu_neurons.bin";
-    const size_t total_bytes = (size_t)N_LAYERS * D_FFN_CPU_SLICE * sizeof(NeuronPacket_Q5K);
+    const size_t total_bytes = (size_t)N_LAYERS * D_FFN_CPU_SLICE * sizeof(NeuronPacket);
     FilePtr f = open_file(path, total_bytes);
-    ram_cpu_neurons = (NeuronPacket_Q5K*)aligned_alloc(2 * 1024 * 1024, total_bytes);
+    ram_cpu_neurons = (NeuronPacket*)aligned_alloc(2 * 1024 * 1024, total_bytes);
     if (!ram_cpu_neurons) throw std::runtime_error("cannot allocate CPU neuron memory");
     madvise(ram_cpu_neurons, total_bytes, MADV_HUGEPAGE);
     for (int l = 0; l < N_LAYERS; ++l) {
-      read_exact(f.get(), ram_cpu_neurons + (size_t)l * D_FFN_CPU_SLICE, sizeof(NeuronPacket_Q5K), D_FFN_CPU_SLICE, path);
+      read_exact(f.get(), ram_cpu_neurons + (size_t)l * D_FFN_CPU_SLICE, sizeof(NeuronPacket), D_FFN_CPU_SLICE, path);
     }
   }
   const auto t_ram1 = std::chrono::high_resolution_clock::now();
@@ -282,11 +282,11 @@ void Engine::Impl::load_weights(const std::string& dir) {
 
   {
     const std::string path = dir + "/qwen38_lm_head.bin";
-    FilePtr f = open_file(path, (size_t)VOCAB_SIZE * BLOCKS_PER_COL * sizeof(block_q5_K));
-    std::vector<block_q5_K> lm_head((size_t)VOCAB_SIZE * BLOCKS_PER_COL);
-    read_exact(f.get(), lm_head.data(), sizeof(block_q5_K), lm_head.size(), path);
-    CUDA_CHECK(cudaMalloc(&d_lm_head_q5k, lm_head.size() * sizeof(block_q5_K)));
-    CUDA_CHECK(cudaMemcpy(d_lm_head_q5k, lm_head.data(), lm_head.size() * sizeof(block_q5_K), cudaMemcpyHostToDevice));
+    FilePtr f = open_file(path, (size_t)VOCAB_SIZE * BLOCKS_PER_COL * sizeof(block_qw));
+    std::vector<block_qw> lm_head((size_t)VOCAB_SIZE * BLOCKS_PER_COL);
+    read_exact(f.get(), lm_head.data(), sizeof(block_qw), lm_head.size(), path);
+    CUDA_CHECK(cudaMalloc(&d_lm_head_qw, lm_head.size() * sizeof(block_qw)));
+    CUDA_CHECK(cudaMemcpy(d_lm_head_qw, lm_head.data(), lm_head.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
   }
   {
     const std::string path = dir + "/qwen38_embed_tokens.bin";
@@ -400,7 +400,7 @@ void Engine::Impl::embed_to_device(int token_id, float* d_target) {
 
 void Engine::Impl::compute_logits(float* d_hidden, const float* d_norm_w) {
   cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream_main>>>(d_hidden, d_norm_w, d_x_norm, d_x_q8);
-  cuda_matvec_q5K_kernel<BLOCKS_PER_COL><<<VOCAB_SIZE / 8, 256, 0, stream_main>>>(d_lm_head_q5k, d_x_q8, d_logits, VOCAB_SIZE, false);
+  cuda_matvec_qw_kernel<BLOCKS_PER_COL><<<VOCAB_SIZE / 8, 256, 0, stream_main>>>(d_lm_head_qw, d_x_q8, d_logits, VOCAB_SIZE, false);
 }
 
 int Engine::Impl::argmax_logits() {
@@ -495,7 +495,7 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
     // Queued before the gate wait, so the GPU goes from the gate copies straight into the hot FFN.
     launch_ffn_gpu_hot_batch_kernel(stream_main, w_ffn->w_gate_gpu, w_ffn->w_up_gpu, spec.x_q8, spec.mid);
     cuda_quantize_vec_to_q8K_batch_kernel<<<dim3(BLOCKS_GPU_SLICE, N_SPEC_DRAFT), 32, 0, stream_main>>>(spec.mid, spec.mid_q8);
-    cuda_matvec_q5K_batch_kernel<BLOCKS_GPU_SLICE>
+    cuda_matvec_qw_batch_kernel<BLOCKS_GPU_SLICE>
         <<<D_MODEL / 8, 256, 0, stream_main>>>(w_ffn->w_down_gpu, spec.mid_q8, spec.x, D_MODEL, true);
 
     CUDA_CHECK(cudaEventSynchronize(ev_gate_on_host));

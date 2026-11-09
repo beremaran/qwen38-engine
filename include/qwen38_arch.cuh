@@ -100,13 +100,12 @@ static __global__ void cuda_rmsnorm_and_quant_q8K_batch_kernel(SlotPtrs<float> x
   block_rmsnorm_and_quant_q8K(x[t], d_norm_w, x_norm[t], x_q8[t]);
 }
 
-// One warp dots a Q5_K row against NT Q8_K vectors, reading each weight once.
+// One warp dots a Q4_K or Q5_K row against NT Q8_K vectors, reading each weight once.
 // Lane l owns 4 bytes of every block: sub-block pair c = l / 8, offset 4 * (l % 8),
 // so qs, qh and the activations load as 32-bit words and multiply with dp4a.
 // out[t] is the full dot product on every lane.
-template <int N_BLOCKS, int NT, typename Q8Ptr>
-__device__ __forceinline__ void cuda_warp_dot_q5_K(const block_q5_K* __restrict__ w_row, const Q8Ptr (&x)[NT], int lane_id,
-                                                   float (&out)[NT]) {
+template <int N_BLOCKS, int NT, typename Q8Ptr, class B>
+__device__ __forceinline__ void cuda_warp_dot_qw(const B* __restrict__ w_row, const Q8Ptr (&x)[NT], int lane_id, float (&out)[NT]) {
   const int c = lane_id >> 3;
   const int o = (lane_id & 7) * 4;
   const int is = 2 * c;
@@ -116,7 +115,7 @@ __device__ __forceinline__ void cuda_warp_dot_q5_K(const block_q5_K* __restrict_
 
 #pragma unroll 4
   for (int b = 0; b < N_BLOCKS; ++b) {
-    const block_q5_K& w = w_row[b];
+    const B& w = w_row[b];
     const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&w.d));
     int sc1, m1, sc2, m2;
     if (c < 2) {
@@ -131,9 +130,15 @@ __device__ __forceinline__ void cuda_warp_dot_q5_K(const block_q5_K* __restrict_
       m2 = (w.scales[is + 5] >> 4) | ((w.scales[is + 1] >> 6) << 4);
     }
     const uint32_t qs = *reinterpret_cast<const uint32_t*>(w.qs + 32 * c + o);
-    const uint32_t qh = *reinterpret_cast<const uint32_t*>(w.qh + o);
-    const int q_lo = int((qs & 0x0F0F0F0Fu) | (((qh >> is) & 0x01010101u) << 4));
-    const int q_hi = int(((qs >> 4) & 0x0F0F0F0Fu) | (((qh >> (is + 1)) & 0x01010101u) << 4));
+    int q_lo, q_hi;
+    if constexpr (kHasHighBit<B>) {
+      const uint32_t qh = *reinterpret_cast<const uint32_t*>(w.qh + o);
+      q_lo = int((qs & 0x0F0F0F0Fu) | (((qh >> is) & 0x01010101u) << 4));
+      q_hi = int(((qs >> 4) & 0x0F0F0F0Fu) | (((qh >> (is + 1)) & 0x01010101u) << 4));
+    } else {
+      q_lo = int(qs & 0x0F0F0F0Fu);
+      q_hi = int((qs >> 4) & 0x0F0F0F0Fu);
+    }
 
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
@@ -149,21 +154,21 @@ __device__ __forceinline__ void cuda_warp_dot_q5_K(const block_q5_K* __restrict_
   for (int t = 0; t < NT; ++t) out[t] = warp_reduce_sum(acc[t]);
 }
 
-template <int N_BLOCKS>
-__device__ __forceinline__ float cuda_warp_dot_q5_K(const block_q5_K* __restrict__ w_row, const block_q8_K* x_q8, int lane_id) {
+template <int N_BLOCKS, class B>
+__device__ __forceinline__ float cuda_warp_dot_qw(const B* __restrict__ w_row, const block_q8_K* x_q8, int lane_id) {
   const block_q8_K* const x[1] = {x_q8};
   float out[1];
-  cuda_warp_dot_q5_K<N_BLOCKS, 1>(w_row, x, lane_id, out);
+  cuda_warp_dot_qw<N_BLOCKS, 1>(w_row, x, lane_id, out);
   return out[0];
 }
 
-template <int N_BLOCKS>
-__global__ void cuda_matvec_q5K_kernel(const block_q5_K* __restrict__ W, const block_q8_K* __restrict__ d_x_q8, float* __restrict__ d_out,
-                                       int n_rows, bool add_residual = false) {
+template <int N_BLOCKS, class B = block_qw>
+__global__ void cuda_matvec_qw_kernel(const B* __restrict__ W, const block_q8_K* __restrict__ d_x_q8, float* __restrict__ d_out, int n_rows,
+                                      bool add_residual = false) {
   const int row = blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
   const int lane_id = threadIdx.x % 32;
   if (row < n_rows) {
-    float sum = cuda_warp_dot_q5_K<N_BLOCKS>(W + (size_t)row * N_BLOCKS, d_x_q8, lane_id);
+    float sum = cuda_warp_dot_qw<N_BLOCKS>(W + (size_t)row * N_BLOCKS, d_x_q8, lane_id);
     if (lane_id == 0) {
       if (add_residual)
         d_out[row] += sum;
@@ -173,14 +178,14 @@ __global__ void cuda_matvec_q5K_kernel(const block_q5_K* __restrict__ W, const b
   }
 }
 
-template <int N_BLOCKS>
-__global__ void cuda_matvec_q5K_batch_kernel(const block_q5_K* __restrict__ W, SlotPtrs<block_q8_K> x, SlotPtrs<float> out, int n_rows,
-                                             bool add_residual = false) {
+template <int N_BLOCKS, class B = block_qw>
+__global__ void cuda_matvec_qw_batch_kernel(const B* __restrict__ W, SlotPtrs<block_q8_K> x, SlotPtrs<float> out, int n_rows,
+                                            bool add_residual = false) {
   const int row = blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
   const int lane_id = threadIdx.x % 32;
   if (row < n_rows) {
     float s[N_SPEC_DRAFT];
-    cuda_warp_dot_q5_K<N_BLOCKS, N_SPEC_DRAFT>(W + (size_t)row * N_BLOCKS, x.p, lane_id, s);
+    cuda_warp_dot_qw<N_BLOCKS, N_SPEC_DRAFT>(W + (size_t)row * N_BLOCKS, x.p, lane_id, s);
     if (lane_id == 0) {
 #pragma unroll
       for (int t = 0; t < N_SPEC_DRAFT; ++t) out[t][row] = add_residual ? out[t][row] + s[t] : s[t];
@@ -236,10 +241,10 @@ struct DeltaNetState {
   float* hist_snap[N_SPEC_DRAFT - 1];
 };
 
-void launch_ffn_gate_batch_kernel(cudaStream_t stream, const block_q5_K* w_gate_cpu, SlotPtrs<block_q8_K> x_q8, float* d_gate_vals);
+void launch_ffn_gate_batch_kernel(cudaStream_t stream, const block_qw* w_gate_cpu, SlotPtrs<block_q8_K> x_q8, float* d_gate_vals);
 
-void launch_ffn_gpu_hot_batch_kernel(cudaStream_t stream, const block_q5_K* w_gate_gpu, const block_q5_K* w_up_gpu,
-                                     SlotPtrs<block_q8_K> x_q8, SlotPtrs<float> mid);
+void launch_ffn_gpu_hot_batch_kernel(cudaStream_t stream, const block_qw* w_gate_gpu, const block_qw* w_up_gpu, SlotPtrs<block_q8_K> x_q8,
+                                     SlotPtrs<float> mid);
 
 // dn_idx selects this layer inside every buffer of `dn`.
 void launch_deltanet_layer_batch(cudaStream_t stream, const GPUDeltaNetWeights* w_dn, const SpecBuffers& b, const DeltaNetState& dn,

@@ -3,6 +3,7 @@
 #include <memory>
 #include <string>
 
+#include "include/qwen38_quant.hpp"
 #include "src/engine/backend.hpp"
 
 namespace qwen38 {

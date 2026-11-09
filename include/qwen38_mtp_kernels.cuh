@@ -13,13 +13,13 @@ namespace qwen38 {
 // handful of draft tokens per step), so every neuron is evaluated densely.
 // Same per-neuron warp-dot pattern as cuda_gpu_hot4096_mid_kernel in
 // gate_and_ffn_gpu.cu, generalized from D_FFN_GPU_SLICE=4096 to D_FFN=17408.
-static __global__ void cuda_mtp_dense_ffn_mid_kernel(const block_q5_K* __restrict__ w_gate, const block_q5_K* __restrict__ w_up,
+static __global__ void cuda_mtp_dense_ffn_mid_kernel(const block_qw* __restrict__ w_gate, const block_qw* __restrict__ w_up,
                                                      const block_q8_K* __restrict__ d_x_q8, float* __restrict__ d_mid) {
   const int idx = blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
   const int lane_id = threadIdx.x % 32;
   if (idx < D_FFN) {
-    float g = cuda_warp_dot_q5_K<BLOCKS_PER_COL>(w_gate + (size_t)idx * BLOCKS_PER_COL, d_x_q8, lane_id);
-    float u = cuda_warp_dot_q5_K<BLOCKS_PER_COL>(w_up + (size_t)idx * BLOCKS_PER_COL, d_x_q8, lane_id);
+    float g = cuda_warp_dot_qw<BLOCKS_PER_COL>(w_gate + (size_t)idx * BLOCKS_PER_COL, d_x_q8, lane_id);
+    float u = cuda_warp_dot_qw<BLOCKS_PER_COL>(w_up + (size_t)idx * BLOCKS_PER_COL, d_x_q8, lane_id);
     if (lane_id == 0) {
       d_mid[idx] = (g / (1.0f + expf(-g))) * u;
     }

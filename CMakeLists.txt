@@ -11,13 +11,21 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin)
+# The weight quant is fixed per build tree; each quant gets its own bin/ and repacked/ directory.
+set(QUANT Q5_K CACHE STRING "Weight quant: Q4_K or Q5_K")
+set(QWEN38_QUANTS Q4_K Q5_K)
+set_property(CACHE QUANT PROPERTY STRINGS ${QWEN38_QUANTS})
+if(NOT QUANT IN_LIST QWEN38_QUANTS)
+  message(FATAL_ERROR "QUANT=${QUANT} is not supported; use one of: ${QWEN38_QUANTS}")
+endif()
+add_compile_definitions(QWEN38_QUANT_${QUANT})
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin/${QUANT})
 
 find_package(OpenMP REQUIRED)
 find_package(Threads REQUIRED)
 
 # This repo targets one specific machine: a Zen 4 CPU next to an sm_89 GPU.
-# Every binary below touches the shared Q5_K/Q8_K kernels, so they all need
+# Every binary below touches the shared weight/Q8_K kernels, so they all need
 # the same instruction set. One -Xcompiler per flag, not a comma/space list,
 # since nvcc forwards each -Xcompiler argument to the host compiler as its
 # own token; a single multi-flag string gets forwarded unsplit and gcc
@@ -35,7 +43,7 @@ target_compile_options(qwen38_arch_flags INTERFACE $<$<COMPILE_LANGUAGE:CUDA>:-X
 target_link_libraries(qwen38_arch_flags INTERFACE Threads::Threads)
 target_include_directories(qwen38_arch_flags INTERFACE ${CMAKE_SOURCE_DIR})
 
-# --- milestones 5-6 (offline safetensors -> Q5_K repacker tools) ---
+# --- offline safetensors -> quantized weights repacker tools ---
 add_executable(repack_full_model tools/repack_full_model.cpp)
 target_link_libraries(repack_full_model PRIVATE qwen38_arch_flags OpenMP::OpenMP_CXX)
 
@@ -144,6 +152,7 @@ add_executable(qwen38_full_bench tools/qwen38_full_64layer_bench.cpp)
 target_link_libraries(qwen38_full_bench PRIVATE qwen38_engine qwen38_tokenizer)
 
 qwen38_add_test(test_cold_ffn_kernel qwen38_engine)
+qwen38_add_test(test_quantize qwen38_arch_flags OpenMP::OpenMP_CXX)
 add_executable(eval_nll tools/eval_nll.cpp)
 target_link_libraries(eval_nll PRIVATE qwen38_engine qwen38_tokenizer)
 add_executable(cold_ffn_bench tools/cold_ffn_bench.cpp)

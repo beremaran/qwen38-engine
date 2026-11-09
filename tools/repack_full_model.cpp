@@ -9,10 +9,10 @@
 int main(int argc, char** argv) {
   using namespace qwen38;
   int max_layers = (argc > 1) ? std::atoi(argv[1]) : N_LAYERS;
-  const std::string out_dir = (argc > 2) ? argv[2] : "./repacked";
-  printf("=== Qwen 3.8 27B Multi-Shard Offline Repacker (Repacking %d / %d Layers) ===\n", max_layers, N_LAYERS);
+  const std::string out_dir = (argc > 2) ? argv[2] : kRepackedDir;
+  printf("=== Qwen 3.8 27B Multi-Shard Offline Repacker (%s, %d / %d Layers) ===\n", QWEN38_QUANT_NAME, max_layers, N_LAYERS);
 
-  mkdir(out_dir.c_str(), 0755);
+  make_dirs(out_dir);
 
   MultiShardLoader loader;
   if (!loader.init("./model", 18)) return 1;
@@ -25,7 +25,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  std::vector<NeuronPacket_Q5K> layer_cpu_packets(D_FFN_CPU_SLICE);
+  std::vector<NeuronPacket> layer_cpu_packets(D_FFN_CPU_SLICE);
   GPUFFNWeights* layer_gpu_ffn = new GPUFFNWeights();
   GPUDeltaNetWeights* deltanet_w = new GPUDeltaNetWeights();
   GPUFullAttnWeights* fullattn_w = new GPUFullAttnWeights();
@@ -46,10 +46,10 @@ int main(int argc, char** argv) {
       convert_bf16_to_fp32_array(loader.must_get(pfx + "input_layernorm.weight"), D_MODEL, deltanet_w->input_layernorm);
       convert_bf16_to_fp32_array(loader.must_get(pfx + "post_attention_layernorm.weight"), D_MODEL, deltanet_w->post_attn_layernorm);
 
-      quantize_matrix_bf16_to_q5K(loader.must_get(pfx + "linear_attn.in_proj_qkv.weight"), DELTANET_QKV_DIM, D_MODEL,
-                                  deltanet_w->in_proj_qkv);
-      quantize_matrix_bf16_to_q5K(loader.must_get(pfx + "linear_attn.in_proj_z.weight"), DELTANET_Z_DIM, D_MODEL, deltanet_w->in_proj_z);
-      quantize_matrix_bf16_to_q5K(loader.must_get(pfx + "linear_attn.out_proj.weight"), D_MODEL, DELTANET_Z_DIM, deltanet_w->out_proj);
+      quantize_matrix_bf16_to_qw(loader.must_get(pfx + "linear_attn.in_proj_qkv.weight"), DELTANET_QKV_DIM, D_MODEL,
+                                 deltanet_w->in_proj_qkv);
+      quantize_matrix_bf16_to_qw(loader.must_get(pfx + "linear_attn.in_proj_z.weight"), DELTANET_Z_DIM, D_MODEL, deltanet_w->in_proj_z);
+      quantize_matrix_bf16_to_qw(loader.must_get(pfx + "linear_attn.out_proj.weight"), D_MODEL, DELTANET_Z_DIM, deltanet_w->out_proj);
 
       std::memcpy(deltanet_w->in_proj_a, loader.must_get(pfx + "linear_attn.in_proj_a.weight"), sizeof(deltanet_w->in_proj_a));
       std::memcpy(deltanet_w->in_proj_b, loader.must_get(pfx + "linear_attn.in_proj_b.weight"), sizeof(deltanet_w->in_proj_b));
@@ -66,10 +66,10 @@ int main(int argc, char** argv) {
       convert_bf16_to_fp32_array(loader.must_get(pfx + "input_layernorm.weight"), D_MODEL, fullattn_w->input_layernorm);
       convert_bf16_to_fp32_array(loader.must_get(pfx + "post_attention_layernorm.weight"), D_MODEL, fullattn_w->post_attn_layernorm);
 
-      quantize_matrix_bf16_to_q5K(loader.must_get(pfx + "self_attn.q_proj.weight"), ATTN_QZ_DIM, D_MODEL, fullattn_w->q_proj);
-      quantize_matrix_bf16_to_q5K(loader.must_get(pfx + "self_attn.k_proj.weight"), ATTN_KV_DIM, D_MODEL, fullattn_w->k_proj);
-      quantize_matrix_bf16_to_q5K(loader.must_get(pfx + "self_attn.v_proj.weight"), ATTN_KV_DIM, D_MODEL, fullattn_w->v_proj);
-      quantize_matrix_bf16_to_q5K(loader.must_get(pfx + "self_attn.o_proj.weight"), D_MODEL, ATTN_Q_DIM, fullattn_w->o_proj);
+      quantize_matrix_bf16_to_qw(loader.must_get(pfx + "self_attn.q_proj.weight"), ATTN_QZ_DIM, D_MODEL, fullattn_w->q_proj);
+      quantize_matrix_bf16_to_qw(loader.must_get(pfx + "self_attn.k_proj.weight"), ATTN_KV_DIM, D_MODEL, fullattn_w->k_proj);
+      quantize_matrix_bf16_to_qw(loader.must_get(pfx + "self_attn.v_proj.weight"), ATTN_KV_DIM, D_MODEL, fullattn_w->v_proj);
+      quantize_matrix_bf16_to_qw(loader.must_get(pfx + "self_attn.o_proj.weight"), D_MODEL, ATTN_Q_DIM, fullattn_w->o_proj);
 
       convert_bf16_to_fp32_array(loader.must_get(pfx + "self_attn.q_norm.weight"), ATTN_HEAD_DIM, fullattn_w->q_norm);
       convert_bf16_to_fp32_array(loader.must_get(pfx + "self_attn.k_norm.weight"), ATTN_HEAD_DIM, fullattn_w->k_norm);
@@ -115,10 +115,10 @@ int main(int argc, char** argv) {
       const uint16_t* u_row = bf16_up + (size_t)orig_j * D_MODEL;
       for (int b = 0; b < BLOCKS_PER_COL; ++b) {
         for (int k = 0; k < QK_K; ++k) buf[k] = bf16_to_fp32(g_row[b * QK_K + k]);
-        quantize_block_q5_K(buf, &layer_gpu_ffn->w_gate_gpu[s * BLOCKS_PER_COL + b]);
+        quantize_block(buf, &layer_gpu_ffn->w_gate_gpu[s * BLOCKS_PER_COL + b]);
 
         for (int k = 0; k < QK_K; ++k) buf[k] = bf16_to_fp32(u_row[b * QK_K + k]);
-        quantize_block_q5_K(buf, &layer_gpu_ffn->w_up_gpu[s * BLOCKS_PER_COL + b]);
+        quantize_block(buf, &layer_gpu_ffn->w_up_gpu[s * BLOCKS_PER_COL + b]);
       }
     }
 
@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
           int orig_j = perm[b * QK_K + k];
           buf[k] = bf16_to_fp32(d_row[orig_j]);
         }
-        quantize_block_q5_K(buf, &layer_gpu_ffn->w_down_gpu[r * BLOCKS_GPU_SLICE + b]);
+        quantize_block(buf, &layer_gpu_ffn->w_down_gpu[r * BLOCKS_GPU_SLICE + b]);
       }
     }
 
@@ -152,23 +152,23 @@ int main(int argc, char** argv) {
 
       for (int b = 0; b < BLOCKS_PER_COL; ++b) {
         for (int k = 0; k < QK_K; ++k) buf[k] = bf16_to_fp32(g_row[b * QK_K + k]);
-        quantize_block_q5_K(buf, &layer_gpu_ffn->w_gate_cpu[striped_idx * BLOCKS_PER_COL + b]);
+        quantize_block(buf, &layer_gpu_ffn->w_gate_cpu[striped_idx * BLOCKS_PER_COL + b]);
 
         for (int k = 0; k < QK_K; ++k) buf[k] = bf16_to_fp32(u_row[b * QK_K + k]);
-        quantize_block_q5_K(buf, &layer_cpu_packets[striped_idx].w_up_row[b]);
+        quantize_block(buf, &layer_cpu_packets[striped_idx].w_up_row[b]);
 
         for (int k = 0; k < QK_K; ++k) {
           int row_idx = b * QK_K + k;
           buf[k] = bf16_to_fp32(bf16_down[(size_t)row_idx * D_FFN + orig_j]);
         }
-        quantize_block_q5_K(buf, &layer_cpu_packets[striped_idx].w_down_col[b]);
+        quantize_block(buf, &layer_cpu_packets[striped_idx].w_down_col[b]);
       }
     }
 
     fwrite(layer_gpu_ffn, sizeof(GPUFFNWeights), 1, f_gpu);
-    fwrite(layer_cpu_packets.data(), sizeof(NeuronPacket_Q5K), D_FFN_CPU_SLICE, f_cpu);
+    fwrite(layer_cpu_packets.data(), sizeof(NeuronPacket), D_FFN_CPU_SLICE, f_cpu);
     total_gpu_bytes += sizeof(GPUFFNWeights);
-    total_cpu_bytes += D_FFN_CPU_SLICE * sizeof(NeuronPacket_Q5K);
+    total_cpu_bytes += D_FFN_CPU_SLICE * sizeof(NeuronPacket);
 
     auto t_l1 = std::chrono::high_resolution_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t_l1 - t_l0).count();
@@ -183,7 +183,7 @@ int main(int argc, char** argv) {
   double total_sec = std::chrono::duration<double>(t_end - t_start).count();
 
   printf("\n=== Repack Complete in %.2f seconds! ===\n", total_sec);
-  printf("VRAM Weight Blob (`./repacked/qwen38_gpu_weights.bin`) : %.2f GiB\n", total_gpu_bytes / (1024.0 * 1024.0 * 1024.0));
-  printf("DDR5 Neuron Blob (`./repacked/qwen38_cpu_neurons.bin`) : %.2f GiB\n", total_cpu_bytes / (1024.0 * 1024.0 * 1024.0));
+  printf("VRAM Weight Blob (%s/qwen38_gpu_weights.bin) : %.2f GiB\n", out_dir.c_str(), total_gpu_bytes / (1024.0 * 1024.0 * 1024.0));
+  printf("DDR5 Neuron Blob (%s/qwen38_cpu_neurons.bin) : %.2f GiB\n", out_dir.c_str(), total_cpu_bytes / (1024.0 * 1024.0 * 1024.0));
   return 0;
 }

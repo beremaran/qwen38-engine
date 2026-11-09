@@ -1,6 +1,6 @@
-// Numeric check for the Q5_K x Q8_K warp dot (cuda_warp_dot_q5_K, include/qwen38_arch.cuh)
+// Numeric check for the Q4_K and Q5_K x Q8_K warp dot (cuda_warp_dot_qw, include/qwen38_arch.cuh)
 // through the 1-token and N_SPEC_DRAFT-token matvec kernels, against a CPU dot over dequantized
-// weights. Every block uses random raw bytes, so all 5th-bit patterns, all 6-bit
+// weights. Every block uses random raw bytes, so all nibble and 5th-bit patterns, all 6-bit
 // scale/min codes and both scale-packing halves occur. Activations include
 // +-127 extremes and an all-zero vector. Also checks the warp Q8_K quantizers
 // (single, batched, and fused with RMS norm) bit for bit against a serial reference
@@ -45,9 +45,10 @@ void make_x(std::mt19937& rng, std::vector<block_q8_K>& x, int kind) {
   }
 }
 
-template <int NB>
+template <int NB, class B>
 int check(std::mt19937& rng, int rows) {
-  std::vector<block_q5_K> w((size_t)rows * NB);
+  const char* quant = kHasHighBit<B> ? "Q5_K" : "Q4_K";
+  std::vector<B> w((size_t)rows * NB);
   for (auto& b : w) {
     uint8_t* raw = reinterpret_cast<uint8_t*>(&b);
     for (size_t i = 0; i < sizeof(b); ++i) raw[i] = uint8_t(rng());
@@ -66,17 +67,17 @@ int check(std::mt19937& rng, int rows) {
   for (int t = 0; t < NT; ++t) want[t].assign(rows, 0.0);
   for (int r = 0; r < rows; ++r)
     for (int b = 0; b < NB; ++b) {
-      dequantize_block_q5_K(&w[(size_t)r * NB + b], deq.data());
+      dequantize_block(&w[(size_t)r * NB + b], deq.data());
       for (int t = 0; t < NT; ++t)
         for (int i = 0; i < QK_K; ++i) want[t][r] += double(deq[i]) * x[t][b].d * x[t][b].qs[i];
     }
 
-  block_q5_K* d_w;
+  B* d_w;
   SlotPtrs<block_q8_K> d_x;
   SlotPtrs<float> d_outn;
   float* d_out1;
-  CUDA_OK(cudaMalloc(&d_w, w.size() * sizeof(block_q5_K)));
-  CUDA_OK(cudaMemcpy(d_w, w.data(), w.size() * sizeof(block_q5_K), cudaMemcpyHostToDevice));
+  CUDA_OK(cudaMalloc(&d_w, w.size() * sizeof(B)));
+  CUDA_OK(cudaMemcpy(d_w, w.data(), w.size() * sizeof(B), cudaMemcpyHostToDevice));
   for (int t = 0; t < NT; ++t) {
     CUDA_OK(cudaMalloc(&d_x.p[t], NB * sizeof(block_q8_K)));
     CUDA_OK(cudaMemcpy(d_x[t], x[t].data(), NB * sizeof(block_q8_K), cudaMemcpyHostToDevice));
@@ -84,8 +85,8 @@ int check(std::mt19937& rng, int rows) {
   }
   CUDA_OK(cudaMalloc(&d_out1, rows * sizeof(float)));
   const int grid = (rows + 7) / 8;
-  cuda_matvec_q5K_kernel<NB><<<grid, 256>>>(d_w, d_x[0], d_out1, rows);
-  cuda_matvec_q5K_batch_kernel<NB><<<grid, 256>>>(d_w, d_x, d_outn, rows);
+  cuda_matvec_qw_kernel<NB><<<grid, 256>>>(d_w, d_x[0], d_out1, rows);
+  cuda_matvec_qw_batch_kernel<NB><<<grid, 256>>>(d_w, d_x, d_outn, rows);
   CUDA_OK(cudaDeviceSynchronize());
 
   std::vector<float> got1(rows), gotn[NT];
@@ -100,7 +101,7 @@ int check(std::mt19937& rng, int rows) {
     for (int r = 0; r < rows; ++r) err = std::max(err, std::fabs(double(got[r]) - want[t][r]));
     const bool ok = std::isfinite(err) && err <= 1e-4 * scale;
     if (!ok) ++failures;
-    std::printf("%s NB=%d token %d: max error %.3g of %.3g %s\n", what, NB, t, err, scale, ok ? "ok" : "FAIL");
+    std::printf("%s %s NB=%d token %d: max error %.3g of %.3g %s\n", quant, what, NB, t, err, scale, ok ? "ok" : "FAIL");
   };
   compare("1-token", 0, got1);
   for (int t = 0; t < NT; ++t) compare("batch", t, gotn[t]);
@@ -257,7 +258,9 @@ int main() {
   }
   std::mt19937 rng(11);
   // Row counts are not multiples of the 8 rows a 256-thread block covers.
-  if (check_quantize(rng) || check<20>(rng, 333) || check<24>(rng, 77) || check<68>(rng, 13)) return 1;
+  if (check_quantize(rng) || check<20, block_q5_K>(rng, 333) || check<24, block_q5_K>(rng, 77) || check<68, block_q5_K>(rng, 13) ||
+      check<20, block_q4_K>(rng, 333) || check<24, block_q4_K>(rng, 77) || check<68, block_q4_K>(rng, 13))
+    return 1;
   std::printf(failures ? "%d check(s) failed\n" : "all checks passed\n", failures);
   return failures ? 1 : 0;
 }

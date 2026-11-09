@@ -1,4 +1,4 @@
-// GPU test. Needs ./repacked and ./model. Every scenario must reproduce one
+// GPU test. Needs repacked/<quant> and ./model. Every scenario must reproduce one
 // uninterrupted greedy run exactly.
 #include <algorithm>
 #include <cstdio>
@@ -40,14 +40,14 @@ std::vector<int> concat(std::vector<int> a, const std::vector<int>& b) {
 }  // namespace
 
 int main() {
-  if (!std::ifstream("repacked/qwen38_gpu_weights.bin") || !std::ifstream("model/tokenizer.json")) {
+  if (!std::ifstream(std::string(kRepackedDir) + "/qwen38_gpu_weights.bin") || !std::ifstream("model/tokenizer.json")) {
     std::fprintf(stderr, "skip: weights not found\n");
     return 77;
   }
   const auto tok = Tokenizer::load("model/tokenizer.json");
   EngineOptions options;
   options.prefill_batch = 4;  // small batches so an abort and a ragged final batch happen on short prompts
-  const auto engine = Engine::load("repacked", options);
+  const auto engine = Engine::load(kRepackedDir, options);
   const std::vector<int> prompt = tok->encode("The capital of France is");
   constexpr int kN = 12;
 

@@ -66,7 +66,7 @@ struct SpinBarrier {
 
 // `fraction` is the share of each packet the pass reads (the up row or down column is half).
 void report(const char* name, const std::vector<double>& ms, double fraction = 1.0) {
-  const double bytes = fraction * double(D_FFN_CPU_SLICE) * sizeof(NeuronPacket_Q5K);
+  const double bytes = fraction * double(D_FFN_CPU_SLICE) * sizeof(NeuronPacket);
   const double med = median(ms);
   std::printf("%-8s median %.3f ms/layer  (%5.1f GB/s, x64 layers = %5.1f ms/step)\n", name, med, bytes / med / 1e6, med * 64);
 }
@@ -74,12 +74,12 @@ void report(const char* name, const std::vector<double>& ms, double fraction = 1
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::string dir = argc > 1 ? argv[1] : "repacked";
+  const std::string dir = argc > 1 ? argv[1] : kRepackedDir;
   const int passes = argc > 2 ? std::atoi(argv[2]) : 5;
   const std::string path = dir + "/qwen38_cpu_neurons.bin";
-  const size_t total = size_t(N_LAYERS) * D_FFN_CPU_SLICE * sizeof(NeuronPacket_Q5K);
+  const size_t total = size_t(N_LAYERS) * D_FFN_CPU_SLICE * sizeof(NeuronPacket);
 
-  auto* neurons = static_cast<NeuronPacket_Q5K*>(std::aligned_alloc(2 * 1024 * 1024, total));
+  auto* neurons = static_cast<NeuronPacket*>(std::aligned_alloc(2 * 1024 * 1024, total));
   if (!neurons) return std::perror("aligned_alloc"), 1;
   madvise(neurons, total, MADV_HUGEPAGE);
   FILE* f = std::fopen(path.c_str(), "rb");
@@ -115,7 +115,7 @@ int main(int argc, char** argv) {
         for (int t = 0; t < NT; ++t) gate[t] = dma->gate_vals[t] + c * NEURONS_PER_CORE;
         for (int p = 0; p < passes; ++p)
           for (int l = 0; l < N_LAYERS; ++l) {
-            const NeuronPacket_Q5K* pk = neurons + size_t(l) * D_FFN_CPU_SLICE + size_t(c) * NEURONS_PER_CORE;
+            const NeuronPacket* pk = neurons + size_t(l) * D_FFN_CPU_SLICE + size_t(c) * NEURONS_PER_CORE;
             barrier.wait();
             const auto t0 = Clock::now();
             zen4_cold_ffn_up(pk, NEURONS_PER_CORE, dma->x_q8, up);
@@ -134,7 +134,7 @@ int main(int argc, char** argv) {
             barrier.wait();
             const auto t0 = Clock::now();
             __m512i a0 = _mm512_setzero_si512(), a1 = a0, a2 = a0, a3 = a0;
-            for (size_t i = 0; i < size_t(NEURONS_PER_CORE) * sizeof(NeuronPacket_Q5K) / 64; i += 4) {
+            for (size_t i = 0; i < size_t(NEURONS_PER_CORE) * sizeof(NeuronPacket) / 64; i += 4) {
               a0 = _mm512_xor_si512(a0, _mm512_load_si512(bytes + i));
               a1 = _mm512_xor_si512(a1, _mm512_load_si512(bytes + i + 1));
               a2 = _mm512_xor_si512(a2, _mm512_load_si512(bytes + i + 2));
@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
             if (c == 0 && p > 0) stream_ms.push_back(ms_since(t0));
           }
         constexpr int kL2 = 64;
-        const NeuronPacket_Q5K* pk = neurons + size_t(c) * NEURONS_PER_CORE;
+        const NeuronPacket* pk = neurons + size_t(c) * NEURONS_PER_CORE;
         for (int p = 0; p < 3 * passes; ++p) {
           barrier.wait();
           const auto t0 = Clock::now();

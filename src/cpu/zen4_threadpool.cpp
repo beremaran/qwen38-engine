@@ -16,7 +16,7 @@
 
 namespace qwen38 {
 
-void zen4_full_engine_worker(int core_id, CpuSpinControl* ctrl, PinnedDmaData* dma, const NeuronPacket_Q5K* ram_cpu_neurons) {
+void zen4_full_engine_worker(int core_id, CpuSpinControl* ctrl, PinnedDmaData* dma, const NeuronPacket* ram_cpu_neurons) {
   cpu_set_t cpuset;
   CPU_ZERO(&cpuset);
   CPU_SET(core_id, &cpuset);
@@ -61,7 +61,7 @@ void zen4_full_engine_worker(int core_id, CpuSpinControl* ctrl, PinnedDmaData* d
 
     const int layer_id = ctrl->ffn_layer;
     const int first = core_id * NEURONS_PER_CORE;
-    const NeuronPacket_Q5K* packets = ram_cpu_neurons + (size_t)layer_id * D_FFN_CPU_SLICE + first;
+    const NeuronPacket* packets = ram_cpu_neurons + (size_t)layer_id * D_FFN_CPU_SLICE + first;
 
     std::memcpy(local_x_q8_batch, dma->x_q8, sizeof(local_x_q8_batch));
     // Run up products ahead while the GPU computes the gate.

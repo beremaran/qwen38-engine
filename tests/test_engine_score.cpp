@@ -1,4 +1,4 @@
-// GPU test. Needs ./repacked and ./model. Engine::score feeds true tokens through the
+// GPU test. Needs repacked/<quant> and ./model. Engine::score feeds true tokens through the
 // decode path, so on the model's own greedy output (gate factor 0, batch-independent)
 // every position's argmax must be the token that was generated there. Lengths that do
 // and do not fill a 4-slot step are scored, then generation resumes after a score, which
@@ -18,14 +18,14 @@
 using namespace qwen38;
 
 int main() {
-  if (!std::ifstream("repacked/qwen38_gpu_weights.bin") || !std::ifstream("model/tokenizer.json")) {
+  if (!std::ifstream(std::string(kRepackedDir) + "/qwen38_gpu_weights.bin") || !std::ifstream("model/tokenizer.json")) {
     std::fprintf(stderr, "skip: weights not found\n");
     return 77;
   }
   const auto tok = Tokenizer::load("model/tokenizer.json");
   EngineOptions options;
   options.max_context = 4096;
-  const auto engine = Engine::load("repacked", options);
+  const auto engine = Engine::load(kRepackedDir, options);
 
   bool threw = false;
   try {

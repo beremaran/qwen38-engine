@@ -219,9 +219,8 @@ void launch_deltanet_layer_batch(cudaStream_t stream, const GPUDeltaNetWeights* 
                                  int dn_idx) {
   cuda_rmsnorm_and_quant_q8K_batch_kernel<<<N_SPEC_DRAFT, 256, 0, stream>>>(b.x, w_dn->input_layernorm, b.x_norm, b.x_q8);
 
-  cuda_matvec_q5K_batch_kernel<BLOCKS_PER_COL>
-      <<<DELTANET_QKV_DIM / 8, 256, 0, stream>>>(w_dn->in_proj_qkv, b.x_q8, b.qkv, DELTANET_QKV_DIM);
-  cuda_matvec_q5K_batch_kernel<BLOCKS_PER_COL><<<DELTANET_Z_DIM / 8, 256, 0, stream>>>(w_dn->in_proj_z, b.x_q8, b.z, DELTANET_Z_DIM);
+  cuda_matvec_qw_batch_kernel<BLOCKS_PER_COL><<<DELTANET_QKV_DIM / 8, 256, 0, stream>>>(w_dn->in_proj_qkv, b.x_q8, b.qkv, DELTANET_QKV_DIM);
+  cuda_matvec_qw_batch_kernel<BLOCKS_PER_COL><<<DELTANET_Z_DIM / 8, 256, 0, stream>>>(w_dn->in_proj_z, b.x_q8, b.z, DELTANET_Z_DIM);
 
   cuda_deltanet_conv_prep_batch_kernel<<<DELTANET_QKV_DIM / 128, 128, 0, stream>>>(w_dn->conv1d_weight, b.qkv, dn,
                                                                                    dn_idx * kDnLayerHistFloats);
@@ -229,7 +228,7 @@ void launch_deltanet_layer_batch(cudaStream_t stream, const GPUDeltaNetWeights* 
       b, w_dn->in_proj_a, w_dn->in_proj_b, w_dn->A_log, w_dn->dt_bias, w_dn->norm_weight, dn, dn_idx);
 
   cuda_quantize_vec_to_q8K_batch_kernel<<<dim3(BLOCKS_ATTN_OUT, N_SPEC_DRAFT), 32, 0, stream>>>(b.attn_out, b.attn_q8);
-  cuda_matvec_q5K_batch_kernel<BLOCKS_ATTN_OUT><<<D_MODEL / 8, 256, 0, stream>>>(w_dn->out_proj, b.attn_q8, b.x, D_MODEL, true);
+  cuda_matvec_qw_batch_kernel<BLOCKS_ATTN_OUT><<<D_MODEL / 8, 256, 0, stream>>>(w_dn->out_proj, b.attn_q8, b.x, D_MODEL, true);
 }
 
 }  // namespace qwen38

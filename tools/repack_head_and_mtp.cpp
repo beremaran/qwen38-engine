@@ -1,7 +1,7 @@
 // Packs the three pieces milestone 7 never shipped with: lm_head, the raw
 // embed_tokens table, and the native multi-token-prediction (MTP) draft
 // head. All three are CPU-resident (see MTPHeadWeights in qwen38_common.hpp
-// for why), written to repacked/qwen38_{lm_head,embed_tokens,mtp_head}.bin.
+// for why), written to repacked/<quant>/qwen38_{lm_head,embed_tokens,mtp_head}.bin.
 
 #include <chrono>
 
@@ -9,12 +9,12 @@
 
 namespace qwen38 {
 
-// Verifies one Q5_K-packed matrix against its lossless BF16 source by
+// Verifies one quantized matrix against its lossless BF16 source by
 // comparing dot products with a fixed dense fp32 activation, in double
 // precision. Deliberately skips Q8_K activation quantization so this
 // isolates repacking error from the (already-characterized elsewhere)
 // activation-quantization error.
-void verify_q5k_matrix(const char* name, const uint16_t* bf16_src, int rows, int n_blocks, const block_q5_K* packed, const float* x) {
+void verify_qw_matrix(const char* name, const uint16_t* bf16_src, int rows, int n_blocks, const block_qw* packed, const float* x) {
   const int cols = n_blocks * QK_K;
   double dot = 0.0, norm_ref = 0.0, norm_test = 0.0, diff_sq = 0.0;
 
@@ -24,11 +24,11 @@ void verify_q5k_matrix(const char* name, const uint16_t* bf16_src, int rows, int
     double ref = 0.0;
     for (int i = 0; i < cols; ++i) ref += (double)bf16_to_fp32(row[i]) * x[i];
 
-    const block_q5_K* row_q5 = packed + (size_t)r * n_blocks;
+    const block_qw* row_qw = packed + (size_t)r * n_blocks;
     double test = 0.0;
     float dequant[QK_K];
     for (int b = 0; b < n_blocks; ++b) {
-      dequantize_block_q5_K(&row_q5[b], dequant);
+      dequantize_block(&row_qw[b], dequant);
       const float* xb = x + (size_t)b * QK_K;
       for (int i = 0; i < QK_K; ++i) test += (double)dequant[i] * xb[i];
     }
@@ -51,7 +51,8 @@ int main() {
   using namespace qwen38;
   printf("=== Qwen 3.8 27B lm_head + embed_tokens + MTP draft head repacker ===\n\n");
 
-  mkdir("./repacked", 0755);
+  const std::string out_dir = kRepackedDir;
+  make_dirs(out_dir);
 
   MultiShardLoader loader;
   if (!loader.init("./model", 18)) return 1;
@@ -59,24 +60,24 @@ int main() {
 
   auto t0 = std::chrono::high_resolution_clock::now();
 
-  // --- lm_head: [VOCAB_SIZE, D_MODEL] Q5_K, same shape of work as a cold FFN neuron row ---
+  // --- lm_head: [VOCAB_SIZE, D_MODEL] quantized, same shape of work as a cold FFN neuron row ---
   const uint16_t* bf16_lm_head = loader.must_get("lm_head.weight");
-  std::vector<block_q5_K> lm_head_q5k((size_t)VOCAB_SIZE * BLOCKS_PER_COL);
-  quantize_matrix_bf16_to_q5K(bf16_lm_head, VOCAB_SIZE, D_MODEL, lm_head_q5k.data());
+  std::vector<block_qw> lm_head_qw((size_t)VOCAB_SIZE * BLOCKS_PER_COL);
+  quantize_matrix_bf16_to_qw(bf16_lm_head, VOCAB_SIZE, D_MODEL, lm_head_qw.data());
 
-  FILE* f_lm_head = fopen("./repacked/qwen38_lm_head.bin", "wb");
+  FILE* f_lm_head = fopen((out_dir + "/qwen38_lm_head.bin").c_str(), "wb");
   if (!f_lm_head) {
     fprintf(stderr, "Failed to open qwen38_lm_head.bin\n");
     return 1;
   }
-  fwrite(lm_head_q5k.data(), sizeof(block_q5_K), lm_head_q5k.size(), f_lm_head);
+  fwrite(lm_head_qw.data(), sizeof(block_qw), lm_head_qw.size(), f_lm_head);
   fclose(f_lm_head);
-  printf("[2/4] Packed lm_head: %d x %d -> %.2f GiB Q5_K.\n", VOCAB_SIZE, D_MODEL,
-         lm_head_q5k.size() * sizeof(block_q5_K) / (1024.0 * 1024.0 * 1024.0));
+  printf("[2/4] Packed lm_head: %d x %d -> %.2f GiB %s.\n", VOCAB_SIZE, D_MODEL,
+         lm_head_qw.size() * sizeof(block_qw) / (1024.0 * 1024.0 * 1024.0), QWEN38_QUANT_NAME);
 
   // --- embed_tokens: raw BF16 passthrough, it's only ever a per-token row gather ---
   const uint16_t* bf16_embed = loader.must_get("model.language_model.embed_tokens.weight");
-  FILE* f_embed = fopen("./repacked/qwen38_embed_tokens.bin", "wb");
+  FILE* f_embed = fopen((out_dir + "/qwen38_embed_tokens.bin").c_str(), "wb");
   if (!f_embed) {
     fprintf(stderr, "Failed to open qwen38_embed_tokens.bin\n");
     return 1;
@@ -89,7 +90,7 @@ int main() {
   // --- final norm, applied right before lm_head; milestone 7b never packed this either ---
   float final_norm[D_MODEL];
   convert_bf16_to_fp32_array(loader.must_get("model.language_model.norm.weight"), D_MODEL, final_norm);
-  FILE* f_norm = fopen("./repacked/qwen38_final_norm.bin", "wb");
+  FILE* f_norm = fopen((out_dir + "/qwen38_final_norm.bin").c_str(), "wb");
   if (!f_norm) {
     fprintf(stderr, "Failed to open qwen38_final_norm.bin\n");
     return 1;
@@ -103,22 +104,22 @@ int main() {
   convert_bf16_to_fp32_array(loader.must_get("mtp.norm.weight"), D_MODEL, mtp->norm_weight);
   convert_bf16_to_fp32_array(loader.must_get("mtp.pre_fc_norm_embedding.weight"), D_MODEL, mtp->pre_fc_norm_embedding);
   convert_bf16_to_fp32_array(loader.must_get("mtp.pre_fc_norm_hidden.weight"), D_MODEL, mtp->pre_fc_norm_hidden);
-  quantize_matrix_bf16_to_q5K(loader.must_get("mtp.fc.weight"), D_MODEL, MTP_FC_IN_DIM, mtp->fc_weight);
+  quantize_matrix_bf16_to_qw(loader.must_get("mtp.fc.weight"), D_MODEL, MTP_FC_IN_DIM, mtp->fc_weight);
 
   convert_bf16_to_fp32_array(loader.must_get("mtp.layers.0.input_layernorm.weight"), D_MODEL, mtp->attn.input_layernorm);
   convert_bf16_to_fp32_array(loader.must_get("mtp.layers.0.post_attention_layernorm.weight"), D_MODEL, mtp->attn.post_attn_layernorm);
-  quantize_matrix_bf16_to_q5K(loader.must_get("mtp.layers.0.self_attn.q_proj.weight"), ATTN_QZ_DIM, D_MODEL, mtp->attn.q_proj);
-  quantize_matrix_bf16_to_q5K(loader.must_get("mtp.layers.0.self_attn.k_proj.weight"), ATTN_KV_DIM, D_MODEL, mtp->attn.k_proj);
-  quantize_matrix_bf16_to_q5K(loader.must_get("mtp.layers.0.self_attn.v_proj.weight"), ATTN_KV_DIM, D_MODEL, mtp->attn.v_proj);
-  quantize_matrix_bf16_to_q5K(loader.must_get("mtp.layers.0.self_attn.o_proj.weight"), D_MODEL, ATTN_Q_DIM, mtp->attn.o_proj);
+  quantize_matrix_bf16_to_qw(loader.must_get("mtp.layers.0.self_attn.q_proj.weight"), ATTN_QZ_DIM, D_MODEL, mtp->attn.q_proj);
+  quantize_matrix_bf16_to_qw(loader.must_get("mtp.layers.0.self_attn.k_proj.weight"), ATTN_KV_DIM, D_MODEL, mtp->attn.k_proj);
+  quantize_matrix_bf16_to_qw(loader.must_get("mtp.layers.0.self_attn.v_proj.weight"), ATTN_KV_DIM, D_MODEL, mtp->attn.v_proj);
+  quantize_matrix_bf16_to_qw(loader.must_get("mtp.layers.0.self_attn.o_proj.weight"), D_MODEL, ATTN_Q_DIM, mtp->attn.o_proj);
   convert_bf16_to_fp32_array(loader.must_get("mtp.layers.0.self_attn.q_norm.weight"), ATTN_HEAD_DIM, mtp->attn.q_norm);
   convert_bf16_to_fp32_array(loader.must_get("mtp.layers.0.self_attn.k_norm.weight"), ATTN_HEAD_DIM, mtp->attn.k_norm);
 
-  quantize_matrix_bf16_to_q5K(loader.must_get("mtp.layers.0.mlp.gate_proj.weight"), D_FFN, D_MODEL, mtp->ffn.gate_proj);
-  quantize_matrix_bf16_to_q5K(loader.must_get("mtp.layers.0.mlp.up_proj.weight"), D_FFN, D_MODEL, mtp->ffn.up_proj);
-  quantize_matrix_bf16_to_q5K(loader.must_get("mtp.layers.0.mlp.down_proj.weight"), D_MODEL, D_FFN, mtp->ffn.down_proj);
+  quantize_matrix_bf16_to_qw(loader.must_get("mtp.layers.0.mlp.gate_proj.weight"), D_FFN, D_MODEL, mtp->ffn.gate_proj);
+  quantize_matrix_bf16_to_qw(loader.must_get("mtp.layers.0.mlp.up_proj.weight"), D_FFN, D_MODEL, mtp->ffn.up_proj);
+  quantize_matrix_bf16_to_qw(loader.must_get("mtp.layers.0.mlp.down_proj.weight"), D_MODEL, D_FFN, mtp->ffn.down_proj);
 
-  FILE* f_mtp = fopen("./repacked/qwen38_mtp_head.bin", "wb");
+  FILE* f_mtp = fopen((out_dir + "/qwen38_mtp_head.bin").c_str(), "wb");
   if (!f_mtp) {
     fprintf(stderr, "Failed to open qwen38_mtp_head.bin\n");
     return 1;
@@ -135,13 +136,13 @@ int main() {
   for (int i = 0; i < D_FFN; ++i) x[i] = std::sin(i * 0.13f) * 0.5f;
 
   printf("\nlm_head / embed_tokens:\n");
-  verify_q5k_matrix("lm_head.weight", bf16_lm_head, VOCAB_SIZE, BLOCKS_PER_COL, lm_head_q5k.data(), x.data());
+  verify_qw_matrix("lm_head.weight", bf16_lm_head, VOCAB_SIZE, BLOCKS_PER_COL, lm_head_qw.data(), x.data());
 
   bool embed_ok = true;
   for (int sample : {0, 1, 12345, VOCAB_SIZE / 2, VOCAB_SIZE - 1}) {
     const uint16_t* src_row = bf16_embed + (size_t)sample * D_MODEL;
     std::vector<uint16_t> readback(D_MODEL);
-    FILE* f = fopen("./repacked/qwen38_embed_tokens.bin", "rb");
+    FILE* f = fopen((out_dir + "/qwen38_embed_tokens.bin").c_str(), "rb");
     fseek(f, (long)sample * D_MODEL * sizeof(uint16_t), SEEK_SET);
     size_t nread = fread(readback.data(), sizeof(uint16_t), D_MODEL, f);
     fclose(f);
@@ -150,21 +151,21 @@ int main() {
   printf("  embed_tokens.weight            5 sampled rows, byte-exact readback: %s\n", embed_ok ? "PASS" : "FAIL");
 
   printf("\nMTP draft head (vs. lossless BF16):\n");
-  verify_q5k_matrix("mtp.fc.weight", loader.must_get("mtp.fc.weight"), D_MODEL, BLOCKS_MTP_FC_IN, mtp->fc_weight, x.data());
-  verify_q5k_matrix("mtp.self_attn.q_proj", loader.must_get("mtp.layers.0.self_attn.q_proj.weight"), ATTN_QZ_DIM, BLOCKS_PER_COL,
-                    mtp->attn.q_proj, x.data());
-  verify_q5k_matrix("mtp.self_attn.k_proj", loader.must_get("mtp.layers.0.self_attn.k_proj.weight"), ATTN_KV_DIM, BLOCKS_PER_COL,
-                    mtp->attn.k_proj, x.data());
-  verify_q5k_matrix("mtp.self_attn.v_proj", loader.must_get("mtp.layers.0.self_attn.v_proj.weight"), ATTN_KV_DIM, BLOCKS_PER_COL,
-                    mtp->attn.v_proj, x.data());
-  verify_q5k_matrix("mtp.self_attn.o_proj", loader.must_get("mtp.layers.0.self_attn.o_proj.weight"), D_MODEL, BLOCKS_ATTN_OUT,
-                    mtp->attn.o_proj, x.data());
-  verify_q5k_matrix("mtp.mlp.gate_proj", loader.must_get("mtp.layers.0.mlp.gate_proj.weight"), D_FFN, BLOCKS_PER_COL, mtp->ffn.gate_proj,
-                    x.data());
-  verify_q5k_matrix("mtp.mlp.up_proj", loader.must_get("mtp.layers.0.mlp.up_proj.weight"), D_FFN, BLOCKS_PER_COL, mtp->ffn.up_proj,
-                    x.data());
-  verify_q5k_matrix("mtp.mlp.down_proj", loader.must_get("mtp.layers.0.mlp.down_proj.weight"), D_MODEL, D_FFN / QK_K, mtp->ffn.down_proj,
-                    x.data());
+  verify_qw_matrix("mtp.fc.weight", loader.must_get("mtp.fc.weight"), D_MODEL, BLOCKS_MTP_FC_IN, mtp->fc_weight, x.data());
+  verify_qw_matrix("mtp.self_attn.q_proj", loader.must_get("mtp.layers.0.self_attn.q_proj.weight"), ATTN_QZ_DIM, BLOCKS_PER_COL,
+                   mtp->attn.q_proj, x.data());
+  verify_qw_matrix("mtp.self_attn.k_proj", loader.must_get("mtp.layers.0.self_attn.k_proj.weight"), ATTN_KV_DIM, BLOCKS_PER_COL,
+                   mtp->attn.k_proj, x.data());
+  verify_qw_matrix("mtp.self_attn.v_proj", loader.must_get("mtp.layers.0.self_attn.v_proj.weight"), ATTN_KV_DIM, BLOCKS_PER_COL,
+                   mtp->attn.v_proj, x.data());
+  verify_qw_matrix("mtp.self_attn.o_proj", loader.must_get("mtp.layers.0.self_attn.o_proj.weight"), D_MODEL, BLOCKS_ATTN_OUT,
+                   mtp->attn.o_proj, x.data());
+  verify_qw_matrix("mtp.mlp.gate_proj", loader.must_get("mtp.layers.0.mlp.gate_proj.weight"), D_FFN, BLOCKS_PER_COL, mtp->ffn.gate_proj,
+                   x.data());
+  verify_qw_matrix("mtp.mlp.up_proj", loader.must_get("mtp.layers.0.mlp.up_proj.weight"), D_FFN, BLOCKS_PER_COL, mtp->ffn.up_proj,
+                   x.data());
+  verify_qw_matrix("mtp.mlp.down_proj", loader.must_get("mtp.layers.0.mlp.down_proj.weight"), D_MODEL, D_FFN / QK_K, mtp->ffn.down_proj,
+                   x.data());
 
   delete mtp;
   return embed_ok ? 0 : 1;

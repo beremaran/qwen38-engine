@@ -43,8 +43,8 @@ int main() {
   printf("Coldest Neuron Score       : %.2f (Neuron #%d)\n\n", scores[perm[D_FFN - 1]], perm[D_FFN - 1]);
 
   // 2. Repack all 17,408 neurons in Hot-Sorted Order (0..6143 = GPU 100% Dense, 6144..17407 = CPU Sparse)
-  NeuronPacket_Q5K* all_packets = (NeuronPacket_Q5K*)aligned_alloc(64, (size_t)D_FFN * sizeof(NeuronPacket_Q5K));
-  block_q5_K* all_w_gate_q5 = (block_q5_K*)aligned_alloc(64, (size_t)D_FFN * BLOCKS_PER_COL * sizeof(block_q5_K));
+  NeuronPacket* all_packets = (NeuronPacket*)aligned_alloc(64, (size_t)D_FFN * sizeof(NeuronPacket));
+  block_qw* all_w_gate_qw = (block_qw*)aligned_alloc(64, (size_t)D_FFN * BLOCKS_PER_COL * sizeof(block_qw));
 
 #pragma omp parallel for schedule(static)
   for (int sorted_idx = 0; sorted_idx < D_FFN; ++sorted_idx) {
@@ -55,16 +55,16 @@ int main() {
 
     for (int b = 0; b < BLOCKS_PER_COL; ++b) {
       for (int k = 0; k < QK_K; ++k) buf[k] = bf16_to_fp32(g_row[b * QK_K + k]);
-      quantize_block_q5_K(buf, &all_w_gate_q5[sorted_idx * BLOCKS_PER_COL + b]);
+      quantize_block(buf, &all_w_gate_qw[sorted_idx * BLOCKS_PER_COL + b]);
 
       for (int k = 0; k < QK_K; ++k) buf[k] = bf16_to_fp32(u_row[b * QK_K + k]);
-      quantize_block_q5_K(buf, &all_packets[sorted_idx].w_up_row[b]);
+      quantize_block(buf, &all_packets[sorted_idx].w_up_row[b]);
 
       for (int k = 0; k < QK_K; ++k) {
         int row_idx = b * QK_K + k;
         buf[k] = bf16_to_fp32(bf16_down[(size_t)row_idx * D_FFN + orig_j]);
       }
-      quantize_block_q5_K(buf, &all_packets[sorted_idx].w_down_col[b]);
+      quantize_block(buf, &all_packets[sorted_idx].w_down_col[b]);
     }
   }
 
@@ -99,10 +99,10 @@ int main() {
   // 4. Evaluate GPU Slice (First 6,144 Hot Neurons - 100% Dense in VRAM)
   alignas(64) float y_gpu_dense[D_MODEL] = {0};
   for (int j = 0; j < D_FFN_GPU_SLICE; ++j) {
-    float g_q5 = avx512_vec_dot_q5_K_q8_K_5120_fast(&all_w_gate_q5[j * BLOCKS_PER_COL], x_q8);
-    float silu_g = g_q5 / (1.0f + std::exp(-g_q5));
-    float u_q5 = avx512_vec_dot_q5_K_q8_K_5120_fast(all_packets[j].w_up_row, x_q8);
-    avx512_vec_mad_1x_q5_K_5120(y_gpu_dense, all_packets[j].w_down_col, silu_g * u_q5);
+    float g_qw = avx512_vec_dot_qw_q8_K_5120(&all_w_gate_qw[j * BLOCKS_PER_COL], x_q8);
+    float silu_g = g_qw / (1.0f + std::exp(-g_qw));
+    float u_qw = avx512_vec_dot_qw_q8_K_5120(all_packets[j].w_up_row, x_q8);
+    avx512_vec_mad_1x_qw_5120(y_gpu_dense, all_packets[j].w_down_col, silu_g * u_qw);
   }
 
   // 5. Evaluate CPU Slice (Remaining 11,264 Cold Neurons) at Varying Gate Sparsities
@@ -110,8 +110,8 @@ int main() {
   std::vector<float> cpu_gates_abs(D_FFN_CPU_SLICE);
   for (int j = 0; j < D_FFN_CPU_SLICE; ++j) {
     int s_idx = D_FFN_GPU_SLICE + j;
-    float g_q5 = avx512_vec_dot_q5_K_q8_K_5120_fast(&all_w_gate_q5[s_idx * BLOCKS_PER_COL], x_q8);
-    float silu_g = g_q5 / (1.0f + std::exp(-g_q5));
+    float g_qw = avx512_vec_dot_qw_q8_K_5120(&all_w_gate_qw[s_idx * BLOCKS_PER_COL], x_q8);
+    float silu_g = g_qw / (1.0f + std::exp(-g_qw));
     cpu_gates[j] = silu_g;
     cpu_gates_abs[j] = std::abs(silu_g);
   }
@@ -133,8 +133,8 @@ int main() {
       if (std::abs(cpu_gates[j]) >= thresh) {
         cpu_active++;
         int s_idx = D_FFN_GPU_SLICE + j;
-        float u_j = avx512_vec_dot_q5_K_q8_K_5120_fast(all_packets[s_idx].w_up_row, x_q8);
-        avx512_vec_mad_1x_q5_K_5120(y_total, all_packets[s_idx].w_down_col, cpu_gates[j] * u_j);
+        float u_j = avx512_vec_dot_qw_q8_K_5120(all_packets[s_idx].w_up_row, x_q8);
+        avx512_vec_mad_1x_qw_5120(y_total, all_packets[s_idx].w_down_col, cpu_gates[j] * u_j);
       }
     }
 
@@ -155,6 +155,6 @@ int main() {
   }
 
   free(all_packets);
-  free(all_w_gate_q5);
+  free(all_w_gate_qw);
   return 0;
 }

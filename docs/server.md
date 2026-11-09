@@ -5,13 +5,30 @@
 ## Run
 
 ```
-make server
-./bin/qwen38_server --port 8338
+make model repack server
+./bin/Q5_K/qwen38_server --port 8338
 ```
 
-`make` builds everything, `make test` builds and runs the tests, and `make run ARGS="--kv-window 16384"` builds and starts the server.
+`make model` downloads the BF16 weights to `model/`. `make repack` quantizes them to `repacked/<quant>/`. `make` builds everything, `make test` builds and runs the tests, and `make run ARGS="--kv-window 16384"` builds and starts the server.
 
-Start it from the repository root. It reads `./model/tokenizer.json` and `./repacked/*`.
+Start it from the repository root. It reads `./model/tokenizer.json` and `./repacked/<quant>/*`.
+
+### Weight quant
+
+The weight quant is set when you build. Each quant has its own `build/`, `bin/` and `repacked/` directory, so a binary cannot load the weights of a different quant.
+
+```
+QUANT=Q4_K make model repack server
+./bin/Q4_K/qwen38_server --port 8338
+```
+
+| `QUANT` | Hot FFN neurons per layer (GPU) | Cold neuron bytes per layer (CPU) | Decode, greedy bench | NLL change vs Q5_K |
+|---|---|---|---|---|
+| `Q5_K` (default) | 5632 | 82.9 MB | 15.5 tok/s | — |
+| `Q4_K` | 11776 | 32.4 MB | 26–29 tok/s | +0.017 nats/token, 92% same top-1 |
+
+Both use the same VRAM budget: with `--kv-window 65536 --prefill-batch 2048`, Q5_K leaves 142 MiB of VRAM free and Q4_K leaves 286 MiB. Q4_K decodes faster because the CPU part of each FFN reads fewer bytes from RAM, and RAM bandwidth limits the decode.
+
 Stop other programs that hold more than 2.5 GiB of VRAM first.
 
 | Flag | Default | Meaning |
@@ -22,7 +39,7 @@ Stop other programs that hold more than 2.5 GiB of VRAM first.
 | `--max-context` | `262144` | Positions the KV cache holds. Each costs 36 KiB of pinned host RAM (17 attention layers). The full window needs 9 GiB. |
 | `--kv-window` | `8192` | Newest positions kept in VRAM (about 36 KiB each). Older ones are attended on the CPU. A larger window is faster at long context and leaves less VRAM free. |
 | `--prefill-batch` | `512` | Prompt tokens per prefill pass, at most the KV window. |
-| `--repacked`, `--model-dir` | `repacked`, `model` | Weight and tokenizer directories. |
+| `--repacked`, `--model-dir` | `repacked/<quant>`, `model` | Weight and tokenizer directories. |
 
 ## Endpoints
 
@@ -113,7 +130,7 @@ Prefill runs many prompt tokens per pass on the GPU. Each pass reads every weigh
 
 | Part | How |
 |---|---|
-| Projections and FFN | Tensor-core GEMM that dequantizes Q5_K tiles on the fly (fp16 activations, fp32 accumulation) |
+| Projections and FFN | Tensor-core GEMM that dequantizes Q4_K/Q5_K tiles on the fly (fp16 activations, fp32 accumulation) |
 | Cold FFN weights | Streamed from host RAM through a double buffer while the previous layer computes. The FFN is always dense. |
 | DeltaNet | Batched conv and gates. The recurrence walks the tokens in order with the state in registers. |
 | Attention | Tensor-core flash attention over the ring, plus cold positions streamed in chunks of 4096 |

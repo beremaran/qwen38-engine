@@ -13,17 +13,17 @@ namespace qwen38 {
 
 // Weights and recurrent state the prefill pass borrows from the engine.
 struct PrefillModel {
-  GPUDeltaNetWeights* const* deltanet;   // [N_LAYERS], null on attention layers
-  GPUFullAttnWeights* const* fullattn;   // [N_LAYERS], null on DeltaNet layers
-  GPUFFNWeights* const* ffn;             // [N_LAYERS]
-  const MTPHeadWeights* mtp;             // device
-  const NeuronPacket_Q5K* host_packets;  // [N_LAYERS][D_FFN_CPU_SLICE], page-locked by the Prefiller
-  float* deltanet_states;                // device, advanced in place
-  float* deltanet_conv_history;          // device, advanced in place
+  GPUDeltaNetWeights* const* deltanet;  // [N_LAYERS], null on attention layers
+  GPUFullAttnWeights* const* fullattn;  // [N_LAYERS], null on DeltaNet layers
+  GPUFFNWeights* const* ffn;            // [N_LAYERS]
+  const MTPHeadWeights* mtp;            // device
+  const NeuronPacket* host_packets;     // [N_LAYERS][D_FFN_CPU_SLICE], page-locked by the Prefiller
+  float* deltanet_states;               // device, advanced in place
+  float* deltanet_conv_history;         // device, advanced in place
 };
 
 // Runs many prompt tokens through all 64 layers per weight read. Everything runs on the
-// GPU: projections are tensor-core GEMMs over Q5_K weights, and each layer's cold FFN
+// GPU: projections are tensor-core GEMMs over the quantized weights, and each layer's cold FFN
 // weights are streamed from host RAM through a double buffer while the layer before it
 // computes.
 class Prefiller {

@@ -3,12 +3,12 @@
 // deterministic draft call (hidden_in, embed_in at sequence position 0, so
 // the lone KV-cache slot is also freshly written and read within this same
 // call) through the real GPU pipeline and an independent from-scratch CPU
-// reimplementation of the same math: (1+w) norm on pre_fc inputs, Q5_K fc
+// reimplementation of the same math: (1+w) norm on pre_fc inputs, quantized fc
 // matvec, (1+w) attn input/post norms, PLAIN-multiply q/k norm (the
 // documented divergence from the main model's full-attention layers),
 // partial RoPE, single-position causal self-attention, sigmoid gate,
 // dense SiLU-gated FFN over the full 17408 neurons. Weights are generated
-// as real Q5_K blocks (quantize_block_q5_K) so the comparison is CPU vs GPU
+// as real weight blocks (quantize_block) so the comparison is CPU vs GPU
 // on bit-identical already-quantized values, not CPU-fp32 vs GPU-quantized.
 
 #include <omp.h>
@@ -38,21 +38,21 @@ static float rnd(int i) {
 }
 
 // Fills a [rows, cols] row-major matrix with synthetic values, quantizes
-// each row to Q5_K, and fills `dequant` with the exact values the GPU's
-// Q5_K warp-dot will see (so the CPU reference reads the same lossy data).
-static void make_q5k_matrix(int rows, int cols, int seed, std::vector<block_q5_K>& q5k, std::vector<float>& dequant) {
+// each row to the weight quant, and fills `dequant` with the exact values the GPU's
+// warp-dot will see (so the CPU reference reads the same lossy data).
+static void make_qw_matrix(int rows, int cols, int seed, std::vector<block_qw>& qw, std::vector<float>& dequant) {
   const int blocks_per_row = cols / QK_K;
-  q5k.resize((size_t)rows * blocks_per_row);
+  qw.resize((size_t)rows * blocks_per_row);
   dequant.resize((size_t)rows * cols);
 #pragma omp parallel for schedule(static)
   for (int r = 0; r < rows; ++r) {
     std::vector<float> row(cols);
     for (int c = 0; c < cols; ++c) row[c] = rnd(seed + r * cols + c) * 0.3f;
     for (int b = 0; b < blocks_per_row; ++b) {
-      block_q5_K blk;
-      quantize_block_q5_K(row.data() + b * QK_K, &blk);
-      q5k[(size_t)r * blocks_per_row + b] = blk;
-      dequantize_block_q5_K(&blk, dequant.data() + (size_t)r * cols + b * QK_K);
+      block_qw blk;
+      quantize_block(row.data() + b * QK_K, &blk);
+      qw[(size_t)r * blocks_per_row + b] = blk;
+      dequantize_block(&blk, dequant.data() + (size_t)r * cols + b * QK_K);
     }
   }
 }
@@ -71,7 +71,7 @@ static void cpu_rmsnorm_plain(const float* x, const float* w, int n, float* out)
   for (int i = 0; i < n; ++i) out[i] = x[i] * inv_rms * w[i];
 }
 
-static void cpu_matvec_q5k(const float* dequant, int rows, int cols, const float* x, float* out, bool add_residual) {
+static void cpu_matvec_qw(const float* dequant, int rows, int cols, const float* x, float* out, bool add_residual) {
 #pragma omp parallel for schedule(static)
   for (int r = 0; r < rows; ++r) {
     double acc = 0;
@@ -86,16 +86,16 @@ static void cpu_matvec_q5k(const float* dequant, int rows, int cols, const float
 
 int main() {
   // --- synthesize MTPHeadWeights-equivalent tensors ---
-  std::vector<block_q5_K> fc_q5k, qp_q5k, kp_q5k, vp_q5k, op_q5k, gate_q5k, up_q5k, down_q5k;
+  std::vector<block_qw> fc_qw, qp_qw, kp_qw, vp_qw, op_qw, gate_qw, up_qw, down_qw;
   std::vector<float> fc_dq, qp_dq, kp_dq, vp_dq, op_dq, gate_dq, up_dq, down_dq;
-  make_q5k_matrix(D_MODEL, MTP_FC_IN_DIM, 1, fc_q5k, fc_dq);
-  make_q5k_matrix(ATTN_QZ_DIM, D_MODEL, 2, qp_q5k, qp_dq);
-  make_q5k_matrix(ATTN_KV_DIM, D_MODEL, 3, kp_q5k, kp_dq);
-  make_q5k_matrix(ATTN_KV_DIM, D_MODEL, 4, vp_q5k, vp_dq);
-  make_q5k_matrix(D_MODEL, ATTN_Q_DIM, 5, op_q5k, op_dq);
-  make_q5k_matrix(D_FFN, D_MODEL, 6, gate_q5k, gate_dq);
-  make_q5k_matrix(D_FFN, D_MODEL, 7, up_q5k, up_dq);
-  make_q5k_matrix(D_MODEL, D_FFN, 8, down_q5k, down_dq);
+  make_qw_matrix(D_MODEL, MTP_FC_IN_DIM, 1, fc_qw, fc_dq);
+  make_qw_matrix(ATTN_QZ_DIM, D_MODEL, 2, qp_qw, qp_dq);
+  make_qw_matrix(ATTN_KV_DIM, D_MODEL, 3, kp_qw, kp_dq);
+  make_qw_matrix(ATTN_KV_DIM, D_MODEL, 4, vp_qw, vp_dq);
+  make_qw_matrix(D_MODEL, ATTN_Q_DIM, 5, op_qw, op_dq);
+  make_qw_matrix(D_FFN, D_MODEL, 6, gate_qw, gate_dq);
+  make_qw_matrix(D_FFN, D_MODEL, 7, up_qw, up_dq);
+  make_qw_matrix(D_MODEL, D_FFN, 8, down_qw, down_dq);
 
   std::vector<float> pre_fc_norm_hidden(D_MODEL), pre_fc_norm_embedding(D_MODEL);
   std::vector<float> input_layernorm(D_MODEL), post_attn_layernorm(D_MODEL);
@@ -122,18 +122,18 @@ int main() {
   CUDA_CHECK(cudaMalloc(&w, sizeof(MTPHeadWeights)));
   CUDA_CHECK(cudaMemcpy(&w->pre_fc_norm_hidden, pre_fc_norm_hidden.data(), D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(&w->pre_fc_norm_embedding, pre_fc_norm_embedding.data(), D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(w->fc_weight, fc_q5k.data(), fc_q5k.size() * sizeof(block_q5_K), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w->fc_weight, fc_qw.data(), fc_qw.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(&w->attn.input_layernorm, input_layernorm.data(), D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(&w->attn.post_attn_layernorm, post_attn_layernorm.data(), D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(w->attn.q_proj, qp_q5k.data(), qp_q5k.size() * sizeof(block_q5_K), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(w->attn.k_proj, kp_q5k.data(), kp_q5k.size() * sizeof(block_q5_K), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(w->attn.v_proj, vp_q5k.data(), vp_q5k.size() * sizeof(block_q5_K), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(w->attn.o_proj, op_q5k.data(), op_q5k.size() * sizeof(block_q5_K), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w->attn.q_proj, qp_qw.data(), qp_qw.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w->attn.k_proj, kp_qw.data(), kp_qw.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w->attn.v_proj, vp_qw.data(), vp_qw.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w->attn.o_proj, op_qw.data(), op_qw.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(&w->attn.q_norm, q_norm.data(), ATTN_HEAD_DIM * sizeof(float), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(&w->attn.k_norm, k_norm.data(), ATTN_HEAD_DIM * sizeof(float), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(w->ffn.gate_proj, gate_q5k.data(), gate_q5k.size() * sizeof(block_q5_K), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(w->ffn.up_proj, up_q5k.data(), up_q5k.size() * sizeof(block_q5_K), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(w->ffn.down_proj, down_q5k.data(), down_q5k.size() * sizeof(block_q5_K), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w->ffn.gate_proj, gate_qw.data(), gate_qw.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w->ffn.up_proj, up_qw.data(), up_qw.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w->ffn.down_proj, down_qw.data(), down_qw.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
 
   float *d_hidden_in, *d_embed_in, *d_concat_buf, *d_cur, *d_cur_norm, *d_qz_buf, *d_kv_buf;
   float *d_attn_out, *d_mid_buf, *d_out;
@@ -173,15 +173,15 @@ int main() {
   // The HF MTP head concatenates [normed embedding, normed hidden], in that order.
   std::copy(normed_embed.begin(), normed_embed.end(), concat.begin());
   std::copy(normed_hidden.begin(), normed_hidden.end(), concat.begin() + D_MODEL);
-  cpu_matvec_q5k(fc_dq.data(), D_MODEL, MTP_FC_IN_DIM, concat.data(), cur.data(), false);
+  cpu_matvec_qw(fc_dq.data(), D_MODEL, MTP_FC_IN_DIM, concat.data(), cur.data(), false);
 
   std::vector<float> cur_norm(D_MODEL);
   cpu_rmsnorm_1pw(cur.data(), input_layernorm.data(), D_MODEL, cur_norm.data());
 
   std::vector<float> qz(ATTN_QZ_DIM), kv(2 * ATTN_KV_DIM);
-  cpu_matvec_q5k(qp_dq.data(), ATTN_QZ_DIM, D_MODEL, cur_norm.data(), qz.data(), false);
-  cpu_matvec_q5k(kp_dq.data(), ATTN_KV_DIM, D_MODEL, cur_norm.data(), kv.data(), false);
-  cpu_matvec_q5k(vp_dq.data(), ATTN_KV_DIM, D_MODEL, cur_norm.data(), kv.data() + ATTN_KV_DIM, false);
+  cpu_matvec_qw(qp_dq.data(), ATTN_QZ_DIM, D_MODEL, cur_norm.data(), qz.data(), false);
+  cpu_matvec_qw(kp_dq.data(), ATTN_KV_DIM, D_MODEL, cur_norm.data(), kv.data(), false);
+  cpu_matvec_qw(vp_dq.data(), ATTN_KV_DIM, D_MODEL, cur_norm.data(), kv.data() + ATTN_KV_DIM, false);
 
   // plain-multiply q/k norm + partial RoPE at pos 0 (angle always 0, RoPE is a no-op at pos 0,
   // so this also exercises the norm but not the rotation itself -- acceptable: RoPE's rotation
@@ -215,14 +215,14 @@ int main() {
       attn_out[h * ATTN_HEAD_DIM + d] = v * gate;
     }
   }
-  cpu_matvec_q5k(op_dq.data(), D_MODEL, ATTN_Q_DIM, attn_out.data(), cur.data(), true);
+  cpu_matvec_qw(op_dq.data(), D_MODEL, ATTN_Q_DIM, attn_out.data(), cur.data(), true);
 
   cpu_rmsnorm_1pw(cur.data(), post_attn_layernorm.data(), D_MODEL, cur_norm.data());
   std::vector<float> gate_v(D_FFN), up_v(D_FFN), mid(D_FFN);
-  cpu_matvec_q5k(gate_dq.data(), D_FFN, D_MODEL, cur_norm.data(), gate_v.data(), false);
-  cpu_matvec_q5k(up_dq.data(), D_FFN, D_MODEL, cur_norm.data(), up_v.data(), false);
+  cpu_matvec_qw(gate_dq.data(), D_FFN, D_MODEL, cur_norm.data(), gate_v.data(), false);
+  cpu_matvec_qw(up_dq.data(), D_FFN, D_MODEL, cur_norm.data(), up_v.data(), false);
   for (int i = 0; i < D_FFN; ++i) mid[i] = (gate_v[i] / (1.0f + std::exp(-gate_v[i]))) * up_v[i];
-  cpu_matvec_q5k(down_dq.data(), D_MODEL, D_FFN, mid.data(), cur.data(), true);
+  cpu_matvec_qw(down_dq.data(), D_MODEL, D_FFN, mid.data(), cur.data(), true);
 
   float max_diff = 0.0f;
   int worst = -1;

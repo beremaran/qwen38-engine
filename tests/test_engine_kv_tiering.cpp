@@ -1,4 +1,4 @@
-// GPU test. Needs ./repacked and ./model. A VRAM window of 8 positions forces almost
+// GPU test. Needs repacked/<quant> and ./model. A VRAM window of 8 positions forces almost
 // the whole context through the host-RAM tier and the CPU attention workers; the
 // output must equal a run whose window holds everything. The parent process starts
 // one child per window because an Engine does not release VRAM until process exit.
@@ -45,7 +45,7 @@ int run_child(int window) {
   EngineOptions options;
   options.kv_window = window;
   options.max_context = 4096;
-  const auto engine = Engine::load("repacked", options);
+  const auto engine = Engine::load(kRepackedDir, options);
 
   SamplingParams greedy;
   greedy.temperature = 0.0f;
@@ -77,7 +77,7 @@ int run_child(int window) {
 
 int main(int argc, char** argv) {
   if (argc == 3 && std::string(argv[1]) == "child") return run_child(std::stoi(argv[2]));
-  if (!std::ifstream("repacked/qwen38_gpu_weights.bin") || !std::ifstream("model/tokenizer.json")) {
+  if (!std::ifstream(std::string(kRepackedDir) + "/qwen38_gpu_weights.bin") || !std::ifstream("model/tokenizer.json")) {
     std::fprintf(stderr, "skip: weights not found\n");
     return 77;
   }

@@ -77,7 +77,7 @@ int main() {
     const size_t nb = blocks == w->in_proj_qkv ? std::size(w->in_proj_qkv) : std::size(w->in_proj_z);
     for (size_t i = 0; i < nb; ++i) {
       auto* raw = reinterpret_cast<uint8_t*>(&blocks[i]);
-      for (size_t j = 0; j < sizeof(block_q5_K); ++j) raw[j] = uint8_t(rng());
+      for (size_t j = 0; j < sizeof(block_qw); ++j) raw[j] = uint8_t(rng());
       blocks[i].d = _cvtss_sh(0.0004f, 0);
       blocks[i].dmin = _cvtss_sh(0.0006f, 0);
     }

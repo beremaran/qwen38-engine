@@ -33,7 +33,7 @@ void on_signal(int) {
 
 int main(int argc, char** argv) {
   using namespace qwen38;
-  std::string repacked = "repacked", model_dir = "model", host = "127.0.0.1";
+  std::string repacked = kRepackedDir, model_dir = "model", host = "127.0.0.1";
   int port = 8338;
   server::ServerConfig config;
   EngineOptions engine_options;

@@ -68,7 +68,7 @@ void compare(const std::vector<Row>& got, const std::vector<Row>& base) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string out_path, repacked = "repacked", baseline;
+  std::string out_path, repacked = kRepackedDir, baseline;
   std::vector<std::string> docs;
   int max_tokens = 700;
   for (int i = 1; i < argc; ++i) {

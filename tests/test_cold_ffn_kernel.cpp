@@ -1,5 +1,5 @@
 // CPU test of the cold FFN, against a scalar dequantize-then-multiply reference on
-// random Q5_K packets.
+// random packets of the build's weight quant (Q4_K or Q5_K).
 //
 // Kernel cases call zen4_cold_ffn_up on a prefix and zen4_cold_ffn_down for the rest,
 // for every way a token can enter them: gate zero, product under the 1e-4 filter,
@@ -39,8 +39,9 @@ float from_half(uint16_t h) {
   return _cvtsh_ss(h);
 }
 
-// The reference decoder follows the Q5_K layout, not the kernel's code paths.
-void dequantize(const block_q5_K& blk, float* out) {
+// The reference decoder follows the block layout, not the kernel's code paths.
+template <class B>
+void dequantize(const B& blk, float* out) {
   const float d = from_half(blk.d), dmin = from_half(blk.dmin);
   for (int chunk = 0; chunk < 4; ++chunk) {
     for (int half = 0; half < 2; ++half) {
@@ -49,23 +50,26 @@ void dequantize(const block_q5_K& blk, float* out) {
       get_scale_min_k4(is, blk.scales, &sc, &m);
       for (int i = 0; i < 32; ++i) {
         const int nib = half == 0 ? (blk.qs[chunk * 32 + i] & 0xF) : (blk.qs[chunk * 32 + i] >> 4);
-        const int hi = (blk.qh[i] >> is) & 1;
+        int hi = 0;
+        if constexpr (kHasHighBit<B>) hi = (blk.qh[i] >> is) & 1;
         out[chunk * 64 + half * 32 + i] = d * sc * float(nib | (hi << 4)) - dmin * m;
       }
     }
   }
 }
 
-void random_block(std::mt19937& rng, block_q5_K& blk, float scale) {
+template <class B>
+void random_block(std::mt19937& rng, B& blk, float scale) {
   std::uniform_real_distribution<float> u(0.5f, 1.0f);
   blk.d = to_half(scale * u(rng) / 31.0f / 63.0f);
   blk.dmin = to_half(scale * u(rng) / 63.0f);
   for (auto& b : blk.scales) b = uint8_t(rng());
-  for (auto& b : blk.qh) b = uint8_t(rng());
+  if constexpr (kHasHighBit<B>)
+    for (auto& b : blk.qh) b = uint8_t(rng());
   for (auto& b : blk.qs) b = uint8_t(rng());
 }
 
-void random_packets(std::mt19937& rng, NeuronPacket_Q5K* p, size_t n, float scale) {
+void random_packets(std::mt19937& rng, NeuronPacket* p, size_t n, float scale) {
   for (size_t j = 0; j < n; ++j) {
     for (auto& b : p[j].w_up_row) random_block(rng, b, scale);
     for (auto& b : p[j].w_down_col) random_block(rng, b, scale);
@@ -94,7 +98,7 @@ void make_x(std::mt19937& rng, block_q8_K* x, XKind kind) {
 
 // want[t][i] = sum over j of m * down_j[i], m = gate[t][j] * (up_j . x[t]), skipping |m| < 1e-4.
 template <typename Gate>
-std::vector<double> reference(const NeuronPacket_Q5K* p, int count, const XBatch& x, Gate gate) {
+std::vector<double> reference(const NeuronPacket* p, int count, const XBatch& x, Gate gate) {
   std::vector<double> want(size_t(NT) * D_MODEL, 0.0);
   std::vector<float> xs(size_t(NT) * D_MODEL), w(D_MODEL), down(D_MODEL);
   for (int t = 0; t < NT; ++t)
@@ -146,7 +150,7 @@ struct Case {
   XKind x_kind[NT];
 };
 
-void run_case(const Case& c, std::vector<NeuronPacket_Q5K>& packets, std::mt19937& rng) {
+void run_case(const Case& c, std::vector<NeuronPacket>& packets, std::mt19937& rng) {
   random_packets(rng, packets.data(), packets.size(), c.scale);
   alignas(64) static XBatch x;
   for (int t = 0; t < NT; ++t) make_x(rng, x[t], c.x_kind[t]);
@@ -175,7 +179,7 @@ void run_case(const Case& c, std::vector<NeuronPacket_Q5K>& packets, std::mt1993
 
 void kernel_cases() {
   std::mt19937 rng(7);
-  std::vector<NeuronPacket_Q5K> packets(kNeurons);
+  std::vector<NeuronPacket> packets(kNeurons);
   constexpr XKind R = XKind::Random;
   const Case cases[] = {
       {"all tokens, all neurons", kNeurons, 1.0f, [](int t, int j) { return 0.3f + 0.01f * float(t + j % 7); }, {R, R, R, R}},
@@ -206,7 +210,7 @@ void kernel_cases() {
 // float grouping of token 0's sum moved with the companions and near-ties flipped.
 void batch_independence_case() {
   std::mt19937 rng(23);
-  std::vector<NeuronPacket_Q5K> packets(kNeurons);
+  std::vector<NeuronPacket> packets(kNeurons);
   random_packets(rng, packets.data(), packets.size(), 1.0f);
   alignas(64) static XBatch x;
   for (int t = 0; t < NT; ++t) make_x(rng, x[t], XKind::Random);
@@ -244,7 +248,7 @@ constexpr int kWorkers = 8;
 constexpr int kLayers = 2;
 
 struct WorkerRig {
-  std::unique_ptr<NeuronPacket_Q5K[]> neurons{new NeuronPacket_Q5K[size_t(kLayers) * D_FFN_CPU_SLICE]};
+  std::unique_ptr<NeuronPacket[]> neurons{new NeuronPacket[size_t(kLayers) * D_FFN_CPU_SLICE]};
   CpuSpinControl* ctrl = new CpuSpinControl();
   PinnedDmaData* dma = static_cast<PinnedDmaData*>(std::aligned_alloc(4096, sizeof(PinnedDmaData)));
   std::vector<std::thread> threads;
@@ -323,7 +327,7 @@ void worker_cases() {
     for (int t = 0; t < NT; ++t) make_x(xr, x[t], t == 1 ? XKind::Extremes : XKind::Random);
     alignas(64) static float y[NT][D_MODEL];
     run_step(rig, st.layer, x, gates, st.timing, y);
-    const NeuronPacket_Q5K* layer = rig.neurons.get() + size_t(st.layer) * D_FFN_CPU_SLICE;
+    const NeuronPacket* layer = rig.neurons.get() + size_t(st.layer) * D_FFN_CPU_SLICE;
     compare(st.name, reference(layer, D_FFN_CPU_SLICE, x, [](int t, int j) { return gates[t][j]; }), y);
   }
 }

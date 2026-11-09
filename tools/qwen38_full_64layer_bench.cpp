@@ -12,7 +12,7 @@ int main() {
 
   try {
     const auto tokenizer = Tokenizer::load("model/tokenizer.json");
-    const auto engine = Engine::load("repacked");
+    const auto engine = Engine::load(kRepackedDir);
 
     const std::vector<int> prompt = tokenizer->encode(kPrompt);
     const PrepareResult prepared = engine->prepare(prompt, {});

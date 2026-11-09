@@ -16,7 +16,7 @@
 #include "../include/qwen38_common.hpp"
 
 // Shared by every offline repacker tool: quantizes lossless BF16 safetensors
-// weights into the engine's Q5_K/Q8_K formats and mmaps the safetensors shards.
+// weights into the engine's Q4_K/Q5_K weight formats and mmaps the safetensors shards.
 // Canonical home for logic that used to be copy-pasted across repack_full_model.cpp,
 // repack_and_verify_layer0.cpp, and the now-deleted repack_safetensors.cpp / repack_qwen38.cpp.
 
@@ -86,7 +86,7 @@ inline void quantize_block_q5_K(const float* __restrict__ x, block_q5_K* __restr
   }
 }
 
-// Inverse of quantize_block_q5_K. Only the repack self-checks need this;
+// Inverse of quantize_block_q5_K / quantize_block_q4_K. Only the repack self-checks need this;
 // the hot consumption path (AVX-512/CUDA warp dot products) never
 // dequantizes, it dots the packed blocks directly against Q8_K activations.
 inline void dequantize_block_q5_K(const block_q5_K* __restrict__ b, float* __restrict__ y) {
@@ -113,19 +113,150 @@ inline void dequantize_block_q5_K(const block_q5_K* __restrict__ b, float* __res
   }
 }
 
-// Quantize any row-major BF16 matrix [rows, cols] -> Q5_K in parallel.
-inline void quantize_matrix_bf16_to_q5K(const uint16_t* __restrict__ src_bf16, int rows, int cols, block_q5_K* __restrict__ dst_q5) {
+// Fits x[i] ~ scale * L[i] - min_out with L in [0, nmax], min_out >= 0, minimizing the
+// weighted squared error over a sweep of candidate scales (llama.cpp make_qkx2_quants).
+// Returns scale.
+inline float fit_scale_min(int n, int nmax, const float* x, const float* w, uint8_t* L, float* min_out) {
+  float lo = x[0], hi = x[0], sum_w = 0.f, sum_x = 0.f;
+  for (int i = 0; i < n; ++i) {
+    lo = std::min(lo, x[i]);
+    hi = std::max(hi, x[i]);
+    sum_w += w[i];
+    sum_x += w[i] * x[i];
+  }
+  if (lo > 0.f) lo = 0.f;
+  if (hi == lo) {
+    std::memset(L, 0, n);
+    *min_out = -lo;
+    return 0.f;
+  }
+  auto quant = [&](float iscale, float off, int i) { return (uint8_t)std::clamp((int)std::nearbyint(iscale * (x[i] - off)), 0, nmax); };
+  float iscale = nmax / (hi - lo), scale = 1.f / iscale, best = 0.f;
+  for (int i = 0; i < n; ++i) {
+    L[i] = quant(iscale, lo, i);
+    const float d = scale * L[i] + lo - x[i];
+    best += w[i] * d * d;
+  }
+  uint8_t aux[QK_K];
+  for (int step = 0; step <= 20; ++step) {
+    iscale = (-1.f + 0.1f * step + nmax) / (hi - lo);
+    float sum_l = 0.f, sum_l2 = 0.f, sum_xl = 0.f;
+    for (int i = 0; i < n; ++i) {
+      aux[i] = quant(iscale, lo, i);
+      sum_l += w[i] * aux[i];
+      sum_l2 += w[i] * aux[i] * aux[i];
+      sum_xl += w[i] * aux[i] * x[i];
+    }
+    const float det = sum_w * sum_l2 - sum_l * sum_l;
+    if (det <= 0.f) continue;
+    float this_scale = (sum_w * sum_xl - sum_x * sum_l) / det;
+    float this_min = (sum_l2 * sum_x - sum_l * sum_xl) / det;
+    if (this_min > 0.f) {
+      this_min = 0.f;
+      this_scale = sum_xl / sum_l2;
+    }
+    float err = 0.f;
+    for (int i = 0; i < n; ++i) {
+      const float d = this_scale * aux[i] + this_min - x[i];
+      err += w[i] * d * d;
+    }
+    if (err < best) {
+      best = err;
+      scale = this_scale;
+      lo = this_min;
+      std::memcpy(L, aux, n);
+    }
+  }
+  *min_out = -lo;
+  return scale;
+}
+
+inline void quantize_block_q4_K(const float* __restrict__ x, block_q4_K* __restrict__ y) {
+  float sum_x2 = 0.f;
+  for (int i = 0; i < QK_K; ++i) sum_x2 += x[i] * x[i];
+  const float av_x = std::sqrt(sum_x2 / QK_K);
+  float scales[8], mins[8], w[32], max_scale = 0.f, max_min = 0.f;
+  uint8_t L[QK_K];
+  for (int j = 0; j < 8; ++j) {
+    for (int i = 0; i < 32; ++i) w[i] = av_x + std::fabs(x[32 * j + i]);
+    scales[j] = fit_scale_min(32, 15, x + 32 * j, w, L + 32 * j, &mins[j]);
+    max_scale = std::max(max_scale, scales[j]);
+    max_min = std::max(max_min, mins[j]);
+  }
+  const float inv_scale = max_scale > 0.f ? 63.f / max_scale : 0.f;
+  const float inv_min = max_min > 0.f ? 63.f / max_min : 0.f;
+  uint8_t q_scales[8], q_mins[8];
+  for (int j = 0; j < 8; ++j) {
+    q_scales[j] = (uint8_t)std::min(63, (int)std::nearbyint(scales[j] * inv_scale));
+    q_mins[j] = (uint8_t)std::min(63, (int)std::nearbyint(mins[j] * inv_min));
+  }
+  y->d = fp32_to_fp16(max_scale / 63.f);
+  y->dmin = fp32_to_fp16(max_min / 63.f);
+  for (int j = 0; j < 4; ++j) {
+    y->scales[j] = (q_scales[j] & 63) | ((q_scales[j + 4] >> 4) << 6);
+    y->scales[j + 4] = (q_mins[j] & 63) | ((q_mins[j + 4] >> 4) << 6);
+    y->scales[j + 8] = (q_scales[j + 4] & 0x0F) | ((q_mins[j + 4] & 0x0F) << 4);
+  }
+  // Requantize against the stored (6-bit, fp16) scales and mins.
+  const float d_real = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(y->d)));
+  const float min_real = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(y->dmin)));
+  for (int j = 0; j < 8; ++j) {
+    const float d_sub = d_real * q_scales[j];
+    const float m_sub = min_real * q_mins[j];
+    for (int i = 0; i < 32; ++i)
+      L[32 * j + i] = d_sub > 0.f ? (uint8_t)std::clamp((int)std::nearbyint((x[32 * j + i] + m_sub) / d_sub), 0, 15) : 0;
+  }
+  for (int c = 0; c < QK_K / 64; ++c)
+    for (int l = 0; l < 32; ++l) y->qs[32 * c + l] = (uint8_t)(L[64 * c + l] | (L[64 * c + 32 + l] << 4));
+}
+
+inline void dequantize_block_q4_K(const block_q4_K* __restrict__ b, float* __restrict__ y) {
+  const float d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(b->d)));
+  const float min = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(b->dmin)));
+  for (int c = 0; c < QK_K / 64; ++c) {
+    uint8_t sc1, m1, sc2, m2;
+    get_scale_min_k4(2 * c, b->scales, &sc1, &m1);
+    get_scale_min_k4(2 * c + 1, b->scales, &sc2, &m2);
+    for (int l = 0; l < 32; ++l) {
+      y[64 * c + l] = d * sc1 * (b->qs[32 * c + l] & 0x0F) - min * m1;
+      y[64 * c + 32 + l] = d * sc2 * (b->qs[32 * c + l] >> 4) - min * m2;
+    }
+  }
+}
+
+inline void quantize_block(const float* x, block_q5_K* y) {
+  quantize_block_q5_K(x, y);
+}
+inline void quantize_block(const float* x, block_q4_K* y) {
+  quantize_block_q4_K(x, y);
+}
+inline void dequantize_block(const block_q5_K* b, float* y) {
+  dequantize_block_q5_K(b, y);
+}
+inline void dequantize_block(const block_q4_K* b, float* y) {
+  dequantize_block_q4_K(b, y);
+}
+
+// Quantize any row-major BF16 matrix [rows, cols] in parallel.
+template <class B>
+inline void quantize_matrix_bf16_to_qw(const uint16_t* __restrict__ src_bf16, int rows, int cols, B* __restrict__ dst) {
   const int blocks_per_row = cols / QK_K;
 #pragma omp parallel for schedule(static)
   for (int r = 0; r < rows; ++r) {
     float buf[QK_K];
     const uint16_t* row_ptr = src_bf16 + (size_t)r * cols;
-    block_q5_K* out_ptr = dst_q5 + (size_t)r * blocks_per_row;
+    B* out_ptr = dst + (size_t)r * blocks_per_row;
     for (int b = 0; b < blocks_per_row; ++b) {
       for (int k = 0; k < QK_K; ++k) buf[k] = bf16_to_fp32(row_ptr[b * QK_K + k]);
-      quantize_block_q5_K(buf, &out_ptr[b]);
+      quantize_block(buf, &out_ptr[b]);
     }
   }
+}
+
+// mkdir -p.
+inline void make_dirs(const std::string& path) {
+  for (size_t i = 1; i <= path.size(); ++i)
+    if (i == path.size() || path[i] == '/') mkdir(path.substr(0, i).c_str(), 0755);
 }
 
 inline void convert_bf16_to_fp32_array(const uint16_t* src, int count, float* dst) {

@@ -1,4 +1,4 @@
-// GPU test. Needs ./repacked and ./model. With MTP off every step must commit
+// GPU test. Needs repacked/<quant> and ./model. With MTP off every step must commit
 // exactly one token and the greedy output must equal the MTP run's, including
 // after a continuation (the filler batch slots must leave no state behind). The
 // parent starts one child per mode because an Engine does not release VRAM until
@@ -37,7 +37,7 @@ int run_child(bool mtp) {
   EngineOptions options;
   options.max_context = 4096;
   options.mtp = mtp;
-  const auto engine = Engine::load("repacked", options);
+  const auto engine = Engine::load(kRepackedDir, options);
 
   SamplingParams greedy;
   greedy.temperature = 0.0f;
@@ -85,7 +85,7 @@ Result parse(const std::string& out) {
 
 int main(int argc, char** argv) {
   if (argc == 3 && std::string(argv[1]) == "child") return run_child(std::string(argv[2]) == "mtp");
-  if (!std::ifstream("repacked/qwen38_gpu_weights.bin") || !std::ifstream("model/tokenizer.json")) {
+  if (!std::ifstream(std::string(kRepackedDir) + "/qwen38_gpu_weights.bin") || !std::ifstream("model/tokenizer.json")) {
     std::fprintf(stderr, "skip: weights not found\n");
     return 77;
   }
