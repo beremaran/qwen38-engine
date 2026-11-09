@@ -1,7 +1,7 @@
 // OpenAI-compatible HTTP server for the Qwen3.8-27B engine.
 //   qwen38_server [--repacked DIR] [--model-dir DIR] [--host H] [--port P]
-//                 [--model-name NAME] [--reasoning off|low|medium|xhigh] [--gate-factor F]
-//                 [--max-context N] [--kv-window N] [--prefill-batch N] [--no-mtp]
+//                 [--model-name NAME] [--reasoning off|low|medium|xhigh]
+//                 [--max-context N] [--kv-window N] [--prefill-batch N]
 #include <charconv>
 #include <csignal>
 #include <cstdio>
@@ -23,9 +23,8 @@ void on_signal(int) {
 [[noreturn]] void usage(const char* complaint) {
   std::fprintf(stderr,
                "%s\nusage: qwen38_server [--repacked DIR] [--model-dir DIR] [--host H] [--port P] [--model-name NAME]\n"
-               "                     [--reasoning off|low|medium|xhigh] [--gate-factor F]   (F=0 runs every FFN neuron; 1.15 is the fast "
-               "sparse mode)\n"
-               "                     [--max-context N] [--kv-window N] [--prefill-batch N] [--no-mtp]\n",
+               "                     [--reasoning off|low|medium|xhigh]\n"
+               "                     [--max-context N] [--kv-window N] [--prefill-batch N]\n",
                complaint);
   std::exit(2);
 }
@@ -37,10 +36,7 @@ int main(int argc, char** argv) {
   std::string repacked = "repacked", model_dir = "model", host = "127.0.0.1";
   int port = 8338;
   server::ServerConfig config;
-  // Eval default: run every cold FFN neuron. The sparse gate (--gate-factor 1.15) is faster
-  // but made tool calling fail on a 291-token prompt in testing.
   EngineOptions engine_options;
-  engine_options.gate_factor = 0.0f;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -65,16 +61,12 @@ int main(int argc, char** argv) {
       port = number(0);
     else if (arg == "--model-name")
       config.model_name = value();
-    else if (arg == "--gate-factor")
-      engine_options.gate_factor = number(0.0f);
     else if (arg == "--max-context")
       engine_options.max_context = number(0);
     else if (arg == "--kv-window")
       engine_options.kv_window = number(0);
     else if (arg == "--prefill-batch")
       engine_options.prefill_batch = number(0);
-    else if (arg == "--no-mtp")
-      engine_options.mtp = false;
     else if (arg == "--reasoning") {
       const std::string v = value();
       if (v == "off")

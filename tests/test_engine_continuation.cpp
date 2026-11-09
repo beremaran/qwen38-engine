@@ -1,7 +1,5 @@
-// GPU test. Needs ./repacked and ./model. Runs with gate_factor 0 (every cold
-// neuron active) because the production gate makes a token depend on its draft
-// companions, and interrupting a run shifts those companions. With the gate
-// open, every scenario must reproduce one uninterrupted greedy run exactly.
+// GPU test. Needs ./repacked and ./model. Every scenario must reproduce one
+// uninterrupted greedy run exactly.
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
@@ -48,7 +46,6 @@ int main() {
   }
   const auto tok = Tokenizer::load("model/tokenizer.json");
   EngineOptions options;
-  options.gate_factor = 0.0f;
   options.prefill_batch = 4;  // small batches so an abort and a ragged final batch happen on short prompts
   const auto engine = Engine::load("repacked", options);
   const std::vector<int> prompt = tok->encode("The capital of France is");

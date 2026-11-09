@@ -35,7 +35,6 @@ std::string child_output(const std::string& self, const char* mode) {
 int run_child(bool mtp) {
   const auto tok = Tokenizer::load("model/tokenizer.json");
   EngineOptions options;
-  options.gate_factor = 0.0f;
   options.max_context = 4096;
   options.mtp = mtp;
   const auto engine = Engine::load("repacked", options);

@@ -6,7 +6,7 @@ Measured on 2026-11-09. Machine: RTX 4070 Ti SUPER (16 GB), Ryzen 7 7800X3D, 64 
 
 At the full 262,144-token context, qwen38-engine decodes about 1.6× faster than the best llama.cpp configuration that we found. It prefills long prompts about 1.4× faster.
 
-| Test | llama.cpp (best config) | qwen38-engine | Engine advantage |
+| Test | llama.cpp (best config) | qwen38-engine (dense FFN) | Engine advantage |
 |---|---|---|---|
 | Decode, 4 thinking prompts × 600 tokens | 10.1 tok/s (60% of drafts accepted) | 16.4 tok/s (47–65% of drafts accepted) | 1.6× |
 | Prefill, 22,299-token prompt | 640 tok/s | 884 tok/s | 1.4× |
@@ -20,6 +20,7 @@ At the full 262,144-token context, qwen38-engine decodes about 1.6× faster than
 | Version | `reference-projects/llama.cpp` at 998200491, CUDA, sm_89 | commit 2962488 |
 | Weights | Pure Q5_K, BF16 token embedding, made from `model/` (see below) | `repacked/` (Q5_K, BF16 embedding) |
 | Context | `-c 262144` | 262,144 (`--kv-window 65536 --prefill-batch 2048`) |
+| FFN | Dense | Dense (every neuron) |
 | KV cache | q8_0 | int8, block 32 |
 | Speculation | `--spec-type draft-mtp` (MTP layer in the GGUF) | Native MTP head |
 | Slots | `-np 1` | One request at a time |

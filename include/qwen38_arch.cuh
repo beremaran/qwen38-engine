@@ -236,8 +236,7 @@ struct DeltaNetState {
   float* hist_snap[N_SPEC_DRAFT - 1];
 };
 
-void launch_ffn_gate_batch_kernel(cudaStream_t stream, const block_q5_K* w_gate_cpu, SlotPtrs<block_q8_K> x_q8, float* d_gate_vals,
-                                  uint64_t* d_active_bitmask, float sparsity_threshold);
+void launch_ffn_gate_batch_kernel(cudaStream_t stream, const block_q5_K* w_gate_cpu, SlotPtrs<block_q8_K> x_q8, float* d_gate_vals);
 
 void launch_ffn_gpu_hot_batch_kernel(cudaStream_t stream, const block_q5_K* w_gate_gpu, const block_q5_K* w_up_gpu,
                                      SlotPtrs<block_q8_K> x_q8, SlotPtrs<float> mid);

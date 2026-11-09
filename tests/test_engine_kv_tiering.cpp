@@ -43,7 +43,6 @@ std::string child_output(const std::string& self, int window) {
 int run_child(int window) {
   const auto tok = Tokenizer::load("model/tokenizer.json");
   EngineOptions options;
-  options.gate_factor = 0.0f;
   options.kv_window = window;
   options.max_context = 4096;
   const auto engine = Engine::load("repacked", options);

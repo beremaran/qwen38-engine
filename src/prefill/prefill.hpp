@@ -25,7 +25,7 @@ struct PrefillModel {
 // Runs many prompt tokens through all 64 layers per weight read. Everything runs on the
 // GPU: projections are tensor-core GEMMs over Q5_K weights, and each layer's cold FFN
 // weights are streamed from host RAM through a double buffer while the layer before it
-// computes. The FFN is always dense, like decode with gate_factor 0.
+// computes.
 class Prefiller {
  public:
   Prefiller(const PrefillModel& model, KvCache& kv, int max_batch);

@@ -11,16 +11,10 @@ struct EngineStats {
   long long steps = 0;
   long long tokens = 0;
   long long drafts_accepted = 0;
-  long long active_cold_neurons = 0;
   long long layer_dispatches = 0;
 };
 
 struct EngineOptions {
-  // Cold-FFN neuron gate: a neuron runs when its activation exceeds this factor times
-  // the group mean. The gate looks at all tokens of a speculative batch, so a token's
-  // result depends on its draft companions. 0 runs every neuron and removes that
-  // dependence (slow; used by exact-equality tests).
-  float gate_factor = 1.15f;
   // Rows of lm_head past the tokenizer's last id are padding and must never be sampled.
   int vocab_limit = 248077;
   // Positions the KV cache can hold; the model's full window is 262144. The host

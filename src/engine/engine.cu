@@ -167,7 +167,6 @@ struct Engine::Impl {
   std::unique_ptr<Prefiller> prefiller;
   int* d_best_id;
   block_q8_K* d_x_q8;
-  uint64_t* d_active_bitmask;
 
   SpecBuffers spec{};
   float* d_cpu_partials_spec;
@@ -331,7 +330,6 @@ void Engine::Impl::allocate_state() {
   CUDA_CHECK(cudaMalloc(&d_logits, VOCAB_SIZE * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_best_id, sizeof(int)));
   CUDA_CHECK(cudaMalloc(&d_x_q8, BLOCKS_PER_COL * sizeof(block_q8_K)));
-  CUDA_CHECK(cudaMalloc(&d_active_bitmask, TOTAL_MASK_WORDS * sizeof(uint64_t)));
 
   for (int t = 0; t < N_SPEC_DRAFT; ++t) {
     CUDA_CHECK(cudaMalloc(&spec.x.p[t], D_MODEL * sizeof(float)));
@@ -483,8 +481,7 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
       CUDA_CHECK(cudaMemcpyAsync(dma->x_q8[t], spec.x_q8[t], sizeof(dma->x_q8[t]), cudaMemcpyDeviceToHost, stream_main));
     }
     CUDA_CHECK(cudaEventRecord(ev_x_on_host, stream_main));
-    launch_ffn_gate_batch_kernel(stream_main, w_ffn->w_gate_cpu, spec.x_q8, d_gate_vals, d_active_bitmask, options.gate_factor);
-    CUDA_CHECK(cudaMemcpyAsync(dma->active_bitmask, d_active_bitmask, sizeof(dma->active_bitmask), cudaMemcpyDeviceToHost, stream_main));
+    launch_ffn_gate_batch_kernel(stream_main, w_ffn->w_gate_cpu, spec.x_q8, d_gate_vals);
     CUDA_CHECK(cudaMemcpyAsync(dma->gate_vals, d_gate_vals, sizeof(dma->gate_vals), cudaMemcpyDeviceToHost, stream_main));
     CUDA_CHECK(cudaEventRecord(ev_gate_on_host, stream_main));
 
@@ -510,7 +507,6 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
     cuda_add_cpu_partials_batch_kernel<<<D_MODEL / 256, 256, 0, stream_main>>>(spec.x, d_cpu_partials_spec);
     CUDA_CHECK(cudaStreamSynchronize(stream_main));
 
-    for (int w = 0; w < TOTAL_MASK_WORDS; ++w) stats.active_cold_neurons += __builtin_popcountll(dma->active_bitmask[w]);
     stats.layer_dispatches++;
   }
 }

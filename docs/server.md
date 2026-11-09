@@ -19,10 +19,8 @@ Stop other programs that hold more than 2.5 GiB of VRAM first.
 | `--host`, `--port` | `127.0.0.1`, `8338` | Listen address. |
 | `--model-name` | `qwen3.8-27b` | Name returned by `/v1/models`. |
 | `--reasoning` | `xhigh` | Reasoning level when a request does not set one: `off`, `low`, `medium`, `xhigh`. |
-| `--gate-factor` | `0` | `0` runs every FFN neuron. `1.15` is the fast sparse mode. See "Quality". |
 | `--max-context` | `262144` | Positions the KV cache holds. Each costs 36 KiB of pinned host RAM (17 attention layers). The full window needs 9 GiB. |
 | `--kv-window` | `8192` | Newest positions kept in VRAM (about 36 KiB each). Older ones are attended on the CPU. A larger window is faster at long context and leaves less VRAM free. |
-| `--no-mtp` | off | Turn MTP speculation off. Every step commits one token. Decode is about half as fast: 3.5 tok/s against 7.0 tok/s in one measured run of 150 tokens (dense FFN, 22-token prompt). |
 | `--prefill-batch` | `512` | Prompt tokens per prefill pass, at most the KV window. |
 | `--repacked`, `--model-dir` | `repacked`, `model` | Weight and tokenizer directories. |
 
@@ -98,7 +96,7 @@ The server keeps the reasoning of finished turns. It puts the reasoning back whe
 |---|---|
 | Context | 262144 tokens (`--max-context`) |
 | Prefill speed | about 900 tokens per second at short context, falling as the context grows (see "Long context") |
-| Decode speed | about 8 to 10 tokens per second (dense) |
+| Decode speed | about 15 to 16 tokens per second at short context (dense, MTP on; see `docs/llama-cpp-comparison.md`) |
 
 ## KV cache and prefill
 
@@ -154,11 +152,9 @@ The measure was one run of one prompt. The speed numbers are not repeated runs.
 
 ## Quality
 
-The sparse FFN gate (`--gate-factor 1.15`) runs about a quarter of the cold neurons.
-In testing, one 291-token prompt with a tool definition made the sparse mode lose the task. The dense mode (`0`) called the tool correctly.
-Use the sparse mode only after you measure it on your own eval.
+The engine computes every FFN neuron, like llama.cpp. The FFN does not skip neurons.
 
-The sparse gate also looks at all tokens of a speculative batch together. So a token can change when the draft tokens change.
+A token's result does not depend on the draft tokens in its speculative batch. The CPU adds the neurons in fixed tiles of 16. `batch_independence_case` in `tests/test_cold_ffn_kernel.cpp` checks this bit for bit. `test_engine_no_mtp` checks that greedy output with MTP is the same as without MTP.
 
 ## Tests
 

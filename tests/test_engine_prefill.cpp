@@ -1,6 +1,6 @@
 // GPU test. Needs ./repacked and ./model. Batched prefill must leave the model in the
 // state the original token-by-token prefill did: the greedy continuations below were
-// recorded from that original path (commit a2c00ee, gate_factor 0, 24 tokens). The
+// recorded from that original path (commit a2c00ee, dense FFN, 24 tokens). The
 // prompts cover a single batch, a ragged final batch, and several batches (the batch
 // size here is 64 so the long prompt takes three passes).
 //
@@ -61,7 +61,6 @@ int main() {
 
   const auto tok = Tokenizer::load("model/tokenizer.json");
   EngineOptions options;
-  options.gate_factor = 0.0f;
   options.prefill_batch = 64;
   const auto engine = Engine::load("repacked", options);
   SamplingParams greedy;

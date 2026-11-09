@@ -17,8 +17,6 @@ constexpr int D_FFN = 17408;   // 68 blocks of 256
 constexpr int D_FFN_GPU_SLICE = 5632;
 constexpr int D_FFN_CPU_SLICE = D_FFN - D_FFN_GPU_SLICE;
 constexpr int NEURONS_PER_CORE = D_FFN_CPU_SLICE / 8;
-constexpr int MASK_WORDS_PER_CORE = NEURONS_PER_CORE / 64;
-constexpr int TOTAL_MASK_WORDS = D_FFN_CPU_SLICE / 64;
 static_assert(NEURONS_PER_CORE % 64 == 0, "each core owns whole bitmask words");
 
 constexpr int QK_K = 256;
@@ -213,11 +211,8 @@ struct alignas(4096) CpuSpinControl {
 };
 
 // Pure DMA Data Buffer (allocated via cudaHostRegister on separate 4KB pages from SpinControl).
-// Slot dimension is always N_SPEC_DRAFT-wide. active_bitmask is the UNION across the
-// slots: a neuron active for any one candidate gets computed, correctly weighted, for all
-// of them (the sparsity-approximation philosophy of the gate, extended to a batch).
+// Slot dimension is always N_SPEC_DRAFT-wide.
 struct alignas(4096) PinnedDmaData {
-  alignas(64) uint64_t active_bitmask[TOTAL_MASK_WORDS];
   alignas(64) float gate_vals[N_SPEC_DRAFT][D_FFN_CPU_SLICE];
   alignas(64) block_q8_K x_q8[N_SPEC_DRAFT][BLOCKS_PER_COL];
   alignas(64) float y_cpu_partials[8][N_SPEC_DRAFT][D_MODEL];

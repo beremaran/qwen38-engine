@@ -192,11 +192,10 @@ void zen4_cold_ffn_down(const NeuronPacket_Q5K* __restrict__ packets, int count,
   int n_live = 0;
   for (int j = 0; j < count; ++j) {
     if (j >= n_up) avx512_up_q5_K_5120(packets[j], up_ahead(packets, j, count), in, up[j]);
-    // Products under 1e-4 are dropped; a neuron with none left needs no down column.
+    // A neuron whose products are all exactly 0 adds nothing, so it needs no down column.
     bool any = false;
     for (int t = 0; t < N_SPEC_DRAFT; ++t) {
-      const float v = gate[t][j] * up[j][t];
-      m[n_live][t] = std::fabs(v) >= 1e-4f ? v : 0.0f;
+      m[n_live][t] = gate[t][j] * up[j][t];
       any |= m[n_live][t] != 0.0f;
     }
     if (any) live[n_live++] = j;

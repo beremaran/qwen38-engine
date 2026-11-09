@@ -24,7 +24,6 @@ int main() {
   }
   const auto tok = Tokenizer::load("model/tokenizer.json");
   EngineOptions options;
-  options.gate_factor = 0.0f;
   options.max_context = 4096;
   const auto engine = Engine::load("repacked", options);
 

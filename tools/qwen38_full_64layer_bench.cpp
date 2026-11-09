@@ -38,7 +38,6 @@ int main() {
     std::printf("\n\n=== MTP Speculative Decode Summary ===\n");
     std::printf("Generation steps : %lld for %zu tokens (%.2f tokens/step average, %lld/%lld drafts accepted)\n", s.steps, generated.size(),
                 (double)generated.size() / (double)s.steps, s.drafts_accepted, s.steps * 2);
-    std::printf("Avg Active Cold CPU Neurons / Layer-Dispatch : %.0f\n", (double)s.active_cold_neurons / (double)s.layer_dispatches);
     std::printf("End-to-End Generation Latency   : %.2f ms total, %.2f ms/token (%.1f tok/s)\n", total_ms,
                 total_ms / (double)generated.size(), 1000.0 * (double)generated.size() / total_ms);
   } catch (const std::exception& e) {

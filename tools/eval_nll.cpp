@@ -1,7 +1,7 @@
 // Teacher-forced accuracy eval on the real decode path (Engine::score), for changes that
 // should not move the model's output: neuron splits, kernels, quantization of activations.
 // Each document's first two tokens are the prompt (prepare needs two); every later token is scored. The run uses
-// the server's settings (gate factor 0, KV window 65536, prefill batch 2048), so a
+// the server's settings (KV window 65536, prefill batch 2048), so a
 // configuration that does not fit in VRAM fails here too.
 //
 //   eval_nll OUT.tsv DOC... [--repacked DIR] [--baseline BASE.tsv] [--max-tokens N]
@@ -91,7 +91,6 @@ int main(int argc, char** argv) {
 
   const auto tok = Tokenizer::load("model/tokenizer.json");
   EngineOptions options;
-  options.gate_factor = 0.0f;
   options.kv_window = 65536;
   options.prefill_batch = 2048;
   const auto engine = Engine::load(repacked, options);
