@@ -4,7 +4,7 @@
 // QK norms (1+w), partial RoPE pairing, GQA mapping, causal softmax, sigmoid gate.
 // Also checks the tiering: the same quantized data attended through a VRAM window
 // that is smaller than the context (CPU cold range plus GPU hot range, merged) must
-// match a window that holds everything.
+// match a window that holds everything, within the bf16 rounding of the CPU tier.
 
 #include <cmath>
 #include <cstdio>
@@ -177,12 +177,12 @@ int main() {
         worst_tier = std::max(worst_tier, (double)std::fabs(got[t][i] - base[t][i]));
       }
     }
-    const bool pass = worst_ref < 2e-2 && worst_tier < 1e-4;
+    const bool pass = worst_ref < 2e-2 && worst_tier < 5e-3;  // the CPU tier rounds Q, K, V and P to bf16
     ok &= pass;
     printf("window %3d first %3d ntok %d: max |vs fp32 ref| %.2e, max |vs full window| %.2e  %s\n", c.window, c.first, c.ntok, worst_ref,
            worst_tier, pass ? "ok" : "FAIL");
   }
   printf("cpu cold jobs run: %d\n", cpu_jobs);
-  printf("%s (fp32 ref tolerance 2e-2 for int8 KV; tier equality 1e-4)\n", ok ? "PASS" : "FAIL");
+  printf("%s (fp32 ref tolerance 2e-2 for int8 KV; tier equality 5e-3 for the bf16 CPU tier)\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
 }

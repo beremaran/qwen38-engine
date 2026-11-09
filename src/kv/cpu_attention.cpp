@@ -9,22 +9,25 @@
 // Attention over the cold part of the KV cache, which lives only in host RAM.
 // Each of the 8 pinned workers scans one contiguous slice of positions for every
 // query and emits one partial. The GPU merge kernel combines the partials, so no
-// CPU-side reduction exists. K and V are read once and shared by all queries of the
-// speculative batch, because the scan is bound by DDR5 bandwidth.
+// CPU-side reduction exists.
+//
+// The scan walks the slice once, in blocks of kBlock positions. For each block and
+// KV head it dequantizes K and V into L1, then runs two register-tiled loops:
+// scores (2 queries x 8 positions per tile) and P*V (6 queries x 64 dims per tile).
+// Q, K, V and the probabilities are rounded to bf16 for vdpbf16ps; sums stay fp32.
+// The online-softmax rescale is folded into the P*V tile load.
 
 namespace qwen38 {
 
 namespace {
 
-constexpr int kChunk = 32;
+constexpr int kBlock = 16;
 constexpr int kGroup = ATTN_Q_HEADS / ATTN_KV_HEADS;  // 6 query heads per KV head
 constexpr int kMaxQueries = N_SPEC_DRAFT * kGroup;
 constexpr int kVecs = ATTN_HEAD_DIM / 16;
+constexpr int kPvDims = 4;  // vectors of 16 dims per P*V tile
 constexpr float kNegInf = -std::numeric_limits<float>::infinity();
-
-inline float half_to_float(uint16_t h) {
-  return _cvtsh_ss(h);
-}
+static_assert(kMaxQueries % kGroup == 0 && kVecs % kPvDims == 0);
 
 // exp(x) for x <= 0, relative error about 1e-7. Clamped so deep negatives give ~0.
 inline __m512 exp_nonpositive(__m512 x) {
@@ -42,13 +45,122 @@ inline __m512 exp_nonpositive(__m512 x) {
   return _mm512_scalef_ps(p, n);
 }
 
-// Dequantizes one head (256 values) of a K or V half into 16 scaled vectors.
-inline void load_head(const int8_t* q, const uint16_t* scales, __m512 out[kVecs]) {
+// Dequantizes 32 values (one quant block) into two fp32 vectors.
+inline void dequant32(const int8_t* q, uint16_t scale, __m512& lo, __m512& hi) {
+  const __m512 s = _mm512_set1_ps(_cvtsh_ss(scale));
+  const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q));
+  lo = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(raw))), s);
+  hi = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(raw, 1))), s);
+}
+
+// One head of K as 256 bf16 in natural order.
+inline void dequant_k(const int8_t* q, const uint16_t* scales, __m512bh* out) {
   for (int b = 0; b < ATTN_HEAD_DIM / KV_QBLOCK; ++b) {
-    const __m512 s = _mm512_set1_ps(half_to_float(scales[b]));
-    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + b * KV_QBLOCK));
-    out[2 * b] = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(raw))), s);
-    out[2 * b + 1] = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(raw, 1))), s);
+    __m512 lo, hi;
+    dequant32(q + b * KV_QBLOCK, scales[b], lo, hi);
+    _mm512_store_si512(out + b, (__m512i)_mm512_cvtne2ps_pbh(hi, lo));
+  }
+}
+
+// One head of V for two positions, as 256 bf16 pairs (dim d: position a, then position b).
+inline void dequant_v_pair(const int8_t* qa, const uint16_t* sa, const int8_t* qb, const uint16_t* sb, __m512bh* out) {
+  const __m512i interleave = _mm512_set_epi16(31, 15, 30, 14, 29, 13, 28, 12, 27, 11, 26, 10, 25, 9, 24, 8, 23, 7, 22, 6, 21, 5, 20, 4, 19,
+                                              3, 18, 2, 17, 1, 16, 0);
+  for (int b = 0; b < ATTN_HEAD_DIM / KV_QBLOCK; ++b) {
+    __m512 alo, ahi, blo, bhi;
+    dequant32(qa + b * KV_QBLOCK, sa[b], alo, ahi);
+    dequant32(qb + b * KV_QBLOCK, sb[b], blo, bhi);
+    _mm512_store_si512(out + 2 * b, _mm512_permutexvar_epi16(interleave, (__m512i)_mm512_cvtne2ps_pbh(blo, alo)));
+    _mm512_store_si512(out + 2 * b + 1, _mm512_permutexvar_epi16(interleave, (__m512i)_mm512_cvtne2ps_pbh(bhi, ahi)));
+  }
+}
+
+// r[i] = sum of the 16 lanes of v[i].
+inline __m512 transpose_sum16(const __m512 v[16]) {
+  __m512 x[8], y[4];
+  for (int i = 0; i < 8; ++i) x[i] = _mm512_add_ps(_mm512_unpacklo_ps(v[2 * i], v[2 * i + 1]), _mm512_unpackhi_ps(v[2 * i], v[2 * i + 1]));
+  for (int j = 0; j < 4; ++j) {
+    const __m512d a = _mm512_castps_pd(x[2 * j]), b = _mm512_castps_pd(x[2 * j + 1]);
+    y[j] = _mm512_add_ps(_mm512_castpd_ps(_mm512_unpacklo_pd(a, b)), _mm512_castpd_ps(_mm512_unpackhi_pd(a, b)));
+  }
+  const __m512 ab =
+      _mm512_add_ps(_mm512_shuffle_f32x4(y[0], y[1], _MM_SHUFFLE(1, 0, 1, 0)), _mm512_shuffle_f32x4(y[0], y[1], _MM_SHUFFLE(3, 2, 3, 2)));
+  const __m512 cd =
+      _mm512_add_ps(_mm512_shuffle_f32x4(y[2], y[3], _MM_SHUFFLE(1, 0, 1, 0)), _mm512_shuffle_f32x4(y[2], y[3], _MM_SHUFFLE(3, 2, 3, 2)));
+  return _mm512_add_ps(_mm512_shuffle_f32x4(ab, cd, _MM_SHUFFLE(2, 0, 2, 0)), _mm512_shuffle_f32x4(ab, cd, _MM_SHUFFLE(3, 1, 3, 1)));
+}
+
+constexpr int kBhVecs = ATTN_HEAD_DIM / 32;  // __m512bh per head
+
+struct alignas(64) Scratch {
+  __m512bh q[ATTN_KV_HEADS][kMaxQueries][kBhVecs];  // pre-scaled by head_dim^-1/2
+  float acc[ATTN_KV_HEADS][kMaxQueries][ATTN_HEAD_DIM];
+  float m[ATTN_KV_HEADS][kMaxQueries];
+  float l[ATTN_KV_HEADS][kMaxQueries];
+  __m512bh k[kBlock][kBhVecs];
+  __m512bh v[kBlock / 2][2 * kBhVecs];   // position pairs, see dequant_v_pair
+  float p[kMaxQueries][kBlock];          // scores
+  uint32_t pp[kMaxQueries][kBlock / 2];  // probabilities as bf16 pairs
+  float resc[kMaxQueries];
+};
+
+// One block of n <= kBlock positions for KV head g. Rows of k and v past n are zero.
+inline void attend_block(Scratch& s, int g, int nq, int n) {
+  // Scores: tiles of 2 queries x 8 positions, 16 accumulators, one transpose-sum each.
+  for (int qi = 0; qi < nq; qi += 2) {
+    for (int p0 = 0; p0 < kBlock; p0 += 8) {
+      __m512 a[16];
+      for (int i = 0; i < 16; ++i) a[i] = _mm512_setzero_ps();
+      for (int d = 0; d < kBhVecs; ++d) {
+        const __m512bh q0 = s.q[g][qi][d];
+        const __m512bh q1 = s.q[g][qi + 1][d];
+        for (int p = 0; p < 8; ++p) {
+          const __m512bh kv = s.k[p0 + p][d];
+          a[p] = _mm512_dpbf16_ps(a[p], q0, kv);
+          a[8 + p] = _mm512_dpbf16_ps(a[8 + p], q1, kv);
+        }
+      }
+      const __m512 r = transpose_sum16(a);
+      _mm256_store_ps(&s.p[qi][p0], _mm512_castps512_ps256(r));
+      _mm256_store_ps(&s.p[qi + 1][p0], _mm512_extractf32x8_ps(r, 1));
+    }
+  }
+
+  // Online softmax over the block. The sum uses the bf16-rounded probabilities that P*V uses.
+  const __mmask16 valid = (__mmask16)((1u << n) - 1);
+  for (int qi = 0; qi < nq; ++qi) {
+    const __m512 sc = _mm512_load_ps(s.p[qi]);
+    const float m_old = s.m[g][qi];
+    const float m_new = std::max(m_old, _mm512_mask_reduce_max_ps(valid, sc));
+    const float resc = m_old == m_new ? 1.0f : std::exp(m_old - m_new);
+    const __m512 pr = _mm512_maskz_mov_ps(valid, exp_nonpositive(_mm512_sub_ps(sc, _mm512_set1_ps(m_new))));
+    const __m256bh pb = _mm512_cvtneps_pbh(pr);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(s.pp[qi]), (__m256i)pb);
+    s.l[g][qi] = s.l[g][qi] * resc + _mm512_reduce_add_ps(_mm512_cvtpbh_ps(pb));
+    s.m[g][qi] = m_new;
+    s.resc[qi] = resc;
+  }
+
+  // P*V: tiles of 6 queries x 64 dims, 24 accumulators, rescale folded into the load.
+  const int pairs = (n + 1) / 2;
+  for (int q0 = 0; q0 < nq; q0 += kGroup) {
+    for (int d0 = 0; d0 < kVecs; d0 += kPvDims) {
+      __m512 a[kGroup][kPvDims];
+      for (int j = 0; j < kGroup; ++j) {
+        const __m512 r = _mm512_set1_ps(s.resc[q0 + j]);
+        for (int v = 0; v < kPvDims; ++v) a[j][v] = _mm512_mul_ps(_mm512_load_ps(&s.acc[g][q0 + j][16 * (d0 + v)]), r);
+      }
+      for (int pi = 0; pi < pairs; ++pi) {
+        __m512bh vv[kPvDims];
+        for (int v = 0; v < kPvDims; ++v) vv[v] = s.v[pi][d0 + v];
+        for (int j = 0; j < kGroup; ++j) {
+          const __m512bh pr = (__m512bh)_mm512_set1_epi32((int)s.pp[q0 + j][pi]);
+          for (int v = 0; v < kPvDims; ++v) a[j][v] = _mm512_dpbf16_ps(a[j][v], pr, vv[v]);
+        }
+      }
+      for (int j = 0; j < kGroup; ++j)
+        for (int v = 0; v < kPvDims; ++v) _mm512_store_ps(&s.acc[g][q0 + j][16 * (d0 + v)], a[j][v]);
+    }
   }
 }
 
@@ -60,73 +172,53 @@ void cpu_attention_cold(const CpuAttnJob& job, int core_id) {
   const int hi = std::min(job.cold_len, lo + per);
   const int nq = job.ntok * kGroup;
 
-  alignas(64) float qv[kMaxQueries][ATTN_HEAD_DIM];
-  alignas(64) float acc[kMaxQueries][ATTN_HEAD_DIM];
-  alignas(64) float score[kMaxQueries][kChunk];
-  float m[kMaxQueries], l[kMaxQueries];
-
+  thread_local Scratch s;
   for (int g = 0; g < ATTN_KV_HEADS; ++g) {
     for (int t = 0; t < job.ntok; ++t) {
       for (int j = 0; j < kGroup; ++j) {
         const float* src = job.q + (size_t)t * ATTN_QZ_DIM + (size_t)(g * kGroup + j) * 512;
-        for (int d = 0; d < ATTN_HEAD_DIM; ++d) qv[t * kGroup + j][d] = src[d] * 0.0625f;  // head_dim^-1/2
+        const __m512 scale = _mm512_set1_ps(0.0625f);  // head_dim^-1/2
+        for (int d = 0; d < kBhVecs; ++d)
+          s.q[g][t * kGroup + j][d] = _mm512_cvtne2ps_pbh(_mm512_mul_ps(_mm512_loadu_ps(src + 32 * d + 16), scale),
+                                                          _mm512_mul_ps(_mm512_loadu_ps(src + 32 * d), scale));
       }
     }
     for (int qi = 0; qi < nq; ++qi) {
-      m[qi] = kNegInf;
-      l[qi] = 0.0f;
-      std::fill(acc[qi], acc[qi] + ATTN_HEAD_DIM, 0.0f);
+      s.m[g][qi] = kNegInf;
+      s.l[g][qi] = 0.0f;
+      std::fill(s.acc[g][qi], s.acc[g][qi] + ATTN_HEAD_DIM, 0.0f);
     }
+  }
 
-    for (int start = lo; start < hi; start += kChunk) {
-      const int n = std::min(kChunk, hi - start);
-      for (int p = 0; p < n; ++p) {
-        const KvPos& pos = job.store[start + p];
-        __m512 k[kVecs];
-        load_head(pos.k_q + g * ATTN_HEAD_DIM, pos.k_s + g * (ATTN_HEAD_DIM / KV_QBLOCK), k);
-        for (int qi = 0; qi < nq; ++qi) {
-          __m512 s = _mm512_mul_ps(k[0], _mm512_load_ps(qv[qi]));
-          for (int v = 1; v < kVecs; ++v) s = _mm512_fmadd_ps(k[v], _mm512_load_ps(qv[qi] + 16 * v), s);
-          score[qi][p] = _mm512_reduce_add_ps(s);
+  for (int start = lo; start < hi; start += kBlock) {
+    const int n = std::min(kBlock, hi - start);
+    for (int g = 0; g < ATTN_KV_HEADS; ++g) {
+      const int ko = g * ATTN_HEAD_DIM, so = g * (ATTN_HEAD_DIM / KV_QBLOCK);
+      for (int p = 0; p < kBlock; ++p) {
+        if (p < n) {
+          const KvPos& pos = job.store[start + p];
+          dequant_k(pos.k_q + ko, pos.k_s + so, s.k[p]);
+        } else {
+          for (int d = 0; d < kBhVecs; ++d) s.k[p][d] = (__m512bh)_mm512_setzero_si512();
         }
       }
-      for (int qi = 0; qi < nq; ++qi) {
-        float cmax = kNegInf;
-        for (int p = 0; p < n; ++p) cmax = std::max(cmax, score[qi][p]);
-        const float m_new = std::max(m[qi], cmax);
-        const float resc = std::exp(m[qi] - m_new);
-        l[qi] *= resc;
-        const __m512 rv = _mm512_set1_ps(resc);
-        for (int v = 0; v < kVecs; ++v) _mm512_store_ps(acc[qi] + 16 * v, _mm512_mul_ps(_mm512_load_ps(acc[qi] + 16 * v), rv));
-        for (int p = n; p < kChunk; ++p) score[qi][p] = kNegInf;
-        const __m512 mv = _mm512_set1_ps(m_new);
-        for (int h = 0; h < kChunk; h += 16) {
-          const __m512 pr = exp_nonpositive(_mm512_sub_ps(_mm512_load_ps(score[qi] + h), mv));
-          _mm512_store_ps(score[qi] + h, pr);
-          l[qi] += _mm512_reduce_add_ps(pr);
-        }
-        m[qi] = m_new;
+      for (int p = 0; p < n; p += 2) {
+        const KvPos& a = job.store[start + p];
+        const KvPos& b = job.store[start + std::min(p + 1, n - 1)];  // odd tail: probability of the pad is 0
+        dequant_v_pair(a.v_q + ko, a.v_s + so, b.v_q + ko, b.v_s + so, s.v[p / 2]);
       }
-      for (int p = 0; p < n; ++p) {
-        const KvPos& pos = job.store[start + p];
-        __m512 vv[kVecs];
-        load_head(pos.v_q + g * ATTN_HEAD_DIM, pos.v_s + g * (ATTN_HEAD_DIM / KV_QBLOCK), vv);
-        for (int qi = 0; qi < nq; ++qi) {
-          const __m512 pr = _mm512_set1_ps(score[qi][p]);
-          for (int v = 0; v < kVecs; ++v) {
-            _mm512_store_ps(acc[qi] + 16 * v, _mm512_fmadd_ps(pr, vv[v], _mm512_load_ps(acc[qi] + 16 * v)));
-          }
-        }
-      }
+      attend_block(s, g, nq, n);
     }
+  }
 
+  for (int g = 0; g < ATTN_KV_HEADS; ++g) {
     for (int t = 0; t < job.ntok; ++t) {
       for (int j = 0; j < kGroup; ++j) {
         const int qi = t * kGroup + j;
         float* dst = job.out + (((size_t)t * KV_CPU_PARTS + core_id) * ATTN_Q_HEADS + (g * kGroup + j)) * ATTN_PART_STRIDE;
-        std::copy(acc[qi], acc[qi] + ATTN_HEAD_DIM, dst);
-        dst[ATTN_PART_M] = m[qi];
-        dst[ATTN_PART_L] = l[qi];
+        std::copy(s.acc[g][qi], s.acc[g][qi] + ATTN_HEAD_DIM, dst);
+        dst[ATTN_PART_M] = s.m[g][qi];
+        dst[ATTN_PART_L] = s.l[g][qi];
       }
     }
   }
