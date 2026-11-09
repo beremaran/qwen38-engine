@@ -24,6 +24,9 @@ struct EngineOptions {
   // Newest positions kept in VRAM per layer (17 * 2176 bytes each). Older positions
   // are attended on the CPU, so a larger window is faster at long context.
   int kv_window = 8192;
+  // Cold positions attended per token and KV head (Quest-style page selection); 0 is
+  // exact attention over every cold position. See KvConfig::sparse_budget.
+  int kv_sparse_budget = 0;
   // Prompt tokens per prefill pass; clamped to the KV window. Each pass reads every
   // weight once, so larger batches prefill faster until compute bound.
   int prefill_batch = 512;

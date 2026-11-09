@@ -38,6 +38,7 @@ Stop other programs that hold more than 2.5 GiB of VRAM first.
 | `--reasoning` | `xhigh` | Reasoning level when a request does not set one: `off`, `low`, `medium`, `xhigh`. |
 | `--max-context` | `262144` | Positions the KV cache holds. Each costs 36 KiB of pinned host RAM (17 attention layers). The full window needs 9 GiB. |
 | `--kv-window` | `8192` | Newest positions kept in VRAM (about 36 KiB each). Older ones are attended on the CPU. A larger window is faster at long context and leaves less VRAM free. |
+| `--kv-sparse-budget` | `0` | Cold positions attended per token and KV head. `0` attends every cold position (exact). Otherwise the CPU attends page 0, the newest partial page and the pages of 16 positions with the highest score bound (Quest-style), up to this many positions. See [Sparse cold attention](#sparse-cold-attention). |
 | `--prefill-batch` | `512` | Prompt tokens per prefill pass, at most the KV window. |
 | `--repacked`, `--model-dir` | `repacked/<quant>`, `model` | Weight and tokenizer directories. |
 
@@ -173,6 +174,19 @@ Decode at 229k depth, measured on 2026-11-09 with Q4_K, `--kv-window 65536 --pre
 | bf16, register tiles (current) | 7.5 tokens per second | 3.03 |
 
 The measure was one run of one prompt. The speed numbers are not repeated runs.
+
+## Sparse cold attention
+
+`--kv-sparse-budget N` makes decode at depth faster and gives approximate attention over the cold range. The VRAM window stays exact. Measured on 2026-11-09 with `eval_nll` (Q4_K, window 65536, 131,072-token prefill, 1,024 scored tokens in each of 4 documents, against exact attention):
+
+| Config | Scoring speed | NLL shift (prose and code) | Same top-1 (prose / code) |
+|---|---|---|---|
+| Exact, window 32768 (noise floor) | 14.6 tokens per second | +0.0005 ± 0.0013 | 97% / 99.9% |
+| Exact, window 65536 (baseline) | 18.7 tokens per second | — | — |
+| Budget 1024 | 32.7 tokens per second | −0.0007 ± 0.0024 | 93–94% / 99.8% |
+| Budget 2048 | 33.0 tokens per second | −0.0029 ± 0.0022 | 94–95% / 99.7% |
+
+The mean NLL does not change. Near-tie tokens flip about twice as often as between two exact configurations. Text that copies random strings (hex hashes) changes most. The 225k depth and the long-context tasks were not measured.
 
 ## Quality
 

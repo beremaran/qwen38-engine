@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <functional>
+#include <vector>
 
 #include "src/kv/kv_format.hpp"
 
@@ -11,6 +12,10 @@ namespace qwen38 {
 struct KvConfig {
   int max_pos = KV_MAX_POS;  // positions the host store holds per layer
   int window = 16384;        // newest positions kept in VRAM per layer
+  // Cold positions attended per (token, KV head), in pages of KV_PAGE. 0 attends every
+  // cold position (exact). Otherwise the CPU attends page 0, the partial last page and
+  // the pages with the highest score bound, up to this many positions (Quest-style).
+  int sparse_budget = 0;
 };
 
 // Quantized KV cache for all attention layers, tiered across VRAM and host RAM.
@@ -32,6 +37,7 @@ class KvCache {
   KvCache& operator=(const KvCache&) = delete;
 
   int window() const { return window_; }
+  int sparse_budget() const { return budget_pages_ * KV_PAGE; }
   int max_pos() const { return max_pos_; }
   size_t device_bytes() const;
   size_t host_bytes() const;
@@ -52,7 +58,16 @@ class KvCache {
   void attend(cudaStream_t stream, int layer, int n, const int pos[], float* const d_qz[], float* const d_out[]);
 
  private:
+  void attend_cold_sparse(CpuAttnJob job, int layer);
+
   int window_, max_pos_, ring_size_;
+  // Sparse path. summarized_[layer] pages of pages_ are valid; a write before their end
+  // invalidates the rest.
+  int budget_pages_ = 0, page_stride_ = 0;
+  std::vector<KvPageSummary> pages_;
+  std::vector<int> summarized_;
+  std::vector<float> bounds_;
+  std::vector<int> sel_, sel_count_;
   KvPos* ring_ = nullptr;
   KvPos* host_ = nullptr;
   float* d_part_ = nullptr;

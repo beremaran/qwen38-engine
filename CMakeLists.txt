@@ -152,6 +152,7 @@ add_executable(qwen38_full_bench tools/qwen38_full_64layer_bench.cpp)
 target_link_libraries(qwen38_full_bench PRIVATE qwen38_engine qwen38_tokenizer)
 
 qwen38_add_test(test_cold_ffn_kernel qwen38_engine)
+qwen38_add_test(test_sparse_cold_attention qwen38_engine)
 qwen38_add_test(test_quantize qwen38_arch_flags OpenMP::OpenMP_CXX)
 add_executable(eval_nll tools/eval_nll.cpp)
 target_link_libraries(eval_nll PRIVATE qwen38_engine qwen38_tokenizer)

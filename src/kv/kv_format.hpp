@@ -30,7 +30,16 @@ constexpr int KV_MAX_HOT_SPLITS = 64;  // GPU partials over the VRAM window
 constexpr int KV_CPU_PARTS = 8;        // one CPU partial per pinned worker core
 constexpr int KV_PART_SLOTS = KV_MAX_HOT_SPLITS + KV_CPU_PARTS;
 
-// Defined in src/kv/cpu_attention.cpp.
+// Sparse cold attention selects whole pages of KV_PAGE positions. A page summary holds
+// the per-channel min and max of K over the page (fp16, rounded outward), so that
+// sum_d max(q_d * kmin_d, q_d * kmax_d) bounds every score in the page from above.
+constexpr int KV_PAGE = 16;
+struct KvPageSummary {
+  uint16_t kmin[ATTN_KV_DIM];
+  uint16_t kmax[ATTN_KV_DIM];
+};
+
+// Runs one phase of a cold-range job on one worker. Defined in src/kv/cpu_attention.cpp.
 void cpu_attention_cold(const CpuAttnJob& job, int core_id);
 
 }  // namespace qwen38

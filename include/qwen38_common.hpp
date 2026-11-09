@@ -220,16 +220,32 @@ constexpr int BLOCKS_ATTN_OUT = ATTN_Q_DIM / QK_K;  // 24 super-blocks
 
 // Pure CPU Spin-Sync Struct (lives in standard CPU L3 cache, never touched by PCIe DMA).
 struct KvPos;
+struct KvPageSummary;
+
+// The steps of a cold-range attention request. Dense reads every cold position. The
+// sparse path (Quest-style page selection) runs Summarize when pages are new, then
+// Bound, Select and Sparse, with each step a separate dispatch to the 8 workers.
+enum class ColdPhase : int32_t { Dense, Summarize, Bound, Select, Sparse };
 
 // A cold-range attention request for the CPU workers. `store` is one layer of the
 // host KV store; positions [0, cold_len) are read. q holds ntok query tensors in the
 // qz layout (head h at h*512). out receives ntok * 8 partial tensors, one per worker.
 struct CpuAttnJob {
+  ColdPhase phase = ColdPhase::Dense;
   const KvPos* store = nullptr;
   const float* q = nullptr;
   float* out = nullptr;
   int ntok = 0;
   int cold_len = 0;
+  // Sparse path only. pages: one summary per KV_PAGE positions of this layer.
+  // Summarize and Bound work on pages [page_lo, page_hi). bounds and sel hold, per
+  // (token, KV head) item, `page_stride` entries; sel_count[item] entries of sel are used.
+  KvPageSummary* pages = nullptr;
+  int page_lo = 0, page_hi = 0, page_stride = 0;
+  int budget_pages = 0;
+  float* bounds = nullptr;
+  int* sel = nullptr;
+  int* sel_count = nullptr;
 };
 
 enum class CpuJob : int32_t { Ffn, ColdAttention };

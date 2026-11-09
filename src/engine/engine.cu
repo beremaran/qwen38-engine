@@ -715,6 +715,7 @@ std::unique_ptr<Engine> Engine::load(const std::string& repacked_dir, const Engi
   KvConfig kv_config;
   kv_config.max_pos = options.max_context;
   kv_config.window = options.kv_window;
+  kv_config.sparse_budget = options.kv_sparse_budget;
   Engine::Impl* raw = impl.get();
   impl->kv = std::make_unique<KvCache>(kv_config, [raw](const CpuAttnJob& job) { raw->run_cpu_attention(job); });
   PrefillModel pm{impl->d_deltanet_layers.data(), impl->d_fullattn_layers.data(), impl->d_ffn_layers.data(), impl->d_mtp,

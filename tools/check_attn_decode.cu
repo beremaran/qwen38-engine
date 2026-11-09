@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "../include/qwen38_attn_kernels.cuh"
@@ -181,6 +182,62 @@ int main() {
     ok &= pass;
     printf("window %3d first %3d ntok %d: max |vs fp32 ref| %.2e, max |vs full window| %.2e  %s\n", c.window, c.first, c.ntok, worst_ref,
            worst_tier, pass ? "ok" : "FAIL");
+  }
+  // Sparse cold attention: rewriting the positions (a cache MISS that prefills again) must drop the
+  // page summaries of the old data, so the result equals a fresh cache that only saw the new data.
+  {
+    std::vector<std::vector<float>> k2(NPOS, std::vector<float>(ATTN_KV_DIM)), v2 = k2;
+    for (int t = 0; t < NPOS; ++t)
+      for (int i = 0; i < ATTN_KV_DIM; ++i) {
+        k2[t][i] = rnd(i + 10000 * t + 3) * 4.0f;
+        v2[t][i] = rnd(i + 10000 * t + 4) * 2.0f;
+      }
+    constexpr int kWindow = 2 * N, kBudget = 3 * KV_PAGE;
+    auto write = [&](KvCache& kv, const std::vector<std::vector<float>>& K, const std::vector<std::vector<float>>& V, int upto) {
+      for (int t = 0; t < upto; ++t) {
+        CUDA_CHECK(cudaMemcpy(d_qz[0], h_qz[t].data(), ATTN_QZ_DIM * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_kraw, K[t].data(), ATTN_KV_DIM * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_vraw, V[t].data(), ATTN_KV_DIM * sizeof(float), cudaMemcpyHostToDevice));
+        cuda_attn_process_q_k_kernel<<<24, 256>>>(d_qz[0], d_kraw, d_vraw, d_qn, d_kn, kv.ring_layer(0), kv.ring_size(), t, 0, 0, true);
+        float* q1[1] = {d_qz[0]};
+        float* o1[1] = {d_out[0]};
+        const int p1[1] = {t};
+        kv.attend(0, 0, 1, p1, q1, o1);
+      }
+    };
+    auto query = [&](KvCache& kv, std::vector<std::vector<float>>& out) {
+      int pos[N_SPEC_DRAFT];
+      for (int t = 0; t < N; ++t) {
+        pos[t] = F + t;
+        CUDA_CHECK(cudaMemcpy(d_qz[t], h_qz[F + t].data(), ATTN_QZ_DIM * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_kraw, k2[F + t].data(), ATTN_KV_DIM * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_vraw, v2[F + t].data(), ATTN_KV_DIM * sizeof(float), cudaMemcpyHostToDevice));
+        cuda_attn_process_q_k_kernel<<<24, 256>>>(d_qz[t], d_kraw, d_vraw, d_qn, d_kn, kv.ring_layer(0), kv.ring_size(), F + t, 0, 0, true);
+      }
+      kv.attend(0, 0, N, pos, d_qz, d_out);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      out.assign(N, std::vector<float>(ATTN_Q_DIM));
+      for (int t = 0; t < N; ++t) CUDA_CHECK(cudaMemcpy(out[t].data(), d_out[t], ATTN_Q_DIM * sizeof(float), cudaMemcpyDeviceToHost));
+    };
+    auto runner = [&](const CpuAttnJob& job) {
+      for (int c = 0; c < KV_CPU_PARTS; ++c) cpu_attention_cold(job, c);
+    };
+    std::vector<std::vector<float>> rewritten, fresh;
+    {
+      KvCache kv({NPOS, kWindow, kBudget}, runner);
+      write(kv, h_kraw, h_vraw, F);
+      write(kv, k2, v2, F);
+      query(kv, rewritten);
+    }
+    {
+      KvCache kv({NPOS, kWindow, kBudget}, runner);
+      write(kv, k2, v2, F);
+      query(kv, fresh);
+    }
+    bool same = true;
+    for (int t = 0; t < N; ++t) same &= std::memcmp(rewritten[t].data(), fresh[t].data(), ATTN_Q_DIM * sizeof(float)) == 0;
+    ok &= same;
+    printf("sparse budget %d, window %d: rewrite then attend equals a fresh cache: %s\n", kBudget, kWindow, same ? "ok" : "FAIL");
   }
   printf("cpu cold jobs run: %d\n", cpu_jobs);
   printf("%s (fp32 ref tolerance 2e-2 for int8 KV; tier equality 5e-3 for the bf16 CPU tier)\n", ok ? "PASS" : "FAIL");

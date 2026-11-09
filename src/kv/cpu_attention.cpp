@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <vector>
 
 #include "src/kv/kv_format.hpp"
 
@@ -27,7 +28,7 @@ constexpr int kMaxQueries = N_SPEC_DRAFT * kGroup;
 constexpr int kVecs = ATTN_HEAD_DIM / 16;
 constexpr int kPvDims = 4;  // vectors of 16 dims per P*V tile
 constexpr float kNegInf = -std::numeric_limits<float>::infinity();
-static_assert(kMaxQueries % kGroup == 0 && kVecs % kPvDims == 0);
+static_assert(kMaxQueries % kGroup == 0 && kVecs % kPvDims == 0 && kBlock == KV_PAGE);
 
 // exp(x) for x <= 0, relative error about 1e-7. Clamped so deep negatives give ~0.
 inline __m512 exp_nonpositive(__m512 x) {
@@ -104,10 +105,10 @@ struct alignas(64) Scratch {
   float resc[kMaxQueries];
 };
 
-// One block of n <= kBlock positions for KV head g. Rows of k and v past n are zero.
-inline void attend_block(Scratch& s, int g, int nq, int n) {
+// One block of n <= kBlock positions for KV head g and queries [qb, qb + nq). Rows of k past n are zero.
+inline void attend_block(Scratch& s, int g, int qb, int nq, int n) {
   // Scores: tiles of 2 queries x 8 positions, 16 accumulators, one transpose-sum each.
-  for (int qi = 0; qi < nq; qi += 2) {
+  for (int qi = qb; qi < qb + nq; qi += 2) {
     for (int p0 = 0; p0 < kBlock; p0 += 8) {
       __m512 a[16];
       for (int i = 0; i < 16; ++i) a[i] = _mm512_setzero_ps();
@@ -128,7 +129,7 @@ inline void attend_block(Scratch& s, int g, int nq, int n) {
 
   // Online softmax over the block. The sum uses the bf16-rounded probabilities that P*V uses.
   const __mmask16 valid = (__mmask16)((1u << n) - 1);
-  for (int qi = 0; qi < nq; ++qi) {
+  for (int qi = qb; qi < qb + nq; ++qi) {
     const __m512 sc = _mm512_load_ps(s.p[qi]);
     const float m_old = s.m[g][qi];
     const float m_new = std::max(m_old, _mm512_mask_reduce_max_ps(valid, sc));
@@ -143,7 +144,7 @@ inline void attend_block(Scratch& s, int g, int nq, int n) {
 
   // P*V: tiles of 6 queries x 64 dims, 24 accumulators, rescale folded into the load.
   const int pairs = (n + 1) / 2;
-  for (int q0 = 0; q0 < nq; q0 += kGroup) {
+  for (int q0 = qb; q0 < qb + nq; q0 += kGroup) {
     for (int d0 = 0; d0 < kVecs; d0 += kPvDims) {
       __m512 a[kGroup][kPvDims];
       for (int j = 0; j < kGroup; ++j) {
@@ -164,20 +165,31 @@ inline void attend_block(Scratch& s, int g, int nq, int n) {
   }
 }
 
-}  // namespace
+// Dequantizes positions [start, start + n) of KV head g into s.k and s.v.
+inline void load_block(Scratch& s, const KvPos* store, int start, int n, int g) {
+  const int ko = g * ATTN_HEAD_DIM, so = g * (ATTN_HEAD_DIM / KV_QBLOCK);
+  for (int p = 0; p < kBlock; ++p) {
+    if (p < n) {
+      const KvPos& pos = store[start + p];
+      dequant_k(pos.k_q + ko, pos.k_s + so, s.k[p]);
+    } else {
+      for (int d = 0; d < kBhVecs; ++d) s.k[p][d] = (__m512bh)_mm512_setzero_si512();
+    }
+  }
+  for (int p = 0; p < n; p += 2) {
+    const KvPos& a = store[start + p];
+    const KvPos& b = store[start + std::min(p + 1, n - 1)];  // odd tail: probability of the pad is 0
+    dequant_v_pair(a.v_q + ko, a.v_s + so, b.v_q + ko, b.v_s + so, s.v[p / 2]);
+  }
+}
 
-void cpu_attention_cold(const CpuAttnJob& job, int core_id) {
-  const int per = (job.cold_len + KV_CPU_PARTS - 1) / KV_CPU_PARTS;
-  const int lo = std::min(job.cold_len, core_id * per);
-  const int hi = std::min(job.cold_len, lo + per);
+void prepare_queries(Scratch& s, const CpuAttnJob& job) {
   const int nq = job.ntok * kGroup;
-
-  thread_local Scratch s;
+  const __m512 scale = _mm512_set1_ps(0.0625f);  // head_dim^-1/2
   for (int g = 0; g < ATTN_KV_HEADS; ++g) {
     for (int t = 0; t < job.ntok; ++t) {
       for (int j = 0; j < kGroup; ++j) {
         const float* src = job.q + (size_t)t * ATTN_QZ_DIM + (size_t)(g * kGroup + j) * 512;
-        const __m512 scale = _mm512_set1_ps(0.0625f);  // head_dim^-1/2
         for (int d = 0; d < kBhVecs; ++d)
           s.q[g][t * kGroup + j][d] = _mm512_cvtne2ps_pbh(_mm512_mul_ps(_mm512_loadu_ps(src + 32 * d + 16), scale),
                                                           _mm512_mul_ps(_mm512_loadu_ps(src + 32 * d), scale));
@@ -189,28 +201,9 @@ void cpu_attention_cold(const CpuAttnJob& job, int core_id) {
       std::fill(s.acc[g][qi], s.acc[g][qi] + ATTN_HEAD_DIM, 0.0f);
     }
   }
+}
 
-  for (int start = lo; start < hi; start += kBlock) {
-    const int n = std::min(kBlock, hi - start);
-    for (int g = 0; g < ATTN_KV_HEADS; ++g) {
-      const int ko = g * ATTN_HEAD_DIM, so = g * (ATTN_HEAD_DIM / KV_QBLOCK);
-      for (int p = 0; p < kBlock; ++p) {
-        if (p < n) {
-          const KvPos& pos = job.store[start + p];
-          dequant_k(pos.k_q + ko, pos.k_s + so, s.k[p]);
-        } else {
-          for (int d = 0; d < kBhVecs; ++d) s.k[p][d] = (__m512bh)_mm512_setzero_si512();
-        }
-      }
-      for (int p = 0; p < n; p += 2) {
-        const KvPos& a = job.store[start + p];
-        const KvPos& b = job.store[start + std::min(p + 1, n - 1)];  // odd tail: probability of the pad is 0
-        dequant_v_pair(a.v_q + ko, a.v_s + so, b.v_q + ko, b.v_s + so, s.v[p / 2]);
-      }
-      attend_block(s, g, nq, n);
-    }
-  }
-
+void write_partials(const Scratch& s, const CpuAttnJob& job, int core_id) {
   for (int g = 0; g < ATTN_KV_HEADS; ++g) {
     for (int t = 0; t < job.ntok; ++t) {
       for (int j = 0; j < kGroup; ++j) {
@@ -221,6 +214,144 @@ void cpu_attention_cold(const CpuAttnJob& job, int core_id) {
         dst[ATTN_PART_L] = s.l[g][qi];
       }
     }
+  }
+}
+
+// [lo, hi) of n items for one worker.
+inline void my_share(int n, int core_id, int& lo, int& hi) {
+  const int per = (n + KV_CPU_PARTS - 1) / KV_CPU_PARTS;
+  lo = std::min(n, core_id * per);
+  hi = std::min(n, lo + per);
+}
+
+void run_dense(const CpuAttnJob& job, int core_id) {
+  int lo, hi;
+  my_share(job.cold_len, core_id, lo, hi);
+  thread_local Scratch s;
+  prepare_queries(s, job);
+  for (int start = lo; start < hi; start += kBlock) {
+    const int n = std::min(kBlock, hi - start);
+    for (int g = 0; g < ATTN_KV_HEADS; ++g) {
+      load_block(s, job.store, start, n, g);
+      attend_block(s, g, 0, job.ntok * kGroup, n);
+    }
+  }
+  write_partials(s, job, core_id);
+}
+
+// Page summaries for pages [page_lo, page_hi). Every page in the range is full.
+void run_summarize(const CpuAttnJob& job, int core_id) {
+  int lo, hi;
+  my_share(job.page_hi - job.page_lo, core_id, lo, hi);
+  for (int pg = job.page_lo + lo; pg < job.page_lo + hi; ++pg) {
+    KvPageSummary& out = job.pages[pg];
+    for (int b = 0; b < ATTN_KV_DIM / KV_QBLOCK; ++b) {
+      __m512 mn_lo = _mm512_set1_ps(INFINITY), mn_hi = mn_lo, mx_lo = _mm512_set1_ps(-INFINITY), mx_hi = mx_lo;
+      for (int p = 0; p < KV_PAGE; ++p) {
+        const KvPos& pos = job.store[pg * KV_PAGE + p];
+        __m512 a, c;
+        dequant32(pos.k_q + b * KV_QBLOCK, pos.k_s[b], a, c);
+        mn_lo = _mm512_min_ps(mn_lo, a);
+        mn_hi = _mm512_min_ps(mn_hi, c);
+        mx_lo = _mm512_max_ps(mx_lo, a);
+        mx_hi = _mm512_max_ps(mx_hi, c);
+      }
+      constexpr int kDown = _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC, kUp = _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC;
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(out.kmin + b * KV_QBLOCK), _mm512_cvtps_ph(mn_lo, kDown));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(out.kmin + b * KV_QBLOCK + 16), _mm512_cvtps_ph(mn_hi, kDown));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(out.kmax + b * KV_QBLOCK), _mm512_cvtps_ph(mx_lo, kUp));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(out.kmax + b * KV_QBLOCK + 16), _mm512_cvtps_ph(mx_hi, kUp));
+    }
+  }
+}
+
+// Score bound of pages [page_lo, page_hi) for each (token, KV head): the max over the
+// head's 6 query heads of sum_d max(q_d * kmin_d, q_d * kmax_d).
+void run_bound(const CpuAttnJob& job, int core_id) {
+  int lo, hi;
+  my_share(job.page_hi - job.page_lo, core_id, lo, hi);
+  for (int pg = job.page_lo + lo; pg < job.page_lo + hi; ++pg) {
+    const KvPageSummary& sum = job.pages[pg];
+    for (int g = 0; g < ATTN_KV_HEADS; ++g) {
+      __m512 mn[kVecs], mx[kVecs];
+      for (int v = 0; v < kVecs; ++v) {
+        const int o = g * ATTN_HEAD_DIM + 16 * v;
+        mn[v] = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sum.kmin + o)));
+        mx[v] = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sum.kmax + o)));
+      }
+      for (int t = 0; t < job.ntok; ++t) {
+        float best = kNegInf;
+        for (int j = 0; j < kGroup; ++j) {
+          const float* q = job.q + (size_t)t * ATTN_QZ_DIM + (size_t)(g * kGroup + j) * 512;
+          __m512 a = _mm512_setzero_ps();
+          for (int v = 0; v < kVecs; ++v) {
+            const __m512 qv = _mm512_loadu_ps(q + 16 * v);
+            const __mmask16 pos = _mm512_cmp_ps_mask(qv, _mm512_setzero_ps(), _CMP_GT_OQ);
+            a = _mm512_fmadd_ps(qv, _mm512_mask_blend_ps(pos, mn[v], mx[v]), a);
+          }
+          best = std::max(best, _mm512_reduce_add_ps(a));
+        }
+        job.bounds[(size_t)(t * ATTN_KV_HEADS + g) * job.page_stride + pg] = best;
+      }
+    }
+  }
+}
+
+// Per (token, KV head): page 0 (the attention sink), the budget_pages - 1 pages of
+// [page_lo, page_hi) with the highest bound, in position order, then the partial
+// page at the end of the cold range if there is one.
+void run_select(const CpuAttnJob& job, int core_id) {
+  thread_local std::vector<int> idx;
+  const int full_pages = job.cold_len / KV_PAGE;
+  for (int it = core_id; it < job.ntok * ATTN_KV_HEADS; it += KV_CPU_PARTS) {
+    const float* b = job.bounds + (size_t)it * job.page_stride;
+    idx.resize(job.page_hi - job.page_lo);
+    for (int i = 0; i < (int)idx.size(); ++i) idx[i] = job.page_lo + i;
+    const int keep = std::min((int)idx.size(), job.budget_pages - 1);
+    std::nth_element(idx.begin(), idx.begin() + keep, idx.end(), [b](int x, int y) { return b[x] > b[y]; });
+    std::sort(idx.begin(), idx.begin() + keep);
+    int* sel = job.sel + (size_t)it * job.page_stride;
+    int n = 0;
+    sel[n++] = 0;
+    for (int i = 0; i < keep; ++i) sel[n++] = idx[i];
+    if (job.cold_len % KV_PAGE) sel[n++] = full_pages;
+    job.sel_count[it] = n;
+  }
+}
+
+// Attention over the selected pages. Each worker takes one slice of every item's page list.
+void run_sparse(const CpuAttnJob& job, int core_id) {
+  thread_local Scratch s;
+  prepare_queries(s, job);
+  for (int it = 0; it < job.ntok * ATTN_KV_HEADS; ++it) {
+    const int t = it / ATTN_KV_HEADS, g = it % ATTN_KV_HEADS;
+    const int* sel = job.sel + (size_t)it * job.page_stride;
+    int lo, hi;
+    my_share(job.sel_count[it], core_id, lo, hi);
+    for (int i = lo; i < hi; ++i) {
+      const int start = sel[i] * KV_PAGE;
+      const int n = std::min(KV_PAGE, job.cold_len - start);
+      load_block(s, job.store, start, n, g);
+      attend_block(s, g, t * kGroup, kGroup, n);
+    }
+  }
+  write_partials(s, job, core_id);
+}
+
+}  // namespace
+
+void cpu_attention_cold(const CpuAttnJob& job, int core_id) {
+  switch (job.phase) {
+    case ColdPhase::Dense:
+      return run_dense(job, core_id);
+    case ColdPhase::Summarize:
+      return run_summarize(job, core_id);
+    case ColdPhase::Bound:
+      return run_bound(job, core_id);
+    case ColdPhase::Select:
+      return run_select(job, core_id);
+    case ColdPhase::Sparse:
+      return run_sparse(job, core_id);
   }
 }
 

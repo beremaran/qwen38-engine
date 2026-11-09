@@ -151,6 +151,17 @@ KvCache::KvCache(const KvConfig& config, CpuRunner run_cpu)
   if (window_ < 2 * N_SPEC_DRAFT) throw std::invalid_argument("kv window too small: " + std::to_string(window_));
   if (max_pos_ < window_) window_ = max_pos_;
   ring_size_ = std::min(max_pos_, window_ + N_SPEC_DRAFT);
+  if (config.sparse_budget < 0 || (config.sparse_budget > 0 && config.sparse_budget < 2 * KV_PAGE))
+    throw std::invalid_argument("kv sparse budget must be 0 or at least " + std::to_string(2 * KV_PAGE));
+  if (config.sparse_budget > 0) {
+    budget_pages_ = config.sparse_budget / KV_PAGE;
+    page_stride_ = (max_pos_ + KV_PAGE - 1) / KV_PAGE;
+    pages_.resize((size_t)KV_LAYERS * page_stride_);
+    summarized_.assign(KV_LAYERS, 0);
+    bounds_.resize((size_t)N_SPEC_DRAFT * ATTN_KV_HEADS * page_stride_);
+    sel_.resize(bounds_.size());
+    sel_count_.resize(N_SPEC_DRAFT * ATTN_KV_HEADS);
+  }
 
   KV_CUDA_CHECK(cudaMalloc(&ring_, (size_t)KV_LAYERS * ring_size_ * sizeof(KvPos)));
   KV_CUDA_CHECK(cudaMalloc(&d_part_, (size_t)N_SPEC_DRAFT * KV_PART_SLOTS * kPartFloats * sizeof(float)));
@@ -180,6 +191,7 @@ size_t KvCache::host_bytes() const {
 void KvCache::write_through(cudaStream_t stream, int layer, int pos0, int n) {
   if (n > ring_size_ || pos0 < 0 || pos0 + n > max_pos_) throw std::invalid_argument("write_through: range outside the ring or store");
   KvPos* store = host_ + (size_t)layer * max_pos_;
+  if (!summarized_.empty()) summarized_[layer] = std::min(summarized_[layer], pos0 / KV_PAGE);
   while (n > 0) {
     const int slot_idx = pos0 % ring_size_;
     const int run = std::min(n, ring_size_ - slot_idx);  // contiguous until the ring wraps
@@ -222,7 +234,10 @@ void KvCache::attend(cudaStream_t stream, int layer, int n, const int pos[], flo
     job.out = h_part_;
     job.ntok = n;
     job.cold_len = cold;
-    run_cpu_(job);
+    if (budget_pages_ > 0 && cold / KV_PAGE > budget_pages_)
+      attend_cold_sparse(job, layer);
+    else
+      run_cpu_(job);
     for (int t = 0; t < n; ++t) {
       KV_CUDA_CHECK(cudaMemcpyAsync(d_part_ + ((size_t)t * KV_PART_SLOTS + KV_MAX_HOT_SPLITS) * kPartFloats,
                                     h_part_ + (size_t)t * KV_CPU_PARTS * kPartFloats, (size_t)KV_CPU_PARTS * kPartFloats * sizeof(float),
@@ -233,6 +248,29 @@ void KvCache::attend(cudaStream_t stream, int layer, int n, const int pos[], flo
   for (int t = 0; t < n; ++t) {
     cuda_kv_attn_merge_kernel<<<ATTN_Q_HEADS, ATTN_HEAD_DIM, 0, stream>>>(d_part_ + (size_t)t * KV_PART_SLOTS * kPartFloats, n_hot[t],
                                                                           cold > 0 ? 1 : 0, d_qz[t], d_out[t]);
+  }
+}
+
+void KvCache::attend_cold_sparse(CpuAttnJob job, int layer) {
+  const int full_pages = job.cold_len / KV_PAGE;
+  job.pages = pages_.data() + (size_t)layer * page_stride_;
+  job.page_stride = page_stride_;
+  job.budget_pages = budget_pages_;
+  job.bounds = bounds_.data();
+  job.sel = sel_.data();
+  job.sel_count = sel_count_.data();
+  if (summarized_[layer] < full_pages) {
+    job.phase = ColdPhase::Summarize;
+    job.page_lo = summarized_[layer];
+    job.page_hi = full_pages;
+    run_cpu_(job);
+    summarized_[layer] = full_pages;
+  }
+  job.page_lo = 1;  // page 0 is always attended
+  job.page_hi = full_pages;
+  for (ColdPhase phase : {ColdPhase::Bound, ColdPhase::Select, ColdPhase::Sparse}) {
+    job.phase = phase;
+    run_cpu_(job);
   }
 }
 
