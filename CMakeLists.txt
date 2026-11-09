@@ -36,8 +36,6 @@ target_link_libraries(qwen38_arch_flags INTERFACE Threads::Threads)
 target_include_directories(qwen38_arch_flags INTERFACE ${CMAKE_SOURCE_DIR})
 
 # --- milestones 1-4 (pre-existing CPU/GPU offload benchmarks, kept as-is) ---
-add_executable(zen4_bench tools/zen4_sparse_ffn_bench.cpp)
-target_link_libraries(zen4_bench PRIVATE qwen38_arch_flags OpenMP::OpenMP_CXX)
 
 add_executable(milestone3_bench tools/milestone3_hybrid_bench.cu)
 target_link_libraries(milestone3_bench PRIVATE qwen38_arch_flags)
@@ -150,6 +148,8 @@ add_executable(qwen38_full_bench tools/qwen38_full_64layer_bench.cpp)
 target_link_libraries(qwen38_full_bench PRIVATE qwen38_engine qwen38_tokenizer)
 
 qwen38_add_test(test_cold_ffn_kernel qwen38_engine)
+add_executable(cold_ffn_bench tools/cold_ffn_bench.cpp)
+target_link_libraries(cold_ffn_bench PRIVATE qwen38_engine)
 qwen38_add_test(test_engine_continuation qwen38_engine qwen38_tokenizer)
 qwen38_add_test(test_engine_kv_tiering qwen38_engine qwen38_tokenizer)
 qwen38_add_test(test_engine_no_mtp qwen38_engine qwen38_tokenizer)

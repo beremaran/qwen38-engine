@@ -1,10 +1,24 @@
-// CPU test. Compares the AVX-512 cold FFN passes (zen4_cold_ffn_up on a prefix,
-// then zen4_cold_ffn_down for the rest) against a scalar dequantize-then-multiply reference on random
-// Q5_K packets, for every way a token can enter them: gate zero, product under the
-// 1e-4 filter, large scales, and live-neuron counts that do and do not fill a tile.
+// CPU test of the cold FFN, against a scalar dequantize-then-multiply reference on
+// random Q5_K packets.
+//
+// Kernel cases call zen4_cold_ffn_up on a prefix and zen4_cold_ffn_down for the rest,
+// for every way a token can enter them: gate zero, product under the 1e-4 filter,
+// large scales, extreme or all-zero activations, live-neuron counts that do and do not
+// fill a tile, and every split point of the up pass (none, part, all).
+//
+// Worker cases run the 8 pinned zen4_full_engine_worker threads over the full
+// D_FFN_CPU_SLICE as the engine drives them: gates land in the DMA buffer after the
+// start signal (stale gates there are NaN), gate_ready comes before, right after, or
+// long after the start, and consecutive steps switch layer and activations.
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <random>
+#include <thread>
 #include <vector>
 
 #include "include/qwen38_common.hpp"
@@ -15,7 +29,8 @@ using namespace qwen38;
 
 namespace {
 
-constexpr int kNeurons = 97;  // more than one tile, not a multiple of any tile size
+constexpr int NT = N_SPEC_DRAFT;
+using XBatch = block_q8_K[NT][BLOCKS_PER_COL];
 
 uint16_t to_half(float f) {
   return _cvtss_sh(f, 0);
@@ -50,10 +65,25 @@ void random_block(std::mt19937& rng, block_q5_K& blk, float scale) {
   for (auto& b : blk.qs) b = uint8_t(rng());
 }
 
-void random_x(std::mt19937& rng, block_q8_K* x) {
+void random_packets(std::mt19937& rng, NeuronPacket_Q5K* p, size_t n, float scale) {
+  for (size_t j = 0; j < n; ++j) {
+    for (auto& b : p[j].w_up_row) random_block(rng, b, scale);
+    for (auto& b : p[j].w_down_col) random_block(rng, b, scale);
+  }
+}
+
+enum class XKind { Random, Extremes, ZeroBlocks, AllZero };
+
+// Extremes: every q is +-127, so bsums reach +-2032. ZeroBlocks: every third block is
+// d = 0 with zero q, the rest use per-block d. AllZero: the token contributes nothing.
+void make_x(std::mt19937& rng, block_q8_K* x, XKind kind) {
   for (int b = 0; b < BLOCKS_PER_COL; ++b) {
-    x[b].d = 0.01f;
-    for (auto& q : x[b].qs) q = int8_t(int(rng() % 255) - 127);
+    const bool zero = kind == XKind::AllZero || (kind == XKind::ZeroBlocks && b % 3 == 0);
+    x[b].d = zero ? 0.0f : kind == XKind::ZeroBlocks ? 0.002f * float(1 + b % 7) : 0.01f;
+    for (auto& q : x[b].qs) {
+      const int r = kind == XKind::Extremes ? ((rng() & 1) ? 127 : -127) : int(rng() % 255) - 127;
+      q = int8_t(zero ? 0 : r);
+    }
     for (int g = 0; g < QK_K / 16; ++g) {
       int s = 0;
       for (int i = 0; i < 16; ++i) s += x[b].qs[g * 16 + i];
@@ -62,81 +92,208 @@ void random_x(std::mt19937& rng, block_q8_K* x) {
   }
 }
 
+// want[t][i] = sum over j of m * down_j[i], m = gate[t][j] * (up_j . x[t]), skipping |m| < 1e-4.
+template <typename Gate>
+std::vector<double> reference(const NeuronPacket_Q5K* p, int count, const XBatch& x, Gate gate) {
+  std::vector<double> want(size_t(NT) * D_MODEL, 0.0);
+  std::vector<float> xs(size_t(NT) * D_MODEL), w(D_MODEL), down(D_MODEL);
+  for (int t = 0; t < NT; ++t)
+    for (int b = 0; b < BLOCKS_PER_COL; ++b)
+      for (int i = 0; i < QK_K; ++i) xs[size_t(t) * D_MODEL + b * QK_K + i] = x[t][b].d * x[t][b].qs[i];
+  for (int j = 0; j < count; ++j) {
+    for (int b = 0; b < BLOCKS_PER_COL; ++b) dequantize(p[j].w_up_row[b], &w[b * QK_K]);
+    bool have_down = false;
+    for (int t = 0; t < NT; ++t) {
+      const float g = gate(t, j);
+      if (g == 0.0f) continue;
+      double up = 0;
+      for (int i = 0; i < D_MODEL; ++i) up += double(w[i]) * xs[size_t(t) * D_MODEL + i];
+      const double m = g * up;
+      if (std::fabs(m) < 1e-4) continue;
+      if (!have_down) {
+        for (int b = 0; b < BLOCKS_PER_COL; ++b) dequantize(p[j].w_down_col[b], &down[b * QK_K]);
+        have_down = true;
+      }
+      for (int i = 0; i < D_MODEL; ++i) want[size_t(t) * D_MODEL + i] += m * down[i];
+    }
+  }
+  return want;
+}
+
+// Each token is checked on its own scale, so a quiet token is not hidden behind a loud one.
+void compare(const char* name, const std::vector<double>& want, const float (*got)[D_MODEL]) {
+  for (int t = 0; t < NT; ++t) {
+    double max_abs = 0, max_err = 0;
+    for (int i = 0; i < D_MODEL; ++i) {
+      const double w = want[size_t(t) * D_MODEL + i];
+      max_abs = std::max(max_abs, std::fabs(w));
+      max_err = std::max(max_err, std::fabs(double(got[t][i]) - w));
+    }
+    CHECK_MSG(std::isfinite(max_err) && max_err <= 1e-4 * std::max(max_abs, 1.0),
+              name << " token " << t << ": max error " << max_err << " against max magnitude " << max_abs);
+  }
+}
+
+// ---- kernel cases ---------------------------------------------------------------
+
+constexpr int kNeurons = 97;  // more than one tile, not a multiple of any tile size
+
 struct Case {
   const char* name;
   int count;  // neurons in the slice
   float scale;
-  // gate for (token, neuron)
   float (*gate)(int t, int j);
+  XKind x_kind[NT];
 };
 
-void run_case(const Case& c, std::vector<NeuronPacket_Q5K>& packets, const block_q8_K (&x)[N_SPEC_DRAFT][BLOCKS_PER_COL],
-              std::mt19937& rng) {
-  for (auto& p : packets) {
-    for (auto& b : p.w_up_row) random_block(rng, b, c.scale);
-    for (auto& b : p.w_down_col) random_block(rng, b, c.scale);
-  }
-  static float gates[N_SPEC_DRAFT][kNeurons];
-  for (int t = 0; t < N_SPEC_DRAFT; ++t)
+void run_case(const Case& c, std::vector<NeuronPacket_Q5K>& packets, std::mt19937& rng) {
+  random_packets(rng, packets.data(), packets.size(), c.scale);
+  alignas(64) static XBatch x;
+  for (int t = 0; t < NT; ++t) make_x(rng, x[t], c.x_kind[t]);
+  static float gates[NT][kNeurons];
+  for (int t = 0; t < NT; ++t)
     for (int j = 0; j < kNeurons; ++j) gates[t][j] = c.gate(t, j);
+  const std::vector<double> want = reference(packets.data(), c.count, x, [](int t, int j) { return gates[t][j]; });
 
-  std::vector<double> want(size_t(N_SPEC_DRAFT) * D_MODEL, 0.0);
-  std::vector<float> w(D_MODEL), xs(D_MODEL);
-  for (int j = 0; j < c.count; ++j) {
-    for (int b = 0; b < BLOCKS_PER_COL; ++b) dequantize(packets[j].w_up_row[b], &w[b * QK_K]);
-    for (int t = 0; t < N_SPEC_DRAFT; ++t) {
-      if (gates[t][j] == 0.0f) continue;
-      double up = 0;
-      for (int i = 0; i < D_MODEL; ++i)
-        up += double(w[i]) * x[t][i / QK_K].d * x[t][i / QK_K].qs[i % QK_K];  // NOLINT(bugprone-integer-division)
-      const double m = gates[t][j] * up;
-      if (std::fabs(m) < 1e-4) continue;
-      std::vector<float> down(D_MODEL);
-      for (int b = 0; b < BLOCKS_PER_COL; ++b) dequantize(packets[j].w_down_col[b], &down[b * QK_K]);
-      for (int i = 0; i < D_MODEL; ++i) want[size_t(t) * D_MODEL + i] += m * down[i];
-    }
+  const float* gate[NT];
+  for (int t = 0; t < NT; ++t) gate[t] = gates[t];
+  // The worker runs up ahead for none, some, or all neurons before the gate arrives.
+  for (const int n_up : {0, c.count / 3, c.count}) {
+    alignas(64) static float got[NT][D_MODEL];
+    for (auto& row : got)
+      for (float& v : row) v = NAN;  // the kernel must overwrite, not accumulate into, its output
+    static float up[kNeurons][NT];
+    for (auto& row : up)
+      for (float& v : row) v = NAN;  // entries at or past n_up must be computed, not read
+    zen4_cold_ffn_up(packets.data(), n_up, x, up);
+    zen4_cold_ffn_down(packets.data(), c.count, x, up, n_up, gate, got);
+    char name[160];
+    std::snprintf(name, sizeof(name), "%s (up ahead %d of %d)", c.name, n_up, c.count);
+    compare(name, want, got);
   }
+}
 
-  alignas(64) static float got[N_SPEC_DRAFT][D_MODEL];
-  for (auto& row : got)
-    for (float& v : row) v = NAN;  // the kernel must overwrite, not accumulate into, its output
-  static float up[kNeurons][N_SPEC_DRAFT];
-  const float* gate[N_SPEC_DRAFT];
-  for (int t = 0; t < N_SPEC_DRAFT; ++t) gate[t] = gates[t];
-  // Precompute up for a prefix, as the worker does while it waits for the gate.
-  const int n_up = c.count / 3;
-  zen4_cold_ffn_up(packets.data(), n_up, x, up);
-  zen4_cold_ffn_down(packets.data(), c.count, x, up, n_up, gate, got);
+void kernel_cases() {
+  std::mt19937 rng(7);
+  std::vector<NeuronPacket_Q5K> packets(kNeurons);
+  constexpr XKind R = XKind::Random;
+  const Case cases[] = {
+      {"all tokens, all neurons", kNeurons, 1.0f, [](int t, int j) { return 0.3f + 0.01f * float(t + j % 7); }, {R, R, R, R}},
+      {"empty slice", 0, 1.0f, [](int, int) { return 1.0f; }, {R, R, R, R}},
+      {"single neuron", 1, 1.0f, [](int t, int) { return t == 1 ? -2.0f : 0.5f; }, {R, R, R, R}},
+      {"exactly one tile", 16, 1.0f, [](int t, int j) { return 0.1f * float(t - 1) + 0.01f * float(j); }, {R, R, R, R}},
+      {"every other neuron gated off, token 0 off",
+       kNeurons,
+       1.0f,
+       [](int t, int j) { return t == 0 || j % 2 == 0 ? 0.0f : 0.7f; },
+       {R, R, R, R}},
+      {"mixed zero gates per neuron", kNeurons, 1.0f, [](int t, int j) { return (j + t) % 3 == 0 ? 0.0f : -0.4f; }, {R, R, R, R}},
+      {"products under the filter", kNeurons, 1.0f, [](int t, int j) { return j % 2 ? 1e-12f : 0.2f * float(t + 1); }, {R, R, R, R}},
+      {"every token gated off", kNeurons, 1.0f, [](int, int) { return 0.0f; }, {R, R, R, R}},
+      {"large fp16 scales", kNeurons, 400.0f, [](int t, int) { return 0.05f * float(t + 1); }, {R, R, R, R}},
+      {"saturated, zero-block and all-zero activations",
+       kNeurons,
+       1.0f,
+       [](int t, int j) { return 0.2f - 0.05f * float(t + j % 5); },
+       {XKind::Extremes, XKind::ZeroBlocks, XKind::AllZero, R}},
+  };
+  for (const Case& c : cases) run_case(c, packets, rng);
+}
 
-  double max_abs = 0, max_err = 0;
-  for (int t = 0; t < N_SPEC_DRAFT; ++t)
+// ---- worker cases ---------------------------------------------------------------
+
+constexpr int kWorkers = 8;
+constexpr int kLayers = 2;
+
+struct WorkerRig {
+  std::unique_ptr<NeuronPacket_Q5K[]> neurons{new NeuronPacket_Q5K[size_t(kLayers) * D_FFN_CPU_SLICE]};
+  CpuSpinControl* ctrl = new CpuSpinControl();
+  PinnedDmaData* dma = static_cast<PinnedDmaData*>(std::aligned_alloc(4096, sizeof(PinnedDmaData)));
+  std::vector<std::thread> threads;
+  int step = 0;
+
+  WorkerRig() {
+    std::memset(dma, 0, sizeof(PinnedDmaData));
+    for (int c = 0; c < kWorkers; ++c) threads.emplace_back(zen4_full_engine_worker, c, ctrl, dma, neurons.get());
+  }
+  ~WorkerRig() {
+    ctrl->shutdown_flag.store(1);
+    for (auto& t : threads) t.join();
+    std::free(dma);
+    delete ctrl;
+  }
+  WorkerRig(const WorkerRig&) = delete;
+  WorkerRig& operator=(const WorkerRig&) = delete;
+};
+
+enum class GateTiming { BeforeStart, RightAfterStart, LongAfterStart };
+
+// Runs one FFN step the way Engine::Impl drives it and returns the summed partials.
+void run_step(WorkerRig& rig, int layer, const XBatch& x, const float (*gates)[D_FFN_CPU_SLICE], GateTiming timing, float (*y)[D_MODEL]) {
+  const int s = rig.step++;
+  std::memcpy(rig.dma->x_q8, x, sizeof(XBatch));
+  for (auto& row : rig.dma->gate_vals)
+    for (float& v : row) v = NAN;  // a worker that reads gates before gate_ready poisons y
+  auto publish_gates = [&] {
+    std::memcpy(rig.dma->gate_vals, gates, sizeof(rig.dma->gate_vals));
+    rig.ctrl->gate_ready.store(s, std::memory_order_release);
+  };
+  rig.ctrl->job = CpuJob::Ffn;
+  rig.ctrl->ffn_layer = layer;
+  rig.ctrl->cpu_done_count.store(0, std::memory_order_relaxed);
+  if (timing == GateTiming::BeforeStart) publish_gates();
+  rig.ctrl->cpu_start_layer.store(s, std::memory_order_release);
+  if (timing == GateTiming::LongAfterStart) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  if (timing != GateTiming::BeforeStart) publish_gates();
+  while (rig.ctrl->cpu_done_count.load(std::memory_order_acquire) < kWorkers) _mm_pause();
+  for (int t = 0; t < NT; ++t)
     for (int i = 0; i < D_MODEL; ++i) {
-      max_abs = std::max(max_abs, std::fabs(want[size_t(t) * D_MODEL + i]));
-      max_err = std::max(max_err, std::fabs(double(got[t][i]) - want[size_t(t) * D_MODEL + i]));
+      float sum = 0;
+      for (int c = 0; c < kWorkers; ++c) sum += rig.dma->y_cpu_partials[c][t][i];
+      y[t][i] = sum;
     }
-  CHECK_MSG(std::isfinite(max_err) && max_err <= 1e-4 * std::max(max_abs, 1.0),
-            c.name << ": max error " << max_err << " against max magnitude " << max_abs);
+}
+
+void worker_cases() {
+  std::mt19937 rng(11);
+  WorkerRig rig;
+  random_packets(rng, rig.neurons.get(), size_t(kLayers) * D_FFN_CPU_SLICE, 1.0f);
+
+  static float gates[NT][D_FFN_CPU_SLICE];
+  for (int t = 0; t < NT; ++t)
+    for (int j = 0; j < D_FFN_CPU_SLICE; ++j) {
+      // Zero, filtered and live gates in every worker's slice, and a fully gated-off token 3.
+      const int r = int(rng() % 8);
+      gates[t][j] = t == 3 || r == 0 ? 0.0f : r == 1 ? 1e-12f : 0.02f * float(r - 4);
+    }
+
+  struct Step {
+    const char* name;
+    int layer;
+    GateTiming timing;
+    unsigned x_seed;
+  };
+  const Step steps[] = {
+      {"workers: gate before start, layer 1", 1, GateTiming::BeforeStart, 1},
+      {"workers: gate right after start, layer 0", 0, GateTiming::RightAfterStart, 2},
+      {"workers: gate 20 ms after start, layer 1", 1, GateTiming::LongAfterStart, 3},
+      {"workers: same layer, new activations", 1, GateTiming::RightAfterStart, 4},
+  };
+  for (const Step& st : steps) {
+    alignas(64) static XBatch x;
+    std::mt19937 xr(st.x_seed);
+    for (int t = 0; t < NT; ++t) make_x(xr, x[t], t == 1 ? XKind::Extremes : XKind::Random);
+    alignas(64) static float y[NT][D_MODEL];
+    run_step(rig, st.layer, x, gates, st.timing, y);
+    const NeuronPacket_Q5K* layer = rig.neurons.get() + size_t(st.layer) * D_FFN_CPU_SLICE;
+    compare(st.name, reference(layer, D_FFN_CPU_SLICE, x, [](int t, int j) { return gates[t][j]; }), y);
+  }
 }
 
 }  // namespace
 
 int main() {
-  std::mt19937 rng(7);
-  std::vector<NeuronPacket_Q5K> packets(kNeurons);
-  alignas(64) static block_q8_K x[N_SPEC_DRAFT][BLOCKS_PER_COL];
-  for (auto& t : x) random_x(rng, t);
-
-  const Case cases[] = {
-      {"all tokens, all neurons", kNeurons, 1.0f, [](int t, int j) { return 0.3f + 0.01f * float(t + j % 7); }},
-      {"empty slice", 0, 1.0f, [](int, int) { return 1.0f; }},
-      {"single neuron", 1, 1.0f, [](int t, int) { return t == 1 ? -2.0f : 0.5f; }},
-      {"exactly one tile", 16, 1.0f, [](int t, int j) { return 0.1f * float(t - 1) + 0.01f * float(j); }},
-      {"every other neuron gated off, token 0 off", kNeurons, 1.0f, [](int t, int j) { return t == 0 || j % 2 == 0 ? 0.0f : 0.7f; }},
-      {"mixed zero gates per neuron", kNeurons, 1.0f, [](int t, int j) { return (j + t) % 3 == 0 ? 0.0f : -0.4f; }},
-      {"products under the filter", kNeurons, 1.0f, [](int t, int j) { return j % 2 ? 1e-12f : 0.2f * float(t + 1); }},
-      {"every token gated off", kNeurons, 1.0f, [](int, int) { return 0.0f; }},
-      {"large fp16 scales", kNeurons, 400.0f, [](int t, int) { return 0.05f * float(t + 1); }},
-  };
-  for (const Case& c : cases) run_case(c, packets, x, rng);
+  kernel_cases();
+  worker_cases();
   return qwen38_test::finish();
 }

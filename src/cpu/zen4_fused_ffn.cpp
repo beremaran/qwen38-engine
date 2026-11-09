@@ -25,8 +25,13 @@ static void prepare_input(const block_q8_K x_q8[N_SPEC_DRAFT][BLOCKS_PER_COL], C
   }
 }
 
-// Writes up[t] = w_up . x[t] for every token.
-static inline void avx512_up_q5_K_5120(const NeuronPacket_Q5K& pkt, const ColdFfnInput& in, float up[N_SPEC_DRAFT]) {
+// Neurons ahead whose up row the up pass prefetches. The rows are 3520 bytes with a
+// 3520-byte gap (the down column), which the hardware prefetcher does not follow well.
+constexpr int kUpPrefetchAhead = 2;
+
+// Writes up[t] = w_up . x[t] for every token, and prefetches `ahead`'s up row (may be null).
+static inline void avx512_up_q5_K_5120(const NeuronPacket_Q5K& pkt, const NeuronPacket_Q5K* ahead, const ColdFfnInput& in,
+                                       float up[N_SPEC_DRAFT]) {
   __m512 acc[N_SPEC_DRAFT];
   __m256 min_acc[N_SPEC_DRAFT];
   for (int t = 0; t < N_SPEC_DRAFT; ++t) {
@@ -39,6 +44,13 @@ static inline void avx512_up_q5_K_5120(const NeuronPacket_Q5K& pkt, const ColdFf
 
   for (int b = 0; b < BLOCKS_PER_COL; ++b) {
     const block_q5_K& blk = pkt.w_up_row[b];
+    if (ahead) {
+      const char* next = (const char*)&ahead->w_up_row[b];
+      _mm_prefetch(next, _MM_HINT_T0);
+      _mm_prefetch(next + 64, _MM_HINT_T0);
+      _mm_prefetch(next + 128, _MM_HINT_T0);
+      _mm_prefetch(next + sizeof(block_q5_K) - 1, _MM_HINT_T0);
+    }
     const float d_w = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(blk.d)));
     const float min_w = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(blk.dmin)));
     const uint8_t* ql = blk.qs;
@@ -157,11 +169,15 @@ static inline void avx512_down_tile_q5_K_5120(const NeuronPacket_Q5K* __restrict
   }
 }
 
+static const NeuronPacket_Q5K* up_ahead(const NeuronPacket_Q5K* packets, int j, int count) {
+  return j + kUpPrefetchAhead < count ? &packets[j + kUpPrefetchAhead] : nullptr;
+}
+
 void zen4_cold_ffn_up(const NeuronPacket_Q5K* __restrict__ packets, int count, const block_q8_K x_q8[N_SPEC_DRAFT][BLOCKS_PER_COL],
                       float (*up)[N_SPEC_DRAFT]) {
   ColdFfnInput in;
   prepare_input(x_q8, in);
-  for (int j = 0; j < count; ++j) avx512_up_q5_K_5120(packets[j], in, up[j]);
+  for (int j = 0; j < count; ++j) avx512_up_q5_K_5120(packets[j], up_ahead(packets, j, count), in, up[j]);
 }
 
 void zen4_cold_ffn_down(const NeuronPacket_Q5K* __restrict__ packets, int count, const block_q8_K x_q8[N_SPEC_DRAFT][BLOCKS_PER_COL],
@@ -175,7 +191,7 @@ void zen4_cold_ffn_down(const NeuronPacket_Q5K* __restrict__ packets, int count,
   float m[kDownTile][N_SPEC_DRAFT];
   int n_live = 0;
   for (int j = 0; j < count; ++j) {
-    if (j >= n_up) avx512_up_q5_K_5120(packets[j], in, up[j]);
+    if (j >= n_up) avx512_up_q5_K_5120(packets[j], up_ahead(packets, j, count), in, up[j]);
     // Products under 1e-4 are dropped; a neuron with none left needs no down column.
     bool any = false;
     for (int t = 0; t < N_SPEC_DRAFT; ++t) {
