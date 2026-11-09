@@ -9,7 +9,7 @@ make model repack server
 ./bin/Q5_K/qwen38_server --port 8338
 ```
 
-`make model` downloads the BF16 weights to `model/`. `make repack` quantizes them to `repacked/<quant>/`. `make` builds everything, `make test` builds and runs the tests, and `make run ARGS="--kv-window 16384"` builds and starts the server.
+`make model` downloads the BF16 weights to `model/`. `make repack` quantizes them to `repacked/<quant>/`. `make` builds everything, `make test` builds and runs the tests, and `make run ARGS="--kv-sparse-budget 0"` builds and starts the server.
 
 Start it from the repository root. It reads `./model/tokenizer.json` and `./repacked/<quant>/*`.
 
@@ -37,9 +37,9 @@ Stop other programs that hold more than 2.5 GiB of VRAM first.
 | `--model-name` | `qwen3.8-27b` | Name returned by `/v1/models`. |
 | `--reasoning` | `xhigh` | Reasoning level when a request does not set one: `off`, `low`, `medium`, `xhigh`. |
 | `--max-context` | `262144` | Positions the KV cache holds. Each costs 36 KiB of pinned host RAM (17 attention layers). The full window needs 9 GiB. |
-| `--kv-window` | `8192` | Newest positions kept in VRAM (about 36 KiB each). Older ones are attended on the CPU. A larger window is faster at long context and leaves less VRAM free. |
-| `--kv-sparse-budget` | `0` | Cold positions attended per token and KV head. `0` attends every cold position (exact). Otherwise the CPU attends page 0, the newest partial page and the pages of 16 positions with the highest score bound (Quest-style), up to this many positions. See [Sparse cold attention](#sparse-cold-attention). |
-| `--prefill-batch` | `512` | Prompt tokens per prefill pass, at most the KV window. |
+| `--kv-window` | `65536` | Newest positions kept in VRAM (about 36 KiB each). Older ones are attended on the CPU. A larger window is faster at long context and leaves less VRAM free. |
+| `--kv-sparse-budget` | `2048` | Cold positions attended per token and KV head. `0` attends every cold position (exact). Otherwise the CPU attends page 0, the newest partial page and the pages of 16 positions with the highest score bound (Quest-style), up to this many positions. See [Sparse cold attention](#sparse-cold-attention). |
+| `--prefill-batch` | `2048` | Prompt tokens per prefill pass, at most the KV window. |
 | `--repacked`, `--model-dir` | `repacked/<quant>`, `model` | Weight and tokenizer directories. |
 
 ## Endpoints
@@ -141,7 +141,7 @@ Quantized KV and fp16 activations change results a little. A near-tie token can 
 
 ## Long context
 
-Measured on 2026-11-09 with the defaults (`--kv-window 8192`, dense FFN). The prompt had 261,976 tokens. A codename sat at position 0 and a question about it sat at the end.
+Measured on 2026-11-09 with `--kv-window 8192`, exact attention and a dense FFN. The prompt had 261,976 tokens. A codename sat at position 0 and a question about it sat at the end.
 
 | Measure | Result |
 |---|---|
