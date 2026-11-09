@@ -206,6 +206,8 @@ struct alignas(4096) CpuSpinControl {
     std::atomic<int32_t> cpu_start_layer{-1};
     std::atomic<int32_t> cpu_done_count{0};
     std::atomic<int32_t> shutdown_flag{0};
+    // Reaches an FFN step's cpu_start_layer value once dma->gate_vals holds that layer's gates.
+    std::atomic<int32_t> gate_ready{-1};
     // Written by the driver before the release-store on cpu_start_layer.
     CpuJob     job = CpuJob::Ffn;
     int32_t    ffn_layer = 0;
@@ -223,24 +225,34 @@ struct alignas(4096) PinnedDmaData {
     alignas(64) float      y_cpu_partials[8][N_SPEC_DRAFT][D_MODEL];
 };
 
-// N_SPEC_DRAFT-wide variant: reads each active neuron's Q5_K row from DDR5
-// once and dots it against all N_SPEC_DRAFT candidates' activations, the
-// actual throughput mechanism behind MTP speculative decoding. Ported from
-// the proven (synthetic-data) milestone4_pathA_bench.cu benchmark kernel
-// avx512_fused_4tok_neuron_q5_K_5120.
-void zen4_compute_cpu_ffn_slice_batch(
+// Cold FFN slice in two passes, so up products can run ahead while the GPU still
+// computes the gate. Each neuron's Q5_K up row and down column are read once
+// for all N_SPEC_DRAFT tokens.
+// up[j][t] = w_up(packets[j]) . x[t], for j < count.
+void zen4_cold_ffn_up(
     const NeuronPacket_Q5K* __restrict__ packets,
+    int count,
     const block_q8_K x_q8[N_SPEC_DRAFT][BLOCKS_PER_COL],
-    const float gate_vals[N_SPEC_DRAFT][D_FFN_CPU_SLICE],
-    const int* __restrict__ active_list,
-    int n_active,
-    float y_l1_out[N_SPEC_DRAFT][D_MODEL]
+    float (*up)[N_SPEC_DRAFT]
+);
+// y[t] = sum over j < count of gate[t][j] * up[j][t] * w_down(packets[j]). up[j] is
+// read for j < n_up and computed (and stored) for the rest, tile by tile with the
+// down reads, so each packet is still in cache for its down column. Products under
+// 1e-4 are skipped, so a gated-off neuron (gate 0) costs no down read.
+void zen4_cold_ffn_down(
+    const NeuronPacket_Q5K* __restrict__ packets,
+    int count,
+    const block_q8_K x_q8[N_SPEC_DRAFT][BLOCKS_PER_COL],
+    float (*up)[N_SPEC_DRAFT],
+    int n_up,
+    const float* const gate[N_SPEC_DRAFT],
+    float y[N_SPEC_DRAFT][D_MODEL]
 );
 
 // Defined in src/cpu/zen4_threadpool.cpp. One persistent worker per core: spins on
-// ctrl->cpu_start_layer, extracts this core's active-neuron slice from the DMA
-// bitmask, and calls zen4_compute_cpu_ffn_slice_batch (or, for a ColdAttention job,
-// cpu_attention_cold) for each step until shutdown_flag. The number of dispatches
+// ctrl->cpu_start_layer, runs zen4_cold_ffn_up on its neuron slice until
+// ctrl->gate_ready reaches the same step, then runs zen4_cold_ffn_down (or, for a
+// ColdAttention job, cpu_attention_cold) for each step until shutdown_flag. The number of dispatches
 // is runtime-dependent (it depends on speculative accept/reject outcomes), so
 // there's no fixed step bound any more: the worker loops until shutdown_flag.
 void zen4_full_engine_worker(

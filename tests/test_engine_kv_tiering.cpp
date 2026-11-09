@@ -16,13 +16,17 @@ using namespace qwen38;
 
 namespace {
 
+// More than 50 tokens, so window 50 also splits the context between the tiers. Streaming
+// cold positions in chunks changes the fp16 accumulation order against the ring path, which
+// moves logits by up to about 0.2 between windows. With this prompt every compared token
+// (and every MTP draft) wins by at least 0.7, so only a real tier or ordering bug can change
+// the output. The earlier prose prompt had a tie under 0.08 at the continuation and flipped
+// whenever kernel summation order changed.
 constexpr const char* kText =
-    "The history of the Roman Empire spans many centuries. It began when Augustus became the first emperor, "
-    "and it ended in the west when the last emperor was deposed. Summarize the main causes of the decline in one sentence:";
+    "import math\n\n\ndef is_perfect_square(value):\n    \"\"\"Return True when value is the square of an integer.\"\"\"\n"
+    "    if value < 0:\n        return False\n    root = math.isqrt(value)\n    return root * root == value\n\n\n"
+    "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n    if n < 2:\n";
 
-// Streaming cold positions in chunks changes the fp16 accumulation order against the ring path.
-// Past about five tokens a logit near-tie (gap 0.02) can flip, so the test compares only the
-// tokens before it. A real tier or ordering bug shows up at token 3 or earlier.
 constexpr int kFirst = 5;
 constexpr int kSecond = 8;
 

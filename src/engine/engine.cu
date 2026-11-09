@@ -189,6 +189,7 @@ struct Engine::Impl {
   PinnedDmaData* dma = nullptr;
   std::vector<std::thread> workers;
   cudaStream_t stream_main = nullptr;
+  cudaEvent_t ev_x_on_host = nullptr, ev_gate_on_host = nullptr;
   int global_step = 0;
 
   std::vector<float> h_x_stage = std::vector<float>(D_MODEL);
@@ -369,6 +370,8 @@ void Engine::Impl::allocate_state() {
   CUDA_CHECK(cudaMalloc(&d_topk_ids, SamplingParams::kMaxTopK * sizeof(int)));
   CUDA_CHECK(cudaMalloc(&d_penalty_ids, (size_t)VOCAB_SIZE * sizeof(int)));
   CUDA_CHECK(cudaStreamCreate(&stream_main));
+  CUDA_CHECK(cudaEventCreateWithFlags(&ev_x_on_host, cudaEventDisableTiming));
+  CUDA_CHECK(cudaEventCreateWithFlags(&ev_gate_on_host, cudaEventDisableTiming));
 }
 
 void Engine::Impl::run_cpu_attention(const CpuAttnJob& job) {
@@ -500,20 +503,25 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
       cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream_main>>>(d_x_spec[t], post_norm_w, d_x_norm, d_x_q8_spec[t]);
     }
 
-    launch_ffn_gate_batch3_kernel(stream_main, w_ffn->w_gate_cpu, d_x_q8_spec[0], d_x_q8_spec[1], d_x_q8_spec[2], d_gate_vals_3x,
-                                  d_active_bitmask, options.gate_factor);
-
+    // The CPU starts its up pass as soon as x is on the host; the gate follows while it runs.
     for (int t = 0; t < N_SPEC_DRAFT; ++t) {
       CUDA_CHECK(cudaMemcpyAsync(dma->x_q8[t], d_x_q8_spec[t], sizeof(dma->x_q8[t]), cudaMemcpyDeviceToHost, stream_main));
     }
+    CUDA_CHECK(cudaEventRecord(ev_x_on_host, stream_main));
+    launch_ffn_gate_batch3_kernel(stream_main, w_ffn->w_gate_cpu, d_x_q8_spec[0], d_x_q8_spec[1], d_x_q8_spec[2], d_gate_vals_3x,
+                                  d_active_bitmask, options.gate_factor);
     CUDA_CHECK(cudaMemcpyAsync(dma->active_bitmask, d_active_bitmask, sizeof(dma->active_bitmask), cudaMemcpyDeviceToHost, stream_main));
     CUDA_CHECK(cudaMemcpyAsync(dma->gate_vals, d_gate_vals_3x, sizeof(dma->gate_vals), cudaMemcpyDeviceToHost, stream_main));
-    CUDA_CHECK(cudaStreamSynchronize(stream_main));
+    CUDA_CHECK(cudaEventRecord(ev_gate_on_host, stream_main));
 
+    CUDA_CHECK(cudaEventSynchronize(ev_x_on_host));
+    const int ffn_step = global_step++;
     ctrl->job = CpuJob::Ffn;
     ctrl->ffn_layer = l;
     ctrl->cpu_done_count.store(0, std::memory_order_relaxed);
-    ctrl->cpu_start_layer.store(global_step++, std::memory_order_release);
+    ctrl->cpu_start_layer.store(ffn_step, std::memory_order_release);
+    CUDA_CHECK(cudaEventSynchronize(ev_gate_on_host));
+    ctrl->gate_ready.store(ffn_step, std::memory_order_release);
 
     launch_ffn_gpu_hot_batch3_kernel(stream_main, w_ffn->w_gate_gpu, w_ffn->w_up_gpu, d_x_q8_spec[0], d_x_q8_spec[1], d_x_q8_spec[2],
                                      d_mid_spec[0], d_mid_spec[1], d_mid_spec[2]);

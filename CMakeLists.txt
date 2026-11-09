@@ -148,6 +148,7 @@ set_tests_properties(check_warp_dot PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(qwen38_full_bench qwen38_full_64layer_bench.cpp)
 target_link_libraries(qwen38_full_bench PRIVATE qwen38_engine qwen38_tokenizer)
 
+qwen38_add_test(test_cold_ffn_kernel qwen38_engine)
 qwen38_add_test(test_engine_continuation qwen38_engine qwen38_tokenizer)
 qwen38_add_test(test_engine_kv_tiering qwen38_engine qwen38_tokenizer)
 qwen38_add_test(test_engine_no_mtp qwen38_engine qwen38_tokenizer)

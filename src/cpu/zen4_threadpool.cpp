@@ -27,10 +27,8 @@ void zen4_full_engine_worker(
 
     alignas(64) float      y_l1_batch[N_SPEC_DRAFT][D_MODEL];
     alignas(64) block_q8_K local_x_q8_batch[N_SPEC_DRAFT][BLOCKS_PER_COL];
-    int active_list[NEURONS_PER_CORE];
-
-    const int word_start = core_id * MASK_WORDS_PER_CORE;
-    const int word_end   = word_start + MASK_WORDS_PER_CORE;
+    alignas(64) float      up[NEURONS_PER_CORE][N_SPEC_DRAFT];
+    constexpr int kUpAheadChunk = 8;
 
     // Spin budget before parking. Gaps inside a decode step stay far below this,
     // so only an idle server ever sleeps, and it wakes within one sleep period.
@@ -52,6 +50,7 @@ void zen4_full_engine_worker(
                 else if (idle > kParkAfter) std::this_thread::sleep_for(kParkSleep);
             }
         }
+        if (ctrl->shutdown_flag.load(std::memory_order_relaxed)) return;
         idle_since = std::chrono::steady_clock::now();
 
         if (ctrl->job == CpuJob::ColdAttention) {
@@ -62,20 +61,24 @@ void zen4_full_engine_worker(
         }
 
         const int layer_id = ctrl->ffn_layer;
-        const NeuronPacket_Q5K* packets = ram_cpu_neurons + (size_t)layer_id * D_FFN_CPU_SLICE;
-
-        int n_active = 0;
-        for (int w = word_start; w < word_end; ++w) {
-            uint64_t mask = dma->active_bitmask[w];
-            while (mask != 0) {
-                int bit = __builtin_ctzll(mask);
-                mask &= (mask - 1);
-                active_list[n_active++] = (w << 6) + bit;
-            }
-        }
+        const int first = core_id * NEURONS_PER_CORE;
+        const NeuronPacket_Q5K* packets = ram_cpu_neurons + (size_t)layer_id * D_FFN_CPU_SLICE + first;
 
         std::memcpy(local_x_q8_batch, dma->x_q8, sizeof(local_x_q8_batch));
-        zen4_compute_cpu_ffn_slice_batch(packets, local_x_q8_batch, dma->gate_vals, active_list, n_active, y_l1_batch);
+        // Run up products ahead while the GPU computes the gate.
+        int n_up = 0;
+        while (ctrl->gate_ready.load(std::memory_order_acquire) < step) {
+            if (n_up == NEURONS_PER_CORE) {
+                _mm_pause();
+                continue;
+            }
+            const int n = std::min(kUpAheadChunk, NEURONS_PER_CORE - n_up);
+            zen4_cold_ffn_up(packets + n_up, n, local_x_q8_batch, up + n_up);
+            n_up += n;
+        }
+        const float* gate[N_SPEC_DRAFT];
+        for (int t = 0; t < N_SPEC_DRAFT; ++t) gate[t] = dma->gate_vals[t] + first;
+        zen4_cold_ffn_down(packets, NEURONS_PER_CORE, local_x_q8_batch, up, n_up, gate, y_l1_batch);
         for (int t = 0; t < N_SPEC_DRAFT; ++t) {
             for (int i = 0; i < D_MODEL; i += 16) {
                 _mm512_store_ps(&dma->y_cpu_partials[core_id][t][i], _mm512_load_ps(&y_l1_batch[t][i]));
