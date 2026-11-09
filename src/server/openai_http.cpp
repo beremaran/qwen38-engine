@@ -2,6 +2,7 @@
 //   qwen38_server [--repacked DIR] [--model-dir DIR] [--host H] [--port P]
 //                 [--model-name NAME] [--reasoning off|low|medium|xhigh] [--gate-factor F]
 //                 [--max-context N] [--kv-window N] [--prefill-batch N] [--no-mtp]
+#include <charconv>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +48,13 @@ int main(int argc, char** argv) {
       if (i + 1 >= argc) usage(("missing value for " + arg).c_str());
       return argv[++i];
     };
+    // The whole value must parse: "--kv-window 64k" is an error, not 64.
+    auto number = [&](auto out) {
+      const std::string v = value();
+      const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), out);
+      if (ec != std::errc() || end != v.data() + v.size()) usage(std::string("bad number for ").append(arg).append(": ").append(v).c_str());
+      return out;
+    };
     if (arg == "--repacked")
       repacked = value();
     else if (arg == "--model-dir")
@@ -54,17 +62,17 @@ int main(int argc, char** argv) {
     else if (arg == "--host")
       host = value();
     else if (arg == "--port")
-      port = std::atoi(value().c_str());
+      port = number(0);
     else if (arg == "--model-name")
       config.model_name = value();
     else if (arg == "--gate-factor")
-      engine_options.gate_factor = static_cast<float>(std::atof(value().c_str()));
+      engine_options.gate_factor = number(0.0f);
     else if (arg == "--max-context")
-      engine_options.max_context = std::atoi(value().c_str());
+      engine_options.max_context = number(0);
     else if (arg == "--kv-window")
-      engine_options.kv_window = std::atoi(value().c_str());
+      engine_options.kv_window = number(0);
     else if (arg == "--prefill-batch")
-      engine_options.prefill_batch = std::atoi(value().c_str());
+      engine_options.prefill_batch = number(0);
     else if (arg == "--no-mtp")
       engine_options.mtp = false;
     else if (arg == "--reasoning") {

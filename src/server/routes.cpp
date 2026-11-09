@@ -56,7 +56,7 @@ ProgressCallback prefill_keepalive(httplib::DataSink& sink) {
 // Shared by both endpoints. `Encoder` supplies open/event/close for the stream.
 template <typename MakeEncoder, typename BuildResponse>
 void serve_generation(const httplib::Request& req, httplib::Response& res, Generator& generator, const RequestLog& log,
-                      GenerationRequest parsed, MakeEncoder make_encoder, BuildResponse build_response) {
+                      GenerationRequest parsed, const MakeEncoder& make_encoder, BuildResponse build_response) {
   auto plan = std::make_shared<PromptPlan>(generator.plan(std::move(parsed), log));
 
   if (!plan->request.stream) {
@@ -145,7 +145,7 @@ void register_routes(httplib::Server& server, Generator& generator, const Server
 
   server.set_exception_handler([](const httplib::Request&, httplib::Response& res, std::exception_ptr ep) {
     try {
-      std::rethrow_exception(ep);
+      std::rethrow_exception(std::move(ep));
     } catch (const std::exception& e) {
       send_error(res, ApiError(500, "internal_error", e.what()));
     } catch (...) {

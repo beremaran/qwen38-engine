@@ -46,8 +46,8 @@ int main() {
 
   // py_strip follows Python: Unicode spaces go, interior stays, all-space becomes empty.
   CHECK(py_strip("  a b 　\n") == "a b");
-  CHECK(py_strip(" \t\n ") == "");
-  CHECK(py_strip("") == "");
+  CHECK(py_strip(" \t\n ").empty());
+  CHECK(py_strip("").empty());
   CHECK(py_strip("\xff a \xff") == "\xff a \xff");  // malformed bytes are not whitespace
 
   // py_json_dumps matches json.dumps(ensure_ascii=False): spaced separators, key order kept, raw UTF-8.

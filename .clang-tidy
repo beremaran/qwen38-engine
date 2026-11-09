@@ -1,10 +1,25 @@
+# Run with `make lint`. Disabled checks and why:
+# - bugprone-signed-bitwise: Q5_K/Q8_K bit unpacking works on signed ints by design.
+# - bugprone-implicit-widening-of-multiplication-result: index products here are bounded far below 2^31.
+# - performance-enum-size: enum width has no effect on this code.
+# - bugprone-random-generator-seed: tests seed on purpose so failures reproduce.
+# - bugprone-command-processor: tests run their own binary through popen.
+# - bugprone-exception-escape, bugprone-throwing-static-initialization: an
+#   exception that ends a test binary is a test failure, which is wanted.
 Checks: >
   -*,
   bugprone-*,
   -bugprone-easily-swappable-parameters,
   -bugprone-narrowing-conversions,
+  -bugprone-signed-bitwise,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-random-generator-seed,
+  -bugprone-command-processor,
+  -bugprone-exception-escape,
+  -bugprone-throwing-static-initialization,
   performance-*,
+  -performance-enum-size,
   readability-container-size-empty,
   misc-unused-using-decls
-WarningsAsErrors: ''
-HeaderFilterRegex: '^.*/(src|tests)/.*'
+WarningsAsErrors: '*'
+HeaderFilterRegex: '^.*/(src|tests|include)/.*'

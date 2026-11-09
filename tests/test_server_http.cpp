@@ -443,6 +443,7 @@ int main() {
   {
     for (int i = 0; i < 4; ++i) f.say("t\n</think>\n\nanswer");
     std::vector<std::thread> threads;
+    threads.reserve(4);
     std::atomic<int> ok{0};
     for (int i = 0; i < 4; ++i) {
       threads.emplace_back([&] {

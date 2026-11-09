@@ -34,7 +34,7 @@ inline int finish() {
   do {                                                                                                      \
     if (!(cond)) {                                                                                          \
       std::ostringstream os_;                                                                               \
-      os_ << message;                                                                                       \
+      os_ << message; /* NOLINT(bugprone-macro-parentheses): message is a << chain */                       \
       std::fprintf(stderr, "%s:%d CHECK failed: %s\n  %s\n", __FILE__, __LINE__, #cond, os_.str().c_str()); \
       ++qwen38_test::failures();                                                                            \
     }                                                                                                       \

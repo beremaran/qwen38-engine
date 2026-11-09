@@ -34,7 +34,7 @@ ReasoningFields reasoning_fields_from_body(const Json& body) {
   if (body.contains("chat_template_kwargs") && !body["chat_template_kwargs"].is_null()) {
     const Json& kw = body["chat_template_kwargs"];
     if (!kw.is_object()) throw ApiError(400, "invalid_type", "chat_template_kwargs must be an object", "chat_template_kwargs");
-    if (auto v = read_string(kw, "reasoning_effort")) f.effort = v;
+    if (auto v = read_string(kw, "reasoning_effort")) f.effort = std::move(v);
     if (auto v = read_bool(kw, "enable_thinking")) f.enable_thinking = v;
     if (auto v = read_bool(kw, "preserve_thinking")) f.preserve_thinking = v;
   }

@@ -87,7 +87,8 @@ void run_case(const Case& c, std::vector<NeuronPacket_Q5K>& packets, const block
     for (int t = 0; t < N_SPEC_DRAFT; ++t) {
       if (gates[t][j] == 0.0f) continue;
       double up = 0;
-      for (int i = 0; i < D_MODEL; ++i) up += double(w[i]) * x[t][i / QK_K].d * x[t][i / QK_K].qs[i % QK_K];
+      for (int i = 0; i < D_MODEL; ++i)
+        up += double(w[i]) * x[t][i / QK_K].d * x[t][i / QK_K].qs[i % QK_K];  // NOLINT(bugprone-integer-division)
       const double m = gates[t][j] * up;
       if (std::fabs(m) < 1e-4) continue;
       std::vector<float> down(D_MODEL);

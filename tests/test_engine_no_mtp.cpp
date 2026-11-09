@@ -77,7 +77,8 @@ Result parse(const std::string& out) {
   std::getline(in, r.tokens);
   std::string line;
   std::getline(in, line);
-  std::sscanf(line.c_str(), "steps %lld proposed %lld accepted %lld", &r.steps, &r.proposed, &r.accepted);
+  // NOLINTNEXTLINE(bugprone-unchecked-string-to-number-conversion): the count check below catches bad input
+  CHECK(std::sscanf(line.c_str(), "steps %lld proposed %lld accepted %lld", &r.steps, &r.proposed, &r.accepted) == 3);
   return r;
 }
 
