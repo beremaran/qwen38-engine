@@ -207,10 +207,9 @@ struct Engine::Impl {
   void embed_to_device(int token_id, float* d_target);
   void compute_logits(float* d_hidden, const float* d_norm_w);
   int argmax_logits();
-  int gpu_lm_head_argmax(float* d_hidden, const float* d_norm_w);
   struct History;
-  int sample_token(float* d_hidden, const SamplingParams& params, const History& history);
-  int mtp_draft_at_pos(const float* d_hidden_prev, int next_token_id, int mtp_pos, float* d_hidden_out, bool compute_argmax);
+  Distribution distribution(float* d_hidden, const float* d_norm_w, const SamplingParams& params, const History* history);
+  void mtp_draft_at_pos(const float* d_hidden_prev, int next_token_id, int mtp_pos, float* d_hidden_out);
   void run_speculative_batch(const int pos[N_SPEC_DRAFT], const int tok_ids[N_SPEC_DRAFT]);
   void restore_deltanet_snapshot(int slot);
   void commit_step(const int fed[N_SPEC_DRAFT], int accepted, int next_anchor);
@@ -414,11 +413,6 @@ int Engine::Impl::argmax_logits() {
   return best_id;
 }
 
-int Engine::Impl::gpu_lm_head_argmax(float* d_hidden, const float* d_norm_w) {
-  compute_logits(d_hidden, d_norm_w);
-  return argmax_logits();
-}
-
 // Token history one generate() call samples against. `all` is prompt plus output
 // (repetition penalty); `output` is this call's output only (presence penalty).
 struct Engine::Impl::History {
@@ -426,8 +420,9 @@ struct Engine::Impl::History {
   std::unordered_set<int> output;
 };
 
-int Engine::Impl::sample_token(float* d_hidden, const SamplingParams& params, const History& history) {
-  compute_logits(d_hidden, d_final_norm_1pw);
+// The distribution the next token is drawn from. Penalties apply only with a history.
+Distribution Engine::Impl::distribution(float* d_hidden, const float* d_norm_w, const SamplingParams& params, const History* history) {
+  compute_logits(d_hidden, d_norm_w);
   auto penalize = [&](const std::unordered_set<int>& ids, int mode, float amount) {
     if (ids.empty()) return;
     const std::vector<int> flat(ids.begin(), ids.end());
@@ -436,10 +431,10 @@ int Engine::Impl::sample_token(float* d_hidden, const SamplingParams& params, co
     cuda_penalty_kernel<<<(n + 255) / 256, 256, 0, stream_main>>>(d_logits, d_penalty_ids, n, mode, amount);
     CUDA_CHECK(cudaStreamSynchronize(stream_main));  // `flat` dies at the end of this lambda
   };
-  if (params.repetition_penalty != 1.0f) penalize(history.all, 0, params.repetition_penalty);
-  if (params.presence_penalty != 0.0f) penalize(history.output, 1, params.presence_penalty);
+  if (history && params.repetition_penalty != 1.0f) penalize(history->all, 0, params.repetition_penalty);
+  if (history && params.presence_penalty != 0.0f) penalize(history->output, 1, params.presence_penalty);
 
-  if (params.greedy()) return argmax_logits();
+  if (params.greedy()) return {{argmax_logits(), 1.0}};
 
   const int k = params.candidate_count();
   cuda_topk_kernel<<<1, 256, 0, stream_main>>>(d_logits, options.vocab_limit, k, d_topk_vals, d_topk_ids);
@@ -450,19 +445,15 @@ int Engine::Impl::sample_token(float* d_hidden, const SamplingParams& params, co
   CUDA_CHECK(cudaStreamSynchronize(stream_main));
   std::vector<Candidate> candidates(k);
   for (int i = 0; i < k; ++i) candidates[i] = {ids[i], vals[i]};
-  return sample_candidates(candidates, params, rng);
+  return warp(candidates, params);
 }
 
-int Engine::Impl::mtp_draft_at_pos(const float* d_hidden_prev, int next_token_id, int mtp_pos, float* d_hidden_out, bool compute_argmax) {
+void Engine::Impl::mtp_draft_at_pos(const float* d_hidden_prev, int next_token_id, int mtp_pos, float* d_hidden_out) {
   embed_to_device(next_token_id, d_mtp_embed_in);
   launch_mtp_draft_step(stream_main, d_mtp, d_hidden_prev, d_mtp_embed_in, d_mtp_concat, d_mtp_concat_q8, d_mtp_scratch_q8_5120, d_mtp_cur,
                         d_mtp_cur_norm, d_mtp_cur_q8, d_mtp_qz, d_mtp_kv, d_mtp_attn_out, d_mtp_attn_q8, d_mtp_mid, d_mtp_mid_q8, *kv,
                         mtp_pos, d_hidden_out);
-  if (!compute_argmax) {
-    CUDA_CHECK(cudaStreamSynchronize(stream_main));
-    return -1;
-  }
-  return gpu_lm_head_argmax(d_hidden_out, d_mtp_norm_1pw);
+  CUDA_CHECK(cudaStreamSynchronize(stream_main));  // the next embed_to_device overwrites d_mtp_embed_in
 }
 
 // Every weight matrix in VRAM (DeltaNet, FullAttn, Gate, Hot-FFN) and DDR5
@@ -604,29 +595,37 @@ EndReason Engine::Impl::generate(int max_new_tokens, const SamplingParams& sampl
     // fed[0] is the anchor, fed[i] the MTP draft for the position after fed[i - 1]. Without
     // MTP the trailing slots carry the anchor as filler. They are never verified, and the
     // snapshot restore below discards their model state.
+    // fed[i] is drawn from proposal[i], the MTP head's distribution under the same sampling
+    // parameters (no penalties: any proposal keeps the output exact, see verify_draft).
     int fed[N_SPEC_DRAFT];
     int pos[N_SPEC_DRAFT];
+    std::array<Distribution, N_SPEC_DRAFT> proposal;
     for (int i = 0; i < N_SPEC_DRAFT; ++i) {
       pos[i] = cur_pos + i;
       fed[i] = anchor;
-      if (options.mtp && i > 0)
-        fed[i] = mtp_draft_at_pos(i == 1 ? d_x : d_mtp_hidden_chain[i % 2], fed[i - 1], cur_pos + i - 2, d_mtp_hidden_chain[(i + 1) % 2],
-                                  /*compute_argmax=*/true);
+      if (options.mtp && i > 0) {
+        float* d_hidden_out = d_mtp_hidden_chain[(i + 1) % 2];
+        mtp_draft_at_pos(i == 1 ? d_x : d_mtp_hidden_chain[i % 2], fed[i - 1], cur_pos + i - 2, d_hidden_out);
+        proposal[i] = distribution(d_hidden_out, d_mtp_norm_1pw, sampling, nullptr);
+        fed[i] = draw(proposal[i], rng);
+      }
     }
     run_speculative_batch(pos, fed);
 
-    // Each position's token is a sample from the target model given the tokens
-    // before it. A draft is accepted when the sample equals it, so the output
-    // distribution is the target's own. Later positions are only sampled while
-    // every earlier draft was accepted.
+    // Slot s holds the target's distribution for the token after fed[s]. verify_draft
+    // keeps fed[s + 1] or replaces it with a token that has the target's exact
+    // distribution. Later slots are only used while every earlier draft was kept.
     std::array<int, N_SPEC_DRAFT> real_next{};
     int verified = 0;
     for (int slot = 0; slot < N_SPEC_DRAFT; ++slot) {
-      real_next[slot] = sample_token(spec.x[slot], sampling, history);
+      const Distribution target = distribution(spec.x[slot], d_final_norm_1pw, sampling, &history);
+      const bool last = !options.mtp || slot + 1 == N_SPEC_DRAFT;
+      const Verdict verdict = last ? Verdict{draw(target, rng), false} : verify_draft(target, proposal[slot + 1], fed[slot + 1], rng);
+      real_next[slot] = verdict.token;
       history.output.insert(real_next[slot]);
       if (sampling.repetition_penalty != 1.0f) history.all.insert(real_next[slot]);
       verified = slot;
-      if (!options.mtp || slot + 1 == N_SPEC_DRAFT || real_next[slot] != fed[slot + 1]) break;
+      if (!verdict.accepted) break;
     }
 
     // A stop request or the token budget may land inside the step. Then only
@@ -665,8 +664,7 @@ void Engine::Impl::commit_step(const int fed[N_SPEC_DRAFT], int accepted, int ne
   CUDA_CHECK(cudaMemcpy(d_x, spec.x[accepted], D_MODEL * sizeof(float), cudaMemcpyDeviceToDevice));
   // Drafting filled MTP KV for positions after cur_pos - 1 from MTP's own hidden states.
   // Rewrite the accepted ones from the target model's hidden states.
-  for (int i = 1; i <= accepted; ++i)
-    mtp_draft_at_pos(spec.x[i - 1], fed[i], cur_pos + i - 1, d_mtp_hidden_chain[0], /*compute_argmax=*/false);
+  for (int i = 1; i <= accepted; ++i) mtp_draft_at_pos(spec.x[i - 1], fed[i], cur_pos + i - 1, d_mtp_hidden_chain[0]);
   for (int i = 0; i <= accepted; ++i) committed.push_back(fed[i]);
   anchor = next_anchor;
 }

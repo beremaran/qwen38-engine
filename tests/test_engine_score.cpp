@@ -54,7 +54,8 @@ int main() {
     const std::vector<TokenScore> scores = engine->score(part);
     CHECK_MSG(scores.size() == part.size(), "length " << len << ": " << scores.size() << " scores");
     for (size_t i = 0; i < scores.size(); ++i) {
-      CHECK_MSG(scores[i].argmax == part[i], "length " << len << " position " << i << ": argmax " << scores[i].argmax << ", greedy " << part[i]);
+      CHECK_MSG(scores[i].argmax == part[i],
+                "length " << len << " position " << i << ": argmax " << scores[i].argmax << ", greedy " << part[i]);
       CHECK_MSG(std::isfinite(scores[i].logprob) && scores[i].logprob <= 0.0f, "position " << i << ": log-prob " << scores[i].logprob);
     }
     // The scored tokens are committed: greedy generation must pick up where the greedy run did.

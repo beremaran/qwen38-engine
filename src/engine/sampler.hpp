@@ -32,9 +32,26 @@ struct Candidate {
   float logit;
 };
 
+struct TokenProb {
+  int id;
+  double prob;
+};
+// The distribution a token is drawn from: positive probabilities summing to 1.
+using Distribution = std::vector<TokenProb>;
+
 // `candidates` must be sorted by descending logit and already penalized.
 // Order of operations: temperature, top-k (already applied by the caller's
-// candidate list), softmax, min_p, top_p, draw.
-int sample_candidates(const std::vector<Candidate>& candidates, const SamplingParams& params, std::mt19937_64& rng);
+// candidate list), softmax, min_p, top_p. Greedy gives the head with probability 1.
+Distribution warp(const std::vector<Candidate>& candidates, const SamplingParams& params);
+int draw(const Distribution& dist, std::mt19937_64& rng);
+
+struct Verdict {
+  int token;
+  bool accepted;  // token is the draft
+};
+// Speculative sampling: `draft` was drawn from `proposal`. Keeps it with probability
+// min(1, target/proposal), else draws from the residual max(target - proposal, 0).
+// The result is distributed exactly as `target`, for any proposal that contains the draft.
+Verdict verify_draft(const Distribution& target, const Distribution& proposal, int draft, std::mt19937_64& rng);
 
 }  // namespace qwen38
