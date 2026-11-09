@@ -100,7 +100,8 @@ void run_case(const Case& c, std::vector<NeuronPacket_Q5K>& packets, const block
   for (auto& row : got)
     for (float& v : row) v = NAN;  // the kernel must overwrite, not accumulate into, its output
   static float up[kNeurons][N_SPEC_DRAFT];
-  const float* const gate[N_SPEC_DRAFT] = {gates[0], gates[1], gates[2]};
+  const float* gate[N_SPEC_DRAFT];
+  for (int t = 0; t < N_SPEC_DRAFT; ++t) gate[t] = gates[t];
   // Precompute up for a prefix, as the worker does while it waits for the gate.
   const int n_up = c.count / 3;
   zen4_cold_ffn_up(packets.data(), n_up, x, up);

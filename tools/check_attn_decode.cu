@@ -157,9 +157,11 @@ int main() {
   };
   // window 400 holds all 300 positions; the others force a cold range of various
   // sizes, including exactly 0 and exactly 1 position, and a batch straddling the edge.
+  // 2 * N is the smallest window KvCache accepts.
+  constexpr int N = N_SPEC_DRAFT, F = NPOS - 1 - N;
   const Case cases[] = {
-      {400, 296, 3}, {400, 0, 1},  {400, 1, 2},  {297, 296, 3}, {296, 296, 3}, {295, 296, 3}, {294, 296, 3},
-      {64, 296, 3},  {64, 150, 2}, {64, 299, 1}, {9, 296, 3},   {9, 10, 3},    {6, 120, 1},
+      {400, F, N}, {400, 0, 1},      {400, 1, N - 1},   {F + 1, F, N},     {F, F, N},          {F - 1, F, N},   {F - 2, F, N},
+      {64, F, N},  {64, 150, N - 1}, {64, NPOS - 1, 1}, {2 * N + 3, F, N}, {2 * N + 3, 10, N}, {2 * N, 120, 1},
   };
   bool ok = true;
   std::vector<std::vector<float>> got, base;

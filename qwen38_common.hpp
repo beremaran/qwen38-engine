@@ -46,13 +46,9 @@ constexpr int KV_LAYERS = FULL_ATTN_LAYERS + 1;  // 16 attention layers + the MT
 constexpr float RMS_NORM_EPS = 1e-6f;
 constexpr float ROPE_THETA = 10000000.0f;
 
-// MTP speculative decode (phase 4): the anchor token (always real) plus up
-// to 2 chained MTP drafts go through one real, layer-major, batched-DDR5
-// verification pass together (3 candidate positions); a 3rd chained draft
-// exists but is only verified by the one ordinary replay pass that always
-// follows, win or lose. See .audit/roadmap-completion.tsv for the full
-// accept/commit derivation.
-constexpr int N_SPEC_DRAFT = 3;
+// Slots per decode step: the anchor token plus N_SPEC_DRAFT - 1 chained MTP
+// drafts, verified together in one batched pass over all weights.
+constexpr int N_SPEC_DRAFT = 4;
 
 #pragma pack(push, 1)
 struct block_q5_K {

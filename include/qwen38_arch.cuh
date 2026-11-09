@@ -8,6 +8,13 @@ namespace qwen38 {
 
 class KvCache;
 
+// One device pointer per speculative batch slot, passed to kernels by value.
+template <typename T>
+struct SlotPtrs {
+  T* p[N_SPEC_DRAFT];
+  __host__ __device__ T* operator[](int t) const { return p[t]; }
+};
+
 __device__ __forceinline__ float warp_reduce_sum(float val) {
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) val += __shfl_down_sync(0xffffffff, val, offset);
@@ -73,8 +80,8 @@ static __global__ void cuda_rmsnorm_and_quant_q8K_kernel(const float* __restrict
 // Lane l owns 4 bytes of every block: sub-block pair c = l / 8, offset 4 * (l % 8),
 // so qs, qh and the activations load as 32-bit words and multiply with dp4a.
 // out[t] is the full dot product on every lane.
-template <int N_BLOCKS, int NT>
-__device__ __forceinline__ void cuda_warp_dot_q5_K(const block_q5_K* __restrict__ w_row, const block_q8_K* const (&x)[NT], int lane_id,
+template <int N_BLOCKS, int NT, typename Q8Ptr>
+__device__ __forceinline__ void cuda_warp_dot_q5_K(const block_q5_K* __restrict__ w_row, const Q8Ptr (&x)[NT], int lane_id,
                                                    float (&out)[NT]) {
   const int c = lane_id >> 3;
   const int o = (lane_id & 7) * 4;
@@ -143,27 +150,16 @@ __global__ void cuda_matvec_q5K_kernel(const block_q5_K* __restrict__ W, const b
 }
 
 template <int N_BLOCKS>
-__global__ void cuda_matvec_q5K_batch3_kernel(const block_q5_K* __restrict__ W, const block_q8_K* __restrict__ d_x0_q8,
-                                              const block_q8_K* __restrict__ d_x1_q8, const block_q8_K* __restrict__ d_x2_q8,
-                                              float* __restrict__ d_out0, float* __restrict__ d_out1, float* __restrict__ d_out2,
-                                              int n_rows, bool add_residual = false) {
+__global__ void cuda_matvec_q5K_batch_kernel(const block_q5_K* __restrict__ W, SlotPtrs<block_q8_K> x, SlotPtrs<float> out, int n_rows,
+                                             bool add_residual = false) {
   const int row = blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
   const int lane_id = threadIdx.x % 32;
   if (row < n_rows) {
-    const block_q8_K* const x[3] = {d_x0_q8, d_x1_q8, d_x2_q8};
-    float s[3];
-    cuda_warp_dot_q5_K<N_BLOCKS, 3>(W + (size_t)row * N_BLOCKS, x, lane_id, s);
-    const float s0 = s[0], s1 = s[1], s2 = s[2];
+    float s[N_SPEC_DRAFT];
+    cuda_warp_dot_q5_K<N_BLOCKS, N_SPEC_DRAFT>(W + (size_t)row * N_BLOCKS, x.p, lane_id, s);
     if (lane_id == 0) {
-      if (add_residual) {
-        d_out0[row] += s0;
-        d_out1[row] += s1;
-        d_out2[row] += s2;
-      } else {
-        d_out0[row] = s0;
-        d_out1[row] = s1;
-        d_out2[row] = s2;
-      }
+#pragma unroll
+      for (int t = 0; t < N_SPEC_DRAFT; ++t) out[t][row] = add_residual ? out[t][row] + s[t] : s[t];
     }
   }
 }
@@ -190,55 +186,44 @@ __global__ void cuda_quantize_vec_to_q8K_kernel(const float* __restrict__ d_vec,
   }
 }
 
-static __global__ void cuda_add_cpu_partials_kernel(float* __restrict__ d_x, const float* __restrict__ d_cpu_partials_8x5120) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < D_MODEL) {
-    float sum = d_x[idx];
+// x[t] += sum over the 8 CPU workers of their partial FFN output for slot t.
+static __global__ void cuda_add_cpu_partials_batch_kernel(SlotPtrs<float> x, const float* __restrict__ d_cpu_partials_8xNx5120) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= D_MODEL) return;
 #pragma unroll
-    for (int c = 0; c < 8; ++c) {
-      sum += d_cpu_partials_8x5120[c * D_MODEL + idx];
-    }
-    d_x[idx] = sum;
+  for (int t = 0; t < N_SPEC_DRAFT; ++t) {
+    float sum = x[t][idx];
+#pragma unroll
+    for (int c = 0; c < 8; ++c) sum += d_cpu_partials_8xNx5120[((size_t)c * N_SPEC_DRAFT + t) * D_MODEL + idx];
+    x[t][idx] = sum;
   }
 }
 
-static_assert(N_SPEC_DRAFT == 3, "cuda_add_cpu_partials_batch_kernel is hardcoded to 3 slots");
-static __global__ void cuda_add_cpu_partials_batch_kernel(float* __restrict__ d_x0, float* __restrict__ d_x1, float* __restrict__ d_x2,
-                                                          const float* __restrict__ d_cpu_partials_8xNx5120) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < D_MODEL) {
-    float sum0 = d_x0[idx], sum1 = d_x1[idx], sum2 = d_x2[idx];
-#pragma unroll
-    for (int c = 0; c < 8; ++c) {
-      const float* base = d_cpu_partials_8xNx5120 + (size_t)c * (N_SPEC_DRAFT * D_MODEL);
-      sum0 += base[0 * D_MODEL + idx];
-      sum1 += base[1 * D_MODEL + idx];
-      sum2 += base[2 * D_MODEL + idx];
-    }
-    d_x0[idx] = sum0;
-    d_x1[idx] = sum1;
-    d_x2[idx] = sum2;
-  }
-}
+// Device scratch for one speculative batch, one buffer per slot.
+struct SpecBuffers {
+  SlotPtrs<float> x, x_norm, qkv, z, attn_out, mid;
+  SlotPtrs<block_q8_K> x_q8, attn_q8, mid_q8;
+};
 
-void launch_ffn_gate_batch3_kernel(cudaStream_t stream, const block_q5_K* w_gate_cpu, const block_q8_K* d_x0_q8, const block_q8_K* d_x1_q8,
-                                   const block_q8_K* d_x2_q8, float* d_gate_vals_3x, uint64_t* d_active_bitmask, float sparsity_threshold);
+// DeltaNet recurrent state and conv history, live and after each slot except the last.
+struct DeltaNetState {
+  float* state;
+  float* hist;
+  float* state_snap[N_SPEC_DRAFT - 1];
+  float* hist_snap[N_SPEC_DRAFT - 1];
+};
 
-void launch_ffn_gpu_hot_batch3_kernel(cudaStream_t stream, const block_q5_K* w_gate_gpu, const block_q5_K* w_up_gpu,
-                                      const block_q8_K* d_x0_q8, const block_q8_K* d_x1_q8, const block_q8_K* d_x2_q8, float* d_mid0_gpu,
-                                      float* d_mid1_gpu, float* d_mid2_gpu);
+void launch_ffn_gate_batch_kernel(cudaStream_t stream, const block_q5_K* w_gate_cpu, SlotPtrs<block_q8_K> x_q8, float* d_gate_vals,
+                                  uint64_t* d_active_bitmask, float sparsity_threshold);
 
-void launch_deltanet_layer_batch3(cudaStream_t stream, const GPUDeltaNetWeights* w_dn, float* d_x0, float* d_x1, float* d_x2,
-                                  float* d_x_norm0, float* d_x_norm1, float* d_x_norm2, block_q8_K* d_x0_q8, block_q8_K* d_x1_q8,
-                                  block_q8_K* d_x2_q8, float* d_qkv0, float* d_qkv1, float* d_qkv2, float* d_z0, float* d_z1, float* d_z2,
-                                  float* d_state_live, float* d_state_snap0, float* d_state_snap1, float* d_hist_live, float* d_hist_snap0,
-                                  float* d_hist_snap1, float* d_attn_out0, float* d_attn_out1, float* d_attn_out2, block_q8_K* d_attn0_q8,
-                                  block_q8_K* d_attn1_q8, block_q8_K* d_attn2_q8);
+void launch_ffn_gpu_hot_batch_kernel(cudaStream_t stream, const block_q5_K* w_gate_gpu, const block_q5_K* w_up_gpu,
+                                     SlotPtrs<block_q8_K> x_q8, SlotPtrs<float> mid);
 
-void launch_full_attn_layer_batch3(cudaStream_t stream, const GPUFullAttnWeights* w_fa, float* d_x0, float* d_x1, float* d_x2,
-                                   float* d_x_norm, block_q8_K* d_x0_q8, block_q8_K* d_x1_q8, block_q8_K* d_x2_q8, float* d_qz0,
-                                   float* d_qz1, float* d_qz2, float* d_kv0, float* d_kv1, float* d_kv2, KvCache& kv, int kv_layer,
-                                   const int pos[3], float* d_attn_out0, float* d_attn_out1, float* d_attn_out2, block_q8_K* d_attn0_q8,
-                                   block_q8_K* d_attn1_q8, block_q8_K* d_attn2_q8);
+// state_offset / hist_offset select this layer inside every buffer of `dn`.
+void launch_deltanet_layer_batch(cudaStream_t stream, const GPUDeltaNetWeights* w_dn, const SpecBuffers& b, const DeltaNetState& dn,
+                                 size_t state_offset, size_t hist_offset);
+
+void launch_full_attn_layer_batch(cudaStream_t stream, const GPUFullAttnWeights* w_fa, const SpecBuffers& b, float* d_x_norm, KvCache& kv,
+                                  int kv_layer, const int pos[N_SPEC_DRAFT]);
 
 }  // namespace qwen38

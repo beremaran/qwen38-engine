@@ -143,10 +143,11 @@ Both slowdowns come from compute, not from memory or PCIe. `bench_depth` measure
 | Decode, CPU cold attention | Raw read speed of the 8 workers | 64 GB/s, 9 ms per layer |
 | | 1 token | 15.4 ms per layer |
 | | 3 tokens (one verify pass) | 37.9 ms per layer, 15 GB/s |
+| | 4 tokens (one verify pass, `N_SPEC_DRAFT` 4) | 45.4 ms per layer, 12.6 GB/s |
 | Prefill, GPU attention, 512 tokens | PCIe copy of the cold range | 26.7 GB/s, 21 ms per layer |
 | | Whole call | 104 ms per layer, about 32 TFLOPs |
 
-- **Decode.** The scan reads the same bytes for 1 and 3 tokens, but 3 tokens take 2.5 times longer. So the workers are limited by per-query work, not by RAM. One verify pass plus two draft steps costs about 16 x 38 + 2 x 15 = 640 ms of attention.
+- **Decode.** The scan reads the same bytes for 1 and 3 tokens, but 3 tokens take 2.5 times longer. So the workers are limited by per-query work, not by RAM. With 3 slots, one verify pass plus two draft steps costs about 16 x 38 + 2 x 15 = 640 ms of attention. With 4 slots (the current `N_SPEC_DRAFT`), it is about 16 x 45 + 3 x 15 = 770 ms. The 4th slot adds about 0.4 accepted tokens per step, so at 262k depth it is about neutral. At shorter depths it is faster. The 2.54 tokens per second above was measured with 3 slots.
 - **Prefill.** The copy is hidden behind the kernel. The attention kernel is 99.9% of GPU time in the nsys trace. Its cost per token grows with depth. A model of 3.25 ms per token at 262k depth, plus 1.07 ms per token for the rest, predicts 708 s. The run took 698 s.
 
 The measure was one run of one prompt. The speed numbers are not repeated runs.

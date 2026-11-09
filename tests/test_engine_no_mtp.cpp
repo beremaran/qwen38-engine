@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string>
 
+#include "qwen38_common.hpp"
 #include "src/engine/engine.hpp"
 #include "src/tokenizer/tokenizer.hpp"
 #include "tests/check.hpp"
@@ -99,6 +100,6 @@ int main(int argc, char** argv) {
   CHECK_MSG(without.tokens == with.tokens, "no-MTP output differs from MTP output:\n  " << without.tokens << "\n  " << with.tokens);
   CHECK_MSG(without.steps == kFirst + kSecond && without.proposed == 0 && without.accepted == 0,
             "no-MTP stats: steps " << without.steps << " proposed " << without.proposed << " accepted " << without.accepted);
-  CHECK_MSG(with.proposed == 2 * with.steps, "MTP stats: steps " << with.steps << " proposed " << with.proposed);
+  CHECK_MSG(with.proposed == (N_SPEC_DRAFT - 1) * with.steps, "MTP stats: steps " << with.steps << " proposed " << with.proposed);
   return qwen38_test::finish();
 }

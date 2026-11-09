@@ -160,33 +160,22 @@ struct Engine::Impl {
   MTPHeadWeights* d_mtp = nullptr;
 
   // Main-model scratch and recurrent state
-  float *d_x, *d_x_norm, *d_gate_vals_3x;
-  float *d_deltanet_states, *d_deltanet_conv_history, *d_logits;
+  float *d_x, *d_x_norm, *d_gate_vals;
+  DeltaNetState deltanet{};
+  float* d_logits;
   std::unique_ptr<KvCache> kv;
   std::unique_ptr<Prefiller> prefiller;
   int* d_best_id;
   block_q8_K* d_x_q8;
   uint64_t* d_active_bitmask;
 
-  // 3-token speculative batch scratch
-  float* d_x_spec[N_SPEC_DRAFT];
-  float* d_x_norm_spec[N_SPEC_DRAFT];
-  block_q8_K* d_x_q8_spec[N_SPEC_DRAFT];
-  float* d_qkv_spec[N_SPEC_DRAFT];
-  float* d_z_spec[N_SPEC_DRAFT];
-  float* d_attn_out_spec[N_SPEC_DRAFT];
-  block_q8_K* d_attn_q8_spec[N_SPEC_DRAFT];
-  float* d_mid_spec[N_SPEC_DRAFT];
-  block_q8_K* d_mid_q8_spec[N_SPEC_DRAFT];
+  SpecBuffers spec{};
   float* d_cpu_partials_spec;
-
-  // DeltaNet snapshots: state after speculative token 0 and token 1
-  float *d_deltanet_states_snap0, *d_deltanet_states_snap1;
-  float *d_deltanet_hist_snap0, *d_deltanet_hist_snap1;
 
   // MTP head scratch
   float *d_mtp_concat, *d_mtp_cur, *d_mtp_cur_norm, *d_mtp_qz, *d_mtp_kv, *d_mtp_attn_out, *d_mtp_mid;
-  float *d_mtp_hidden_chain0, *d_mtp_hidden_chain1, *d_mtp_embed_in;
+  float* d_mtp_hidden_chain[2];  // ping-pong: draft i reads chain[i % 2] and writes chain[(i + 1) % 2]
+  float* d_mtp_embed_in;
   block_q8_K *d_mtp_concat_q8, *d_mtp_scratch_q8_5120, *d_mtp_cur_q8, *d_mtp_attn_q8, *d_mtp_mid_q8;
 
   // CPU co-execution
@@ -223,7 +212,7 @@ struct Engine::Impl {
   int sample_token(float* d_hidden, const SamplingParams& params, const History& history);
   int mtp_draft_at_pos(const float* d_hidden_prev, int next_token_id, int mtp_pos, float* d_hidden_out, bool compute_argmax);
   void run_speculative_batch(const int pos[N_SPEC_DRAFT], const int tok_ids[N_SPEC_DRAFT]);
-  void restore_deltanet_snapshot(int which);
+  void restore_deltanet_snapshot(int slot);
   void run_cpu_attention(const CpuAttnJob& job);
   int max_prompt_tokens() const { return kv->max_pos() - (N_SPEC_DRAFT - 1); }
 
@@ -330,31 +319,30 @@ void Engine::Impl::load_weights(const std::string& dir) {
 void Engine::Impl::allocate_state() {
   CUDA_CHECK(cudaMalloc(&d_x, D_MODEL * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_x_norm, D_MODEL * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_gate_vals_3x, N_SPEC_DRAFT * D_FFN_CPU_SLICE * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_deltanet_states, kDeltaNetStateFloats * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_deltanet_conv_history, kDeltaNetHistFloats * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_gate_vals, N_SPEC_DRAFT * D_FFN_CPU_SLICE * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&deltanet.state, kDeltaNetStateFloats * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&deltanet.hist, kDeltaNetHistFloats * sizeof(float)));
+  for (int t = 0; t < N_SPEC_DRAFT - 1; ++t) {
+    CUDA_CHECK(cudaMalloc(&deltanet.state_snap[t], kDeltaNetStateFloats * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&deltanet.hist_snap[t], kDeltaNetHistFloats * sizeof(float)));
+  }
   CUDA_CHECK(cudaMalloc(&d_logits, VOCAB_SIZE * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_best_id, sizeof(int)));
   CUDA_CHECK(cudaMalloc(&d_x_q8, BLOCKS_PER_COL * sizeof(block_q8_K)));
   CUDA_CHECK(cudaMalloc(&d_active_bitmask, TOTAL_MASK_WORDS * sizeof(uint64_t)));
 
   for (int t = 0; t < N_SPEC_DRAFT; ++t) {
-    CUDA_CHECK(cudaMalloc(&d_x_spec[t], D_MODEL * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_x_norm_spec[t], D_MODEL * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_x_q8_spec[t], BLOCKS_PER_COL * sizeof(block_q8_K)));
-    CUDA_CHECK(cudaMalloc(&d_qkv_spec[t], ATTN_QZ_DIM * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_z_spec[t], DELTANET_Z_DIM * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_attn_out_spec[t], ATTN_Q_DIM * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_attn_q8_spec[t], BLOCKS_ATTN_OUT * sizeof(block_q8_K)));
-    CUDA_CHECK(cudaMalloc(&d_mid_spec[t], D_FFN_GPU_SLICE * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_mid_q8_spec[t], BLOCKS_GPU_SLICE * sizeof(block_q8_K)));
+    CUDA_CHECK(cudaMalloc(&spec.x.p[t], D_MODEL * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&spec.x_norm.p[t], D_MODEL * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&spec.x_q8.p[t], BLOCKS_PER_COL * sizeof(block_q8_K)));
+    CUDA_CHECK(cudaMalloc(&spec.qkv.p[t], ATTN_QZ_DIM * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&spec.z.p[t], DELTANET_Z_DIM * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&spec.attn_out.p[t], ATTN_Q_DIM * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&spec.attn_q8.p[t], BLOCKS_ATTN_OUT * sizeof(block_q8_K)));
+    CUDA_CHECK(cudaMalloc(&spec.mid.p[t], D_FFN_GPU_SLICE * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&spec.mid_q8.p[t], BLOCKS_GPU_SLICE * sizeof(block_q8_K)));
   }
   CUDA_CHECK(cudaMalloc(&d_cpu_partials_spec, 8 * N_SPEC_DRAFT * D_MODEL * sizeof(float)));
-
-  CUDA_CHECK(cudaMalloc(&d_deltanet_states_snap0, kDeltaNetStateFloats * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_deltanet_states_snap1, kDeltaNetStateFloats * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_deltanet_hist_snap0, kDeltaNetHistFloats * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_deltanet_hist_snap1, kDeltaNetHistFloats * sizeof(float)));
 
   CUDA_CHECK(cudaMalloc(&d_mtp_concat, MTP_FC_IN_DIM * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_mtp_cur, D_MODEL * sizeof(float)));
@@ -363,8 +351,7 @@ void Engine::Impl::allocate_state() {
   CUDA_CHECK(cudaMalloc(&d_mtp_kv, 2 * ATTN_KV_DIM * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_mtp_attn_out, ATTN_Q_DIM * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_mtp_mid, D_FFN * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_mtp_hidden_chain0, D_MODEL * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_mtp_hidden_chain1, D_MODEL * sizeof(float)));
+  for (float*& h : d_mtp_hidden_chain) CUDA_CHECK(cudaMalloc(&h, D_MODEL * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_mtp_embed_in, D_MODEL * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_mtp_concat_q8, BLOCKS_MTP_FC_IN * sizeof(block_q8_K)));
   CUDA_CHECK(cudaMalloc(&d_mtp_scratch_q8_5120, BLOCKS_PER_COL * sizeof(block_q8_K)));
@@ -401,8 +388,8 @@ void Engine::Impl::start_workers() {
 void Engine::Impl::reset_sequence() {
   committed.clear();
   has_anchor = false;
-  CUDA_CHECK(cudaMemsetAsync(d_deltanet_states, 0, kDeltaNetStateFloats * sizeof(float), stream_main));
-  CUDA_CHECK(cudaMemsetAsync(d_deltanet_conv_history, 0, kDeltaNetHistFloats * sizeof(float), stream_main));
+  CUDA_CHECK(cudaMemsetAsync(deltanet.state, 0, kDeltaNetStateFloats * sizeof(float), stream_main));
+  CUDA_CHECK(cudaMemsetAsync(deltanet.hist, 0, kDeltaNetHistFloats * sizeof(float), stream_main));
   CUDA_CHECK(cudaStreamSynchronize(stream_main));
 }
 
@@ -476,29 +463,20 @@ int Engine::Impl::mtp_draft_at_pos(const float* d_hidden_prev, int next_token_id
 }
 
 // Every weight matrix in VRAM (DeltaNet, FullAttn, Gate, Hot-FFN) and DDR5
-// (Cold-FFN) is read once per layer for all 3 candidate tokens.
+// (Cold-FFN) is read once per layer for all N_SPEC_DRAFT candidate tokens.
 void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int tok_ids[N_SPEC_DRAFT]) {
-  for (int t = 0; t < N_SPEC_DRAFT; ++t) embed_to_device(tok_ids[t], d_x_spec[t]);
+  for (int t = 0; t < N_SPEC_DRAFT; ++t) embed_to_device(tok_ids[t], spec.x[t]);
 
   int dn_idx = 0, fa_idx = 0;
   for (int l = 0; l < N_LAYERS; ++l) {
     const bool is_full_attn = ((l + 1) % 4 == 0);
 
     if (!is_full_attn) {
-      const size_t st_off = (size_t)dn_idx * (48 * 128 * 128);
-      const size_t hist_off = (size_t)dn_idx * (DELTANET_QKV_DIM * (CONV_KERNEL - 1));
-      launch_deltanet_layer_batch3(stream_main, d_deltanet_layers[l], d_x_spec[0], d_x_spec[1], d_x_spec[2], d_x_norm_spec[0],
-                                   d_x_norm_spec[1], d_x_norm_spec[2], d_x_q8_spec[0], d_x_q8_spec[1], d_x_q8_spec[2], d_qkv_spec[0],
-                                   d_qkv_spec[1], d_qkv_spec[2], d_z_spec[0], d_z_spec[1], d_z_spec[2], d_deltanet_states + st_off,
-                                   d_deltanet_states_snap0 + st_off, d_deltanet_states_snap1 + st_off, d_deltanet_conv_history + hist_off,
-                                   d_deltanet_hist_snap0 + hist_off, d_deltanet_hist_snap1 + hist_off, d_attn_out_spec[0],
-                                   d_attn_out_spec[1], d_attn_out_spec[2], d_attn_q8_spec[0], d_attn_q8_spec[1], d_attn_q8_spec[2]);
+      launch_deltanet_layer_batch(stream_main, d_deltanet_layers[l], spec, deltanet, (size_t)dn_idx * (48 * 128 * 128),
+                                  (size_t)dn_idx * (DELTANET_QKV_DIM * (CONV_KERNEL - 1)));
       dn_idx++;
     } else {
-      launch_full_attn_layer_batch3(stream_main, d_fullattn_layers[l], d_x_spec[0], d_x_spec[1], d_x_spec[2], d_x_norm, d_x_q8_spec[0],
-                                    d_x_q8_spec[1], d_x_q8_spec[2], d_qkv_spec[0], d_qkv_spec[1], d_qkv_spec[2], d_z_spec[0], d_z_spec[1],
-                                    d_z_spec[2], *kv, fa_idx, pos, d_attn_out_spec[0], d_attn_out_spec[1], d_attn_out_spec[2],
-                                    d_attn_q8_spec[0], d_attn_q8_spec[1], d_attn_q8_spec[2]);
+      launch_full_attn_layer_batch(stream_main, d_fullattn_layers[l], spec, d_x_norm, *kv, fa_idx, pos);
       fa_idx++;
     }
 
@@ -506,18 +484,17 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
     const float* post_norm_w = is_full_attn ? d_fullattn_layers[l]->post_attn_layernorm : d_deltanet_layers[l]->post_attn_layernorm;
 
     for (int t = 0; t < N_SPEC_DRAFT; ++t) {
-      cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream_main>>>(d_x_spec[t], post_norm_w, d_x_norm, d_x_q8_spec[t]);
+      cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream_main>>>(spec.x[t], post_norm_w, d_x_norm, spec.x_q8[t]);
     }
 
     // The CPU starts its up pass as soon as x is on the host; the gate follows while it runs.
     for (int t = 0; t < N_SPEC_DRAFT; ++t) {
-      CUDA_CHECK(cudaMemcpyAsync(dma->x_q8[t], d_x_q8_spec[t], sizeof(dma->x_q8[t]), cudaMemcpyDeviceToHost, stream_main));
+      CUDA_CHECK(cudaMemcpyAsync(dma->x_q8[t], spec.x_q8[t], sizeof(dma->x_q8[t]), cudaMemcpyDeviceToHost, stream_main));
     }
     CUDA_CHECK(cudaEventRecord(ev_x_on_host, stream_main));
-    launch_ffn_gate_batch3_kernel(stream_main, w_ffn->w_gate_cpu, d_x_q8_spec[0], d_x_q8_spec[1], d_x_q8_spec[2], d_gate_vals_3x,
-                                  d_active_bitmask, options.gate_factor);
+    launch_ffn_gate_batch_kernel(stream_main, w_ffn->w_gate_cpu, spec.x_q8, d_gate_vals, d_active_bitmask, options.gate_factor);
     CUDA_CHECK(cudaMemcpyAsync(dma->active_bitmask, d_active_bitmask, sizeof(dma->active_bitmask), cudaMemcpyDeviceToHost, stream_main));
-    CUDA_CHECK(cudaMemcpyAsync(dma->gate_vals, d_gate_vals_3x, sizeof(dma->gate_vals), cudaMemcpyDeviceToHost, stream_main));
+    CUDA_CHECK(cudaMemcpyAsync(dma->gate_vals, d_gate_vals, sizeof(dma->gate_vals), cudaMemcpyDeviceToHost, stream_main));
     CUDA_CHECK(cudaEventRecord(ev_gate_on_host, stream_main));
 
     CUDA_CHECK(cudaEventSynchronize(ev_x_on_host));
@@ -529,18 +506,17 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
     CUDA_CHECK(cudaEventSynchronize(ev_gate_on_host));
     ctrl->gate_ready.store(ffn_step, std::memory_order_release);
 
-    launch_ffn_gpu_hot_batch3_kernel(stream_main, w_ffn->w_gate_gpu, w_ffn->w_up_gpu, d_x_q8_spec[0], d_x_q8_spec[1], d_x_q8_spec[2],
-                                     d_mid_spec[0], d_mid_spec[1], d_mid_spec[2]);
+    launch_ffn_gpu_hot_batch_kernel(stream_main, w_ffn->w_gate_gpu, w_ffn->w_up_gpu, spec.x_q8, spec.mid);
     for (int t = 0; t < N_SPEC_DRAFT; ++t) {
-      cuda_quantize_vec_to_q8K_kernel<BLOCKS_GPU_SLICE><<<1, 32, 0, stream_main>>>(d_mid_spec[t], d_mid_q8_spec[t]);
+      cuda_quantize_vec_to_q8K_kernel<BLOCKS_GPU_SLICE><<<1, 32, 0, stream_main>>>(spec.mid[t], spec.mid_q8[t]);
     }
-    cuda_matvec_q5K_batch3_kernel<BLOCKS_GPU_SLICE><<<640, 256, 0, stream_main>>>(
-        w_ffn->w_down_gpu, d_mid_q8_spec[0], d_mid_q8_spec[1], d_mid_q8_spec[2], d_x_spec[0], d_x_spec[1], d_x_spec[2], D_MODEL, true);
+    cuda_matvec_q5K_batch_kernel<BLOCKS_GPU_SLICE>
+        <<<D_MODEL / 8, 256, 0, stream_main>>>(w_ffn->w_down_gpu, spec.mid_q8, spec.x, D_MODEL, true);
 
     while (ctrl->cpu_done_count.load(std::memory_order_acquire) < 8) _mm_pause();
 
     CUDA_CHECK(cudaMemcpyAsync(d_cpu_partials_spec, dma->y_cpu_partials, sizeof(dma->y_cpu_partials), cudaMemcpyHostToDevice, stream_main));
-    cuda_add_cpu_partials_batch_kernel<<<20, 256, 0, stream_main>>>(d_x_spec[0], d_x_spec[1], d_x_spec[2], d_cpu_partials_spec);
+    cuda_add_cpu_partials_batch_kernel<<<D_MODEL / 256, 256, 0, stream_main>>>(spec.x, d_cpu_partials_spec);
     CUDA_CHECK(cudaStreamSynchronize(stream_main));
 
     for (int w = 0; w < TOTAL_MASK_WORDS; ++w) stats.active_cold_neurons += __builtin_popcountll(dma->active_bitmask[w]);
@@ -548,12 +524,12 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
   }
 }
 
-void Engine::Impl::restore_deltanet_snapshot(int which) {
-  float* snap_state = (which == 0) ? d_deltanet_states_snap0 : d_deltanet_states_snap1;
-  float* snap_hist = (which == 0) ? d_deltanet_hist_snap0 : d_deltanet_hist_snap1;
-  CUDA_CHECK(cudaMemcpyAsync(d_deltanet_states, snap_state, kDeltaNetStateFloats * sizeof(float), cudaMemcpyDeviceToDevice, stream_main));
+// Rewinds the DeltaNet state to just after batch slot `slot` (< N_SPEC_DRAFT - 1).
+void Engine::Impl::restore_deltanet_snapshot(int slot) {
+  CUDA_CHECK(cudaMemcpyAsync(deltanet.state, deltanet.state_snap[slot], kDeltaNetStateFloats * sizeof(float), cudaMemcpyDeviceToDevice,
+                             stream_main));
   CUDA_CHECK(
-      cudaMemcpyAsync(d_deltanet_conv_history, snap_hist, kDeltaNetHistFloats * sizeof(float), cudaMemcpyDeviceToDevice, stream_main));
+      cudaMemcpyAsync(deltanet.hist, deltanet.hist_snap[slot], kDeltaNetHistFloats * sizeof(float), cudaMemcpyDeviceToDevice, stream_main));
   CUDA_CHECK(cudaStreamSynchronize(stream_main));
 }
 
@@ -626,17 +602,19 @@ EndReason Engine::Impl::generate(int max_new_tokens, const SamplingParams& sampl
     const int cur_pos = static_cast<int>(committed.size());
     if (cur_pos + N_SPEC_DRAFT > kv->max_pos()) return EndReason::ContextFull;
 
-    // Without MTP the two trailing batch slots carry the anchor as filler. They are
-    // never verified, and the snapshot restore below discards their model state.
-    int draft0 = anchor, draft1 = anchor;
-    if (options.mtp) {
-      draft0 = mtp_draft_at_pos(d_x, anchor, cur_pos - 1, d_mtp_hidden_chain0, /*compute_argmax=*/true);
-      draft1 = mtp_draft_at_pos(d_mtp_hidden_chain0, draft0, cur_pos, d_mtp_hidden_chain1, /*compute_argmax=*/true);
+    // fed[0] is the anchor, fed[i] the MTP draft for the position after fed[i - 1]. Without
+    // MTP the trailing slots carry the anchor as filler. They are never verified, and the
+    // snapshot restore below discards their model state.
+    int fed[N_SPEC_DRAFT];
+    int pos[N_SPEC_DRAFT];
+    for (int i = 0; i < N_SPEC_DRAFT; ++i) {
+      pos[i] = cur_pos + i;
+      fed[i] = anchor;
+      if (options.mtp && i > 0)
+        fed[i] = mtp_draft_at_pos(i == 1 ? d_x : d_mtp_hidden_chain[i % 2], fed[i - 1], cur_pos + i - 2, d_mtp_hidden_chain[(i + 1) % 2],
+                                  /*compute_argmax=*/true);
     }
-
-    const int pos3[N_SPEC_DRAFT] = {cur_pos, cur_pos + 1, cur_pos + 2};
-    const int fed[N_SPEC_DRAFT] = {anchor, draft0, draft1};
-    run_speculative_batch(pos3, fed);
+    run_speculative_batch(pos, fed);
 
     // Each position's token is a sample from the target model given the tokens
     // before it. A draft is accepted when the sample equals it, so the output
@@ -644,19 +622,12 @@ EndReason Engine::Impl::generate(int max_new_tokens, const SamplingParams& sampl
     // every earlier draft was accepted.
     std::array<int, N_SPEC_DRAFT> real_next{};
     int verified = 0;
-    auto sample_at = [&](int slot) {
-      real_next[slot] = sample_token(d_x_spec[slot], sampling, history);
+    for (int slot = 0; slot < N_SPEC_DRAFT; ++slot) {
+      real_next[slot] = sample_token(spec.x[slot], sampling, history);
       history.output.insert(real_next[slot]);
       if (sampling.repetition_penalty != 1.0f) history.all.insert(real_next[slot]);
-    };
-    sample_at(0);
-    if (options.mtp && real_next[0] == draft0) {
-      verified = 1;
-      sample_at(1);
-      if (real_next[1] == draft1) {
-        verified = 2;
-        sample_at(2);
-      }
+      verified = slot;
+      if (!options.mtp || slot + 1 == N_SPEC_DRAFT || real_next[slot] != fed[slot + 1]) break;
     }
 
     // A stop request or the token budget may land inside the step. Then only
@@ -682,10 +653,12 @@ EndReason Engine::Impl::generate(int max_new_tokens, const SamplingParams& sampl
     stats.tokens += accepted + 1;
     stats.drafts_accepted += verified;
 
-    if (accepted < 2) restore_deltanet_snapshot(accepted);
-    CUDA_CHECK(cudaMemcpy(d_x, d_x_spec[accepted], D_MODEL * sizeof(float), cudaMemcpyDeviceToDevice));
-    if (accepted >= 1) mtp_draft_at_pos(d_x_spec[0], draft0, cur_pos, d_mtp_hidden_chain0, /*compute_argmax=*/false);
-    if (accepted == 2) mtp_draft_at_pos(d_x_spec[1], draft1, cur_pos + 1, d_mtp_hidden_chain0, /*compute_argmax=*/false);
+    if (accepted < N_SPEC_DRAFT - 1) restore_deltanet_snapshot(accepted);
+    CUDA_CHECK(cudaMemcpy(d_x, spec.x[accepted], D_MODEL * sizeof(float), cudaMemcpyDeviceToDevice));
+    // Drafting filled MTP KV for positions after cur_pos - 1 from MTP's own hidden states.
+    // Rewrite the accepted ones from the target model's hidden states.
+    for (int i = 1; i <= accepted; ++i)
+      mtp_draft_at_pos(spec.x[i - 1], fed[i], cur_pos + i - 1, d_mtp_hidden_chain[0], /*compute_argmax=*/false);
 
     for (int i = 0; i <= accepted; ++i) committed.push_back(fed[i]);
     anchor = real_next[accepted];
@@ -708,8 +681,8 @@ std::unique_ptr<Engine> Engine::load(const std::string& repacked_dir, const Engi
   kv_config.window = options.kv_window;
   Engine::Impl* raw = impl.get();
   impl->kv = std::make_unique<KvCache>(kv_config, [raw](const CpuAttnJob& job) { raw->run_cpu_attention(job); });
-  PrefillModel pm{impl->d_deltanet_layers.data(), impl->d_fullattn_layers.data(), impl->d_ffn_layers.data(),    impl->d_mtp,
-                  impl->ram_cpu_neurons,          impl->d_deltanet_states,        impl->d_deltanet_conv_history};
+  PrefillModel pm{impl->d_deltanet_layers.data(), impl->d_fullattn_layers.data(), impl->d_ffn_layers.data(), impl->d_mtp,
+                  impl->ram_cpu_neurons,          impl->deltanet.state,           impl->deltanet.hist};
   impl->prefiller = std::make_unique<Prefiller>(pm, *impl->kv, std::min(options.prefill_batch, impl->kv->window()));
   size_t free_b = 0, total_b = 0;
   cudaMemGetInfo(&free_b, &total_b);

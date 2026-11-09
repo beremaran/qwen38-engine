@@ -68,12 +68,12 @@ int main(int argc, char** argv) {
     x = x * 1664525u + 1013904223u;
     q[i] = ((x >> 8) & 0xFFFF) / 32768.0f - 1.0f;
   }
-  std::vector<float> out((size_t)3 * 8 * ATTN_Q_HEADS * ATTN_PART_STRIDE, 0.f);
+  std::vector<float> out((size_t)N_SPEC_DRAFT * 8 * ATTN_Q_HEADS * ATTN_PART_STRIDE, 0.f);
 
   printf("== CPU cold attention, 8 pinned threads, one layer ==\n");
   printf("%8s %5s %9s %9s %9s %9s\n", "cold", "ntok", "attn ms", "GB/s", "read ms", "read GB/s");
   for (int cold : {16384, 65536, 131072, 262144 - 8}) {
-    for (int ntok : {1, 3}) {
+    for (int ntok : {1, N_SPEC_DRAFT}) {
       CpuAttnJob job;
       job.store = host;
       job.q = q.data();

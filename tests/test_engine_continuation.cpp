@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <fstream>
 
+#include "qwen38_common.hpp"
 #include "src/engine/engine.hpp"
 #include "src/tokenizer/tokenizer.hpp"
 #include "tests/check.hpp"
@@ -64,7 +65,7 @@ int main() {
   CHECK(base.size() == kN);
   {
     const DecodeStats d = engine->decode_stats();
-    CHECK_MSG(d.steps > 0 && d.steps <= kN && d.drafts_proposed == 2 * d.steps && d.drafts_accepted >= 0 &&
+    CHECK_MSG(d.steps > 0 && d.steps <= kN && d.drafts_proposed == (N_SPEC_DRAFT - 1) * d.steps && d.drafts_accepted >= 0 &&
                   d.drafts_accepted <= d.drafts_proposed,
               "implausible decode stats: steps " << d.steps << " proposed " << d.drafts_proposed << " accepted " << d.drafts_accepted);
   }
