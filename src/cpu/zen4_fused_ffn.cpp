@@ -1,5 +1,5 @@
+#include "../../include/qwen38_common.hpp"
 #include "../../include/zen4_kernels.hpp"
-#include "../../qwen38_common.hpp"
 
 namespace qwen38 {
 

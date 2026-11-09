@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#include "../qwen38_common.hpp"
+#include "../include/qwen38_common.hpp"
 
 // Shared by every offline repacker tool: quantizes lossless BF16 safetensors
 // weights into the engine's Q5_K/Q8_K formats and mmaps the safetensors shards.

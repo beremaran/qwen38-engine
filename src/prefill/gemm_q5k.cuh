@@ -2,7 +2,7 @@
 #include <cuda_fp16.h>
 #include <mma.h>
 
-#include "qwen38_common.hpp"
+#include "include/qwen38_common.hpp"
 
 // Prefill GEMM: C[t][n] = sum_k X[t][k] * W[n][k] for a batch of tokens, with W kept in
 // Q5_K and dequantized tile by tile into shared memory, then multiplied on tensor

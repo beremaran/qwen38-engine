@@ -36,13 +36,13 @@ target_link_libraries(qwen38_arch_flags INTERFACE Threads::Threads)
 target_include_directories(qwen38_arch_flags INTERFACE ${CMAKE_SOURCE_DIR})
 
 # --- milestones 1-4 (pre-existing CPU/GPU offload benchmarks, kept as-is) ---
-add_executable(zen4_bench zen4_sparse_ffn_bench.cpp)
+add_executable(zen4_bench tools/zen4_sparse_ffn_bench.cpp)
 target_link_libraries(zen4_bench PRIVATE qwen38_arch_flags OpenMP::OpenMP_CXX)
 
-add_executable(milestone3_bench milestone3_hybrid_bench.cu)
+add_executable(milestone3_bench tools/milestone3_hybrid_bench.cu)
 target_link_libraries(milestone3_bench PRIVATE qwen38_arch_flags)
 
-add_executable(milestone4_pathA milestone4_pathA_bench.cu)
+add_executable(milestone4_pathA tools/milestone4_pathA_bench.cu)
 target_link_libraries(milestone4_pathA PRIVATE qwen38_arch_flags)
 
 # --- milestones 5-6 (offline safetensors -> Q5_K repacker tools) ---
@@ -146,7 +146,7 @@ add_test(NAME check_mtp_head COMMAND check_mtp_head)
 add_test(NAME check_warp_dot COMMAND check_warp_dot)
 set_tests_properties(check_warp_dot PROPERTIES SKIP_RETURN_CODE 77)
 
-add_executable(qwen38_full_bench qwen38_full_64layer_bench.cpp)
+add_executable(qwen38_full_bench tools/qwen38_full_64layer_bench.cpp)
 target_link_libraries(qwen38_full_bench PRIVATE qwen38_engine qwen38_tokenizer)
 
 qwen38_add_test(test_cold_ffn_kernel qwen38_engine)

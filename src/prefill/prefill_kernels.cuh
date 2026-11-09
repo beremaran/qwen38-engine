@@ -1,7 +1,7 @@
 #pragma once
 #include <cuda_fp16.h>
 
-#include "qwen38_common.hpp"
+#include "include/qwen38_common.hpp"
 
 // Batched (many tokens per launch) counterparts of the decode kernels that are not
 // plain matrix products: norms, the DeltaNet conv / recurrence / gates. They compute

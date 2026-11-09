@@ -12,7 +12,7 @@
 #include <thread>
 #include <vector>
 
-#include "qwen38_common.hpp"
+#include "include/qwen38_common.hpp"
 
 #define CUDA_CHECK(call)                                                                          \
   do {                                                                                            \

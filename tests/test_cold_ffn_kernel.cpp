@@ -7,8 +7,8 @@
 #include <random>
 #include <vector>
 
+#include "include/qwen38_common.hpp"
 #include "include/zen4_kernels.hpp"
-#include "qwen38_common.hpp"
 #include "tests/check.hpp"
 
 using namespace qwen38;

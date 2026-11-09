@@ -5,7 +5,7 @@
 #include <cstring>
 #include <thread>
 
-#include "../../qwen38_common.hpp"
+#include "../../include/qwen38_common.hpp"
 #include "src/kv/kv_format.hpp"
 
 // One persistent, core-pinned worker per Zen 4 core. Spins on the shared

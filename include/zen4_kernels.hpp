@@ -1,5 +1,5 @@
 #pragma once
-#include "../qwen38_common.hpp"
+#include "qwen38_common.hpp"
 
 // Zen 4 AVX-512 Q5_K x Q8_K kernels, shared by the CPU engine worker
 // (src/cpu/zen4_fused_ffn.cpp) and the offline repack verification tools

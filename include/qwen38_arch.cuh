@@ -2,7 +2,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include "../qwen38_common.hpp"
+#include "qwen38_common.hpp"
 
 namespace qwen38 {
 

@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <fstream>
 
-#include "qwen38_common.hpp"
+#include "include/qwen38_common.hpp"
 #include "src/engine/engine.hpp"
 #include "src/tokenizer/tokenizer.hpp"
 #include "tests/check.hpp"

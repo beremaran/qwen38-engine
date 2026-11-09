@@ -1,7 +1,7 @@
 #pragma once
 #include <atomic>
 
-#include "qwen38_common.hpp"
+#include "include/qwen38_common.hpp"
 
 namespace qwen38 {
 

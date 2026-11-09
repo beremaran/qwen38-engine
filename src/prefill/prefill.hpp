@@ -5,7 +5,7 @@
 
 #include <memory>
 
-#include "qwen38_common.hpp"
+#include "include/qwen38_common.hpp"
 #include "src/kv/kv_cache.hpp"
 #include "src/prefill/prefill_attention.hpp"
 

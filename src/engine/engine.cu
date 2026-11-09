@@ -18,9 +18,9 @@
 #include <thread>
 #include <unordered_set>
 
+#include "include/qwen38_common.hpp"
 #include "include/qwen38_mtp_kernels.cuh"
 #include "include/zen4_kernels.hpp"
-#include "qwen38_common.hpp"
 #include "src/engine/engine.hpp"
 #include "src/kv/kv_cache.hpp"
 #include "src/prefill/prefill.hpp"
