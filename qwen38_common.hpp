@@ -13,17 +13,17 @@ constexpr int N_LAYERS = 64;
 constexpr int D_MODEL = 5120;  // 20 blocks of 256
 constexpr int D_FFN = 17408;   // 68 blocks of 256
 
-// 4,096 Hot Neurons in VRAM (16 blocks) + 13,312 Cold Neurons on 7800X3D (52 blocks = 1,664/core)
-// Leaves ~6.0 GB of VRAM free on a 16GB RTX 4070 Ti Super for the 262,144 Context Window!
-constexpr int D_FFN_GPU_SLICE = 4096;
-constexpr int D_FFN_CPU_SLICE = 13312;
-constexpr int NEURONS_PER_CORE = D_FFN_CPU_SLICE / 8;       // 1,664 neurons = 26 uint64_t bitmask words/core!
-constexpr int MASK_WORDS_PER_CORE = NEURONS_PER_CORE / 64;  // Exactly 26 words!
-constexpr int TOTAL_MASK_WORDS = D_FFN_CPU_SLICE / 64;      // 208 uint64_t words
+// Hot neurons live in VRAM and run on the GPU; cold neurons are striped over 8 CPU cores.
+constexpr int D_FFN_GPU_SLICE = 5120;
+constexpr int D_FFN_CPU_SLICE = D_FFN - D_FFN_GPU_SLICE;
+constexpr int NEURONS_PER_CORE = D_FFN_CPU_SLICE / 8;
+constexpr int MASK_WORDS_PER_CORE = NEURONS_PER_CORE / 64;
+constexpr int TOTAL_MASK_WORDS = D_FFN_CPU_SLICE / 64;
+static_assert(NEURONS_PER_CORE % 64 == 0, "each core owns whole bitmask words");
 
 constexpr int QK_K = 256;
-constexpr int BLOCKS_PER_COL = D_MODEL / QK_K;            // 20 blocks
-constexpr int BLOCKS_GPU_SLICE = D_FFN_GPU_SLICE / QK_K;  // 16 blocks
+constexpr int BLOCKS_PER_COL = D_MODEL / QK_K;  // 20 blocks
+constexpr int BLOCKS_GPU_SLICE = D_FFN_GPU_SLICE / QK_K;
 
 // DeltaNet (48 layers) & Full Attention (16 layers) constants from config.json
 constexpr int DELTANET_QKV_DIM = 10240;  // 2048 Q + 2048 K + 6144 V
@@ -105,10 +105,10 @@ struct GPUFullAttnWeights {
 
 // Exact VRAM layout for each Layer's GPU FFN + Gate Weights
 struct GPUFFNWeights {
-  block_q5_K w_gate_cpu[D_FFN_CPU_SLICE * BLOCKS_PER_COL];  // [13312, 5120] Q5_K (Evaluated on GPU for bitmask)
-  block_q5_K w_gate_gpu[D_FFN_GPU_SLICE * BLOCKS_PER_COL];  // [4096, 5120]  Q5_K (Top 4,096 Hot Neurons)
-  block_q5_K w_up_gpu[D_FFN_GPU_SLICE * BLOCKS_PER_COL];    // [4096, 5120]  Q5_K (Top 4,096 Hot Neurons)
-  block_q5_K w_down_gpu[D_MODEL * BLOCKS_GPU_SLICE];        // [5120, 4096]  Q5_K (Row-major for fast GPU dot!)
+  block_q5_K w_gate_cpu[D_FFN_CPU_SLICE * BLOCKS_PER_COL];  // [D_FFN_CPU_SLICE, D_MODEL] gate rows of the cold neurons
+  block_q5_K w_gate_gpu[D_FFN_GPU_SLICE * BLOCKS_PER_COL];  // [D_FFN_GPU_SLICE, D_MODEL] hot neurons
+  block_q5_K w_up_gpu[D_FFN_GPU_SLICE * BLOCKS_PER_COL];    // [D_FFN_GPU_SLICE, D_MODEL] hot neurons
+  block_q5_K w_down_gpu[D_MODEL * BLOCKS_GPU_SLICE];        // [D_MODEL, D_FFN_GPU_SLICE] row-major
 };
 
 // lm_head and the native multi-token-prediction (MTP) draft head. Both are

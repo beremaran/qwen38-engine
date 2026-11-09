@@ -3,9 +3,9 @@
 namespace qwen38 {
 
 // Single-token Gate Kernel with Per-Block Energy Compensation (Prevents 64-Layer Norm Shrinkage!)
-static __global__ void cuda_w_gate_vram_13312_kernel(const block_q5_K* __restrict__ w_gate_cpu_slice, const block_q8_K* __restrict__ d_x_q8,
-                                                     float* __restrict__ d_gate_vals, uint64_t* __restrict__ d_active_bitmask,
-                                                     float relative_factor) {
+static __global__ void cuda_cold_gate_kernel(const block_q5_K* __restrict__ w_gate_cpu_slice, const block_q8_K* __restrict__ d_x_q8,
+                                             float* __restrict__ d_gate_vals, uint64_t* __restrict__ d_active_bitmask,
+                                             float relative_factor) {
   const int word_idx = blockIdx.x;
   const int warp_id = threadIdx.x / 32;
   const int lane_id = threadIdx.x % 32;
@@ -62,10 +62,10 @@ static __global__ void cuda_w_gate_vram_13312_kernel(const block_q5_K* __restric
 // 3-Token Batched Gate Kernel with STRICT Per-Token Independence!
 // Each token t=0,1,2 is gated and energy-rescaled purely by its OWN activations;
 // unactivated slots for token t are zeroed to 0.0f so draft tokens NEVER contaminate token 0!
-static __global__ void cuda_w_gate_vram_13312_batch3_kernel(const block_q5_K* __restrict__ w_gate_cpu_slice,
-                                                            const block_q8_K* __restrict__ d_x0_q8, const block_q8_K* __restrict__ d_x1_q8,
-                                                            const block_q8_K* __restrict__ d_x2_q8, float* __restrict__ d_gate_vals_3x,
-                                                            uint64_t* __restrict__ d_active_bitmask, float relative_factor) {
+static __global__ void cuda_cold_gate_batch3_kernel(const block_q5_K* __restrict__ w_gate_cpu_slice, const block_q8_K* __restrict__ d_x0_q8,
+                                                    const block_q8_K* __restrict__ d_x1_q8, const block_q8_K* __restrict__ d_x2_q8,
+                                                    float* __restrict__ d_gate_vals_3x, uint64_t* __restrict__ d_active_bitmask,
+                                                    float relative_factor) {
   const int word_idx = blockIdx.x;
   const int warp_id = threadIdx.x / 32;
   const int lane_id = threadIdx.x % 32;
@@ -136,8 +136,8 @@ static __global__ void cuda_w_gate_vram_13312_batch3_kernel(const block_q5_K* __
   if (threadIdx.x == 0) d_active_bitmask[word_idx] = s_mask;
 }
 
-static __global__ void cuda_gpu_hot4096_mid_kernel(const block_q5_K* __restrict__ w_gate_gpu, const block_q5_K* __restrict__ w_up_gpu,
-                                                   const block_q8_K* __restrict__ d_x_q8, float* __restrict__ d_mid_gpu) {
+static __global__ void cuda_hot_mid_kernel(const block_q5_K* __restrict__ w_gate_gpu, const block_q5_K* __restrict__ w_up_gpu,
+                                           const block_q8_K* __restrict__ d_x_q8, float* __restrict__ d_mid_gpu) {
   const int idx = blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
   const int lane_id = threadIdx.x % 32;
   if (idx < D_FFN_GPU_SLICE) {
@@ -149,11 +149,10 @@ static __global__ void cuda_gpu_hot4096_mid_kernel(const block_q5_K* __restrict_
   }
 }
 
-static __global__ void cuda_gpu_hot4096_mid_batch3_kernel(const block_q5_K* __restrict__ w_gate_gpu,
-                                                          const block_q5_K* __restrict__ w_up_gpu, const block_q8_K* __restrict__ d_x0_q8,
-                                                          const block_q8_K* __restrict__ d_x1_q8, const block_q8_K* __restrict__ d_x2_q8,
-                                                          float* __restrict__ d_mid0_gpu, float* __restrict__ d_mid1_gpu,
-                                                          float* __restrict__ d_mid2_gpu) {
+static __global__ void cuda_hot_mid_batch3_kernel(const block_q5_K* __restrict__ w_gate_gpu, const block_q5_K* __restrict__ w_up_gpu,
+                                                  const block_q8_K* __restrict__ d_x0_q8, const block_q8_K* __restrict__ d_x1_q8,
+                                                  const block_q8_K* __restrict__ d_x2_q8, float* __restrict__ d_mid0_gpu,
+                                                  float* __restrict__ d_mid1_gpu, float* __restrict__ d_mid2_gpu) {
   const int idx = blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
   const int lane_id = threadIdx.x % 32;
   if (idx < D_FFN_GPU_SLICE) {
@@ -172,26 +171,25 @@ static __global__ void cuda_gpu_hot4096_mid_batch3_kernel(const block_q5_K* __re
 
 void launch_ffn_gate_kernel(cudaStream_t stream, const block_q5_K* w_gate_cpu, const block_q8_K* d_x_q8, float* d_gate_vals,
                             uint64_t* d_active_bitmask, float sparsity_threshold) {
-  cuda_w_gate_vram_13312_kernel<<<TOTAL_MASK_WORDS, 256, 0, stream>>>(w_gate_cpu, d_x_q8, d_gate_vals, d_active_bitmask,
-                                                                      sparsity_threshold);
+  cuda_cold_gate_kernel<<<TOTAL_MASK_WORDS, 256, 0, stream>>>(w_gate_cpu, d_x_q8, d_gate_vals, d_active_bitmask, sparsity_threshold);
 }
 
 void launch_ffn_gate_batch3_kernel(cudaStream_t stream, const block_q5_K* w_gate_cpu, const block_q8_K* d_x0_q8, const block_q8_K* d_x1_q8,
                                    const block_q8_K* d_x2_q8, float* d_gate_vals_3x, uint64_t* d_active_bitmask, float sparsity_threshold) {
-  cuda_w_gate_vram_13312_batch3_kernel<<<TOTAL_MASK_WORDS, 256, 0, stream>>>(w_gate_cpu, d_x0_q8, d_x1_q8, d_x2_q8, d_gate_vals_3x,
-                                                                             d_active_bitmask, sparsity_threshold);
+  cuda_cold_gate_batch3_kernel<<<TOTAL_MASK_WORDS, 256, 0, stream>>>(w_gate_cpu, d_x0_q8, d_x1_q8, d_x2_q8, d_gate_vals_3x,
+                                                                     d_active_bitmask, sparsity_threshold);
 }
 
 void launch_ffn_gpu_hot_kernel(cudaStream_t stream, const block_q5_K* w_gate_gpu, const block_q5_K* w_up_gpu, const block_q8_K* d_x_q8,
                                float* d_mid_gpu) {
-  cuda_gpu_hot4096_mid_kernel<<<512, 256, 0, stream>>>(w_gate_gpu, w_up_gpu, d_x_q8, d_mid_gpu);
+  cuda_hot_mid_kernel<<<D_FFN_GPU_SLICE / 8, 256, 0, stream>>>(w_gate_gpu, w_up_gpu, d_x_q8, d_mid_gpu);
 }
 
 void launch_ffn_gpu_hot_batch3_kernel(cudaStream_t stream, const block_q5_K* w_gate_gpu, const block_q5_K* w_up_gpu,
                                       const block_q8_K* d_x0_q8, const block_q8_K* d_x1_q8, const block_q8_K* d_x2_q8, float* d_mid0_gpu,
                                       float* d_mid1_gpu, float* d_mid2_gpu) {
-  cuda_gpu_hot4096_mid_batch3_kernel<<<512, 256, 0, stream>>>(w_gate_gpu, w_up_gpu, d_x0_q8, d_x1_q8, d_x2_q8, d_mid0_gpu, d_mid1_gpu,
-                                                              d_mid2_gpu);
+  cuda_hot_mid_batch3_kernel<<<D_FFN_GPU_SLICE / 8, 256, 0, stream>>>(w_gate_gpu, w_up_gpu, d_x0_q8, d_x1_q8, d_x2_q8, d_mid0_gpu,
+                                                                      d_mid1_gpu, d_mid2_gpu);
 }
 
 }  // namespace qwen38

@@ -119,9 +119,14 @@ struct FileCloser {
 };
 using FilePtr = std::unique_ptr<FILE, FileCloser>;
 
-FilePtr open_file(const std::string& path) {
+// A size mismatch means the file was packed for other layout constants (for example another hot-slice width).
+FilePtr open_file(const std::string& path, size_t expected_bytes) {
   FilePtr f(fopen(path.c_str(), "rb"));
   if (!f) throw std::runtime_error("cannot open " + path);
+  struct stat st;
+  if (fstat(fileno(f.get()), &st) != 0 || (size_t)st.st_size != expected_bytes)
+    throw std::runtime_error(path + " has " + std::to_string(st.st_size) + " bytes, expected " + std::to_string(expected_bytes) +
+                             "; repack the model");
   return f;
 }
 
@@ -248,8 +253,8 @@ void Engine::Impl::load_weights(const std::string& dir) {
   const auto t_ram0 = std::chrono::high_resolution_clock::now();
   {
     const std::string path = dir + "/qwen38_cpu_neurons.bin";
-    FilePtr f = open_file(path);
     const size_t total_bytes = (size_t)N_LAYERS * D_FFN_CPU_SLICE * sizeof(NeuronPacket_Q5K);
+    FilePtr f = open_file(path, total_bytes);
     ram_cpu_neurons = (NeuronPacket_Q5K*)aligned_alloc(2 * 1024 * 1024, total_bytes);
     if (!ram_cpu_neurons) throw std::runtime_error("cannot allocate CPU neuron memory");
     madvise(ram_cpu_neurons, total_bytes, MADV_HUGEPAGE);
@@ -262,7 +267,8 @@ void Engine::Impl::load_weights(const std::string& dir) {
 
   {
     const std::string path = dir + "/qwen38_gpu_weights.bin";
-    FilePtr f = open_file(path);
+    FilePtr f =
+        open_file(path, (N_LAYERS / 4) * (3 * sizeof(GPUDeltaNetWeights) + sizeof(GPUFullAttnWeights)) + N_LAYERS * sizeof(GPUFFNWeights));
     auto tmp_dn = std::make_unique<GPUDeltaNetWeights>();
     auto tmp_fa = std::make_unique<GPUFullAttnWeights>();
     auto tmp_ffn = std::make_unique<GPUFFNWeights>();
@@ -287,7 +293,7 @@ void Engine::Impl::load_weights(const std::string& dir) {
 
   {
     const std::string path = dir + "/qwen38_lm_head.bin";
-    FilePtr f = open_file(path);
+    FilePtr f = open_file(path, (size_t)VOCAB_SIZE * BLOCKS_PER_COL * sizeof(block_q5_K));
     std::vector<block_q5_K> lm_head((size_t)VOCAB_SIZE * BLOCKS_PER_COL);
     read_exact(f.get(), lm_head.data(), sizeof(block_q5_K), lm_head.size(), path);
     CUDA_CHECK(cudaMalloc(&d_lm_head_q5k, lm_head.size() * sizeof(block_q5_K)));
@@ -295,7 +301,7 @@ void Engine::Impl::load_weights(const std::string& dir) {
   }
   {
     const std::string path = dir + "/qwen38_embed_tokens.bin";
-    FilePtr f = open_file(path);
+    FilePtr f = open_file(path, (size_t)VOCAB_SIZE * D_MODEL * sizeof(uint16_t));
     embed_tokens_bf16.resize((size_t)VOCAB_SIZE * D_MODEL);
     read_exact(f.get(), embed_tokens_bf16.data(), sizeof(uint16_t), embed_tokens_bf16.size(), path);
   }
@@ -303,14 +309,14 @@ void Engine::Impl::load_weights(const std::string& dir) {
   CUDA_CHECK(cudaMalloc(&d_mtp_norm_1pw, D_MODEL * sizeof(float)));
   {
     const std::string path = dir + "/qwen38_final_norm.bin";
-    FilePtr f = open_file(path);
+    FilePtr f = open_file(path, D_MODEL * sizeof(float));
     std::vector<float> final_norm(D_MODEL);
     read_exact(f.get(), final_norm.data(), sizeof(float), D_MODEL, path);
     CUDA_CHECK(cudaMemcpy(d_final_norm_1pw, final_norm.data(), D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
   }
   {
     const std::string path = dir + "/qwen38_mtp_head.bin";
-    FilePtr f = open_file(path);
+    FilePtr f = open_file(path, sizeof(MTPHeadWeights));
     auto tmp_mtp = std::make_unique<MTPHeadWeights>();
     read_exact(f.get(), tmp_mtp.get(), sizeof(MTPHeadWeights), 1, path);
     CUDA_CHECK(cudaMemcpy(d_mtp_norm_1pw, tmp_mtp->norm_weight, D_MODEL * sizeof(float), cudaMemcpyHostToDevice));

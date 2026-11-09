@@ -174,7 +174,7 @@ void Prefiller::ffn_layer(cudaStream_t s, int l, int n) {
   Buffers& b = *b_;
   cuda_prefill_rmsnorm_kernel<<<n, 256, 0, s>>>(b.x, dn ? dn->post_attn_layernorm : fa->post_attn_layernorm, nullptr, b.xn_h, D_MODEL, 0);
 
-  // Hot slice: neurons [0, 4096) of the mid vector, weights resident in VRAM.
+  // Hot slice: neurons [0, D_FFN_GPU_SLICE) of the mid vector, weights resident in VRAM.
   launch_gemm_q5k<GemmEpilogue::SiluMulF16, false>(s, b.xn_h, D_MODEL, D_MODEL, n, standard(w->w_gate_gpu, D_MODEL),
                                                    standard(w->w_up_gpu, D_MODEL), D_FFN_GPU_SLICE, b.mid, D_FFN);
   // Cold slice: gate rows are resident; up rows and down columns come from the streamed packets.
