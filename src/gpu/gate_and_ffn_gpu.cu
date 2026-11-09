@@ -28,7 +28,7 @@ static __global__ void cuda_w_gate_vram_13312_kernel(
     }
     __syncthreads();
 
-    for (int n = warp_id; n < 64; n += 8) {
+    for (int n = warp_id; n < 64; n += blockDim.x / 32) {
         int cpu_neuron_idx = word_idx * 64 + n;
         const block_q5_K* row_ptr = w_gate_cpu_slice + (size_t)cpu_neuron_idx * BLOCKS_PER_COL;
 
@@ -95,12 +95,14 @@ static __global__ void cuda_w_gate_vram_13312_batch3_kernel(
     if (threadIdx.x == 0) s_mask = 0ULL;
     __syncthreads();
 
-    for (int n = warp_id; n < 64; n += 8) {
+    for (int n = warp_id; n < 64; n += blockDim.x / 32) {
         int cpu_neuron_idx = word_idx * 64 + n;
         const block_q5_K* row_ptr = w_gate_cpu_slice + (size_t)cpu_neuron_idx * BLOCKS_PER_COL;
 
-        float z0, z1, z2;
-        cuda_warp_dot_q5_K_batch3<BLOCKS_PER_COL>(row_ptr, d_x0_q8, d_x1_q8, d_x2_q8, lane_id, z0, z1, z2);
+        const block_q8_K* const x[3] = {d_x0_q8, d_x1_q8, d_x2_q8};
+        float z[3];
+        cuda_warp_dot_q5_K<BLOCKS_PER_COL, 3>(row_ptr, x, lane_id, z);
+        const float z0 = z[0], z1 = z[1], z2 = z[2];
         if (lane_id == 0) {
             float g[3] = {
                 z0 / (1.0f + expf(-z0)),
@@ -181,9 +183,11 @@ static __global__ void cuda_gpu_hot4096_mid_batch3_kernel(
     const int idx     = blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
     const int lane_id = threadIdx.x % 32;
     if (idx < D_FFN_GPU_SLICE) {
-        float g0, g1, g2, u0, u1, u2;
-        cuda_warp_dot_q5_K_batch3<BLOCKS_PER_COL>(w_gate_gpu + (size_t)idx * BLOCKS_PER_COL, d_x0_q8, d_x1_q8, d_x2_q8, lane_id, g0, g1, g2);
-        cuda_warp_dot_q5_K_batch3<BLOCKS_PER_COL>(w_up_gpu   + (size_t)idx * BLOCKS_PER_COL, d_x0_q8, d_x1_q8, d_x2_q8, lane_id, u0, u1, u2);
+        const block_q8_K* const x[3] = {d_x0_q8, d_x1_q8, d_x2_q8};
+        float g[3], u[3];
+        cuda_warp_dot_q5_K<BLOCKS_PER_COL, 3>(w_gate_gpu + (size_t)idx * BLOCKS_PER_COL, x, lane_id, g);
+        cuda_warp_dot_q5_K<BLOCKS_PER_COL, 3>(w_up_gpu   + (size_t)idx * BLOCKS_PER_COL, x, lane_id, u);
+        const float g0 = g[0], g1 = g[1], g2 = g[2], u0 = u[0], u1 = u[1], u2 = u[2];
         if (lane_id == 0) {
             d_mid0_gpu[idx] = (g0 / (1.0f + expf(-g0))) * u0;
             d_mid1_gpu[idx] = (g1 / (1.0f + expf(-g1))) * u1;

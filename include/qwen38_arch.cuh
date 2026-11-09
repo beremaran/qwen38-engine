@@ -73,123 +73,63 @@ static __global__ void cuda_rmsnorm_and_quant_q8K_kernel(
     }
 }
 
-template<int N_BLOCKS>
-__device__ __forceinline__ float cuda_warp_dot_q5_K(
+// One warp dots a Q5_K row against NT Q8_K vectors, reading each weight once.
+// Lane l owns 4 bytes of every block: sub-block pair c = l / 8, offset 4 * (l % 8),
+// so qs, qh and the activations load as 32-bit words and multiply with dp4a.
+// out[t] is the full dot product on every lane.
+template<int N_BLOCKS, int NT>
+__device__ __forceinline__ void cuda_warp_dot_q5_K(
     const block_q5_K* __restrict__ w_row,
-    const block_q8_K* __restrict__ d_x_q8,
-    int lane_id
+    const block_q8_K* const (&x)[NT],
+    int lane_id,
+    float (&out)[NT]
 ) {
-    float acc = 0.0f;
+    const int c = lane_id >> 3;
+    const int o = (lane_id & 7) * 4;
+    const int is = 2 * c;
+    float acc[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+
+    #pragma unroll 4
     for (int b = 0; b < N_BLOCKS; ++b) {
-        const float d_all = __half2float(*reinterpret_cast<const __half*>(&w_row[b].d))    * d_x_q8[b].d;
-        const float m_all = __half2float(*reinterpret_cast<const __half*>(&w_row[b].dmin)) * d_x_q8[b].d;
-
-        const uint8_t* ql = w_row[b].qs;
-        const uint8_t* qh = w_row[b].qh;
-        const int8_t*  q8 = d_x_q8[b].qs;
-        const uint8_t  qh_byte = qh[lane_id];
-
-        float block_sum = 0.0f;
-        uint8_t u1 = 1, u2 = 2;
-        int is = 0;
+        const block_q5_K& w = w_row[b];
+        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&w.d));
+        int sc1, m1, sc2, m2;
+        if (c < 2) {
+            sc1 = w.scales[is] & 63;     m1 = w.scales[is + 4] & 63;
+            sc2 = w.scales[is + 1] & 63; m2 = w.scales[is + 5] & 63;
+        } else {
+            sc1 = (w.scales[is + 4] & 0xF) | ((w.scales[is - 4] >> 6) << 4);
+            m1  = (w.scales[is + 4] >>  4) | ((w.scales[is - 0] >> 6) << 4);
+            sc2 = (w.scales[is + 5] & 0xF) | ((w.scales[is - 3] >> 6) << 4);
+            m2  = (w.scales[is + 5] >>  4) | ((w.scales[is + 1] >> 6) << 4);
+        }
+        const uint32_t qs = *reinterpret_cast<const uint32_t*>(w.qs + 32 * c + o);
+        const uint32_t qh = *reinterpret_cast<const uint32_t*>(w.qh + o);
+        const int q_lo = int((qs & 0x0F0F0F0Fu) | (((qh >> is) & 0x01010101u) << 4));
+        const int q_hi = int(((qs >> 4) & 0x0F0F0F0Fu) | (((qh >> (is + 1)) & 0x01010101u) << 4));
 
         #pragma unroll
-        for (int j = 0; j < 256; j += 64) {
-            uint8_t sc1, m1, sc2, m2;
-            if (is < 4) {
-                sc1 = w_row[b].scales[is] & 63;     m1 = w_row[b].scales[is + 4] & 63;
-                sc2 = w_row[b].scales[is + 1] & 63; m2 = w_row[b].scales[is + 5] & 63;
-            } else {
-                sc1 = (w_row[b].scales[is + 4] & 0xF) | ((w_row[b].scales[is - 4] >> 6) << 4);
-                m1  = (w_row[b].scales[is + 4] >>  4) | ((w_row[b].scales[is - 0] >> 6) << 4);
-                sc2 = (w_row[b].scales[is + 5] & 0xF) | ((w_row[b].scales[is - 3] >> 6) << 4);
-                m2  = (w_row[b].scales[is + 5] >>  4) | ((w_row[b].scales[is + 1] >> 6) << 4);
-            }
-
-            uint8_t ql_byte = ql[lane_id];
-            int q1 = (ql_byte & 0x0F) + ((qh_byte & u1) ? 16 : 0);
-            int q2 = (ql_byte >>   4) + ((qh_byte & u2) ? 16 : 0);
-
-            int x1 = q8[j + lane_id];
-            int x2 = q8[j + 32 + lane_id];
-
-            block_sum += d_all * (sc1 * (q1 * x1) + sc2 * (q2 * x2))
-                       - m_all * (m1  * x1        + m2  * x2);
-
-            ql += 32;
-            is += 2;
-            u1 <<= 2;
-            u2 <<= 2;
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_K& xb = x[t][b];
+            const int x_lo = *reinterpret_cast<const int*>(xb.qs + 64 * c + o);
+            const int x_hi = *reinterpret_cast<const int*>(xb.qs + 64 * c + 32 + o);
+            const int dot  = sc1 * __dp4a(q_lo, x_lo, 0) + sc2 * __dp4a(q_hi, x_hi, 0);
+            const int mins = m1 * __dp4a(0x01010101, x_lo, 0) + m2 * __dp4a(0x01010101, x_hi, 0);
+            acc[t] += xb.d * (dm.x * float(dot) - dm.y * float(mins));
         }
-        acc += block_sum;
     }
-    return warp_reduce_sum(acc);
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) out[t] = warp_reduce_sum(acc[t]);
 }
 
-// SINGLE-VRAM-READ 3-TOKEN BATCHED WARP DOT PRODUCT!
-// Reads w_row[b] ONCE from GDDR6X VRAM and dots against 3 token activations simultaneously in registers!
 template<int N_BLOCKS>
-__device__ __forceinline__ void cuda_warp_dot_q5_K_batch3(
-    const block_q5_K* __restrict__ w_row,
-    const block_q8_K* __restrict__ d_x0_q8,
-    const block_q8_K* __restrict__ d_x1_q8,
-    const block_q8_K* __restrict__ d_x2_q8,
-    int lane_id,
-    float& out0, float& out1, float& out2
-) {
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
-    for (int b = 0; b < N_BLOCKS; ++b) {
-        const float d_w   = __half2float(*reinterpret_cast<const __half*>(&w_row[b].d));
-        const float min_w = __half2float(*reinterpret_cast<const __half*>(&w_row[b].dmin));
-
-        const float d0 = d_w * d_x0_q8[b].d, m0 = min_w * d_x0_q8[b].d;
-        const float d1 = d_w * d_x1_q8[b].d, m1_s = min_w * d_x1_q8[b].d;
-        const float d2 = d_w * d_x2_q8[b].d, m2_s = min_w * d_x2_q8[b].d;
-
-        const uint8_t* ql = w_row[b].qs;
-        const uint8_t  qh_byte = w_row[b].qh[lane_id];
-
-        const int8_t* q8_0 = d_x0_q8[b].qs;
-        const int8_t* q8_1 = d_x1_q8[b].qs;
-        const int8_t* q8_2 = d_x2_q8[b].qs;
-
-        uint8_t u1 = 1, u2 = 2;
-        int is = 0;
-
-        #pragma unroll
-        for (int j = 0; j < 256; j += 64) {
-            uint8_t sc1, m1, sc2, m2;
-            if (is < 4) {
-                sc1 = w_row[b].scales[is] & 63;     m1 = w_row[b].scales[is + 4] & 63;
-                sc2 = w_row[b].scales[is + 1] & 63; m2 = w_row[b].scales[is + 5] & 63;
-            } else {
-                sc1 = (w_row[b].scales[is + 4] & 0xF) | ((w_row[b].scales[is - 4] >> 6) << 4);
-                m1  = (w_row[b].scales[is + 4] >>  4) | ((w_row[b].scales[is - 0] >> 6) << 4);
-                sc2 = (w_row[b].scales[is + 5] & 0xF) | ((w_row[b].scales[is - 3] >> 6) << 4);
-                m2  = (w_row[b].scales[is + 5] >>  4) | ((w_row[b].scales[is + 1] >> 6) << 4);
-            }
-
-            uint8_t ql_byte = ql[lane_id];
-            int q1 = (ql_byte & 0x0F) + ((qh_byte & u1) ? 16 : 0);
-            int q2 = (ql_byte >>   4) + ((qh_byte & u2) ? 16 : 0);
-
-            int x0_1 = q8_0[j + lane_id], x0_2 = q8_0[j + 32 + lane_id];
-            int x1_1 = q8_1[j + lane_id], x1_2 = q8_1[j + 32 + lane_id];
-            int x2_1 = q8_2[j + lane_id], x2_2 = q8_2[j + 32 + lane_id];
-
-            acc0 += d0   * (sc1 * (q1 * x0_1) + sc2 * (q2 * x0_2)) - m0   * (m1 * x0_1 + m2 * x0_2);
-            acc1 += d1   * (sc1 * (q1 * x1_1) + sc2 * (q2 * x1_2)) - m1_s * (m1 * x1_1 + m2 * x1_2);
-            acc2 += d2   * (sc1 * (q1 * x2_1) + sc2 * (q2 * x2_2)) - m2_s * (m1 * x2_1 + m2 * x2_2);
-
-            ql += 32;
-            is += 2;
-            u1 <<= 2;
-            u2 <<= 2;
-        }
-    }
-    out0 = warp_reduce_sum(acc0);
-    out1 = warp_reduce_sum(acc1);
-    out2 = warp_reduce_sum(acc2);
+__device__ __forceinline__ float cuda_warp_dot_q5_K(const block_q5_K* __restrict__ w_row, const block_q8_K* x_q8, int lane_id) {
+    const block_q8_K* const x[1] = {x_q8};
+    float out[1];
+    cuda_warp_dot_q5_K<N_BLOCKS, 1>(w_row, x, lane_id, out);
+    return out[0];
 }
 
 template<int N_BLOCKS>
@@ -226,8 +166,10 @@ __global__ void cuda_matvec_q5K_batch3_kernel(
     const int row     = blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
     const int lane_id = threadIdx.x % 32;
     if (row < n_rows) {
-        float s0, s1, s2;
-        cuda_warp_dot_q5_K_batch3<N_BLOCKS>(W + (size_t)row * N_BLOCKS, d_x0_q8, d_x1_q8, d_x2_q8, lane_id, s0, s1, s2);
+        const block_q8_K* const x[3] = {d_x0_q8, d_x1_q8, d_x2_q8};
+        float s[3];
+        cuda_warp_dot_q5_K<N_BLOCKS, 3>(W + (size_t)row * N_BLOCKS, x, lane_id, s);
+        const float s0 = s[0], s1 = s[1], s2 = s[2];
         if (lane_id == 0) {
             if (add_residual) {
                 d_out0[row] += s0;
