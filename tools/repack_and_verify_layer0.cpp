@@ -1,157 +1,160 @@
-#include "repack_common.hpp"
-#include "../include/zen4_kernels.hpp"
 #include <numeric>
 
+#include "../include/zen4_kernels.hpp"
+#include "repack_common.hpp"
+
 int main() {
-    using namespace qwen38;
-    printf("=== Qwen 3.8 27B FULL-LAYER (6,144 GPU Hot + 11,264 CPU Sparse) Accuracy Test ===\n\n");
+  using namespace qwen38;
+  printf("=== Qwen 3.8 27B FULL-LAYER (6,144 GPU Hot + 11,264 CPU Sparse) Accuracy Test ===\n\n");
 
-    MappedShard shard1;
-    shard1.open_shard("./model/model-00001-of-00018.safetensors");
-    const uint16_t* bf16_gate = shard1.get_bf16_tensor("model.language_model.layers.0.mlp.gate_proj.weight");
-    const uint16_t* bf16_up   = shard1.get_bf16_tensor("model.language_model.layers.0.mlp.up_proj.weight");
-    const uint16_t* bf16_down = shard1.get_bf16_tensor("model.language_model.layers.0.mlp.down_proj.weight");
+  MappedShard shard1;
+  shard1.open_shard("./model/model-00001-of-00018.safetensors");
+  const uint16_t* bf16_gate = shard1.get_bf16_tensor("model.language_model.layers.0.mlp.gate_proj.weight");
+  const uint16_t* bf16_up = shard1.get_bf16_tensor("model.language_model.layers.0.mlp.up_proj.weight");
+  const uint16_t* bf16_down = shard1.get_bf16_tensor("model.language_model.layers.0.mlp.down_proj.weight");
 
-    // 1. Score all 17,408 neurons by L2 Importance: ||gate_row|| * ||up_row|| * ||down_col||
-    std::vector<float> scores(D_FFN, 0.0f);
-    std::vector<float> down_col_norm_sq(D_FFN, 0.0f);
+  // 1. Score all 17,408 neurons by L2 Importance: ||gate_row|| * ||up_row|| * ||down_col||
+  std::vector<float> scores(D_FFN, 0.0f);
+  std::vector<float> down_col_norm_sq(D_FFN, 0.0f);
 
-    #pragma omp parallel for schedule(static)
-    for (int j = 0; j < D_FFN; ++j) {
-        double g_sq = 0.0, u_sq = 0.0, d_sq = 0.0;
-        const uint16_t* g_row = bf16_gate + (size_t)j * D_MODEL;
-        const uint16_t* u_row = bf16_up   + (size_t)j * D_MODEL;
-        for (int i = 0; i < D_MODEL; ++i) {
-            float g = bf16_to_fp32(g_row[i]);
-            float u = bf16_to_fp32(u_row[i]);
-            float d = bf16_to_fp32(bf16_down[(size_t)i * D_FFN + j]);
-            g_sq += g * g; u_sq += u * u; d_sq += d * d;
-        }
-        scores[j] = (float)(std::sqrt(g_sq) * std::sqrt(u_sq) * std::sqrt(d_sq));
+#pragma omp parallel for schedule(static)
+  for (int j = 0; j < D_FFN; ++j) {
+    double g_sq = 0.0, u_sq = 0.0, d_sq = 0.0;
+    const uint16_t* g_row = bf16_gate + (size_t)j * D_MODEL;
+    const uint16_t* u_row = bf16_up + (size_t)j * D_MODEL;
+    for (int i = 0; i < D_MODEL; ++i) {
+      float g = bf16_to_fp32(g_row[i]);
+      float u = bf16_to_fp32(u_row[i]);
+      float d = bf16_to_fp32(bf16_down[(size_t)i * D_FFN + j]);
+      g_sq += g * g;
+      u_sq += u * u;
+      d_sq += d * d;
     }
+    scores[j] = (float)(std::sqrt(g_sq) * std::sqrt(u_sq) * std::sqrt(d_sq));
+  }
 
-    // Sort neuron indices [0..17407] descending by Hotness Score!
-    std::vector<int> perm(D_FFN);
-    std::iota(perm.begin(), perm.end(), 0);
-    std::sort(perm.begin(), perm.end(), [&](int a, int b) { return scores[a] > scores[b]; });
+  // Sort neuron indices [0..17407] descending by Hotness Score!
+  std::vector<int> perm(D_FFN);
+  std::iota(perm.begin(), perm.end(), 0);
+  std::sort(perm.begin(), perm.end(), [&](int a, int b) { return scores[a] > scores[b]; });
 
-    printf("Top-1 Hottest Neuron Score : %.2f (Neuron #%d)\n", scores[perm[0]], perm[0]);
-    printf("6144th Neuron Cutoff Score : %.2f (Neuron #%d -> GPU VRAM boundary)\n", scores[perm[6143]], perm[6143]);
-    printf("Coldest Neuron Score       : %.2f (Neuron #%d)\n\n", scores[perm[D_FFN - 1]], perm[D_FFN - 1]);
+  printf("Top-1 Hottest Neuron Score : %.2f (Neuron #%d)\n", scores[perm[0]], perm[0]);
+  printf("6144th Neuron Cutoff Score : %.2f (Neuron #%d -> GPU VRAM boundary)\n", scores[perm[6143]], perm[6143]);
+  printf("Coldest Neuron Score       : %.2f (Neuron #%d)\n\n", scores[perm[D_FFN - 1]], perm[D_FFN - 1]);
 
-    // 2. Repack all 17,408 neurons in Hot-Sorted Order (0..6143 = GPU 100% Dense, 6144..17407 = CPU Sparse)
-    NeuronPacket_Q5K* all_packets = (NeuronPacket_Q5K*)aligned_alloc(64, (size_t)D_FFN * sizeof(NeuronPacket_Q5K));
-    block_q5_K* all_w_gate_q5     = (block_q5_K*)aligned_alloc(64, (size_t)D_FFN * BLOCKS_PER_COL * sizeof(block_q5_K));
+  // 2. Repack all 17,408 neurons in Hot-Sorted Order (0..6143 = GPU 100% Dense, 6144..17407 = CPU Sparse)
+  NeuronPacket_Q5K* all_packets = (NeuronPacket_Q5K*)aligned_alloc(64, (size_t)D_FFN * sizeof(NeuronPacket_Q5K));
+  block_q5_K* all_w_gate_q5 = (block_q5_K*)aligned_alloc(64, (size_t)D_FFN * BLOCKS_PER_COL * sizeof(block_q5_K));
 
-    #pragma omp parallel for schedule(static)
-    for (int sorted_idx = 0; sorted_idx < D_FFN; ++sorted_idx) {
-        int orig_j = perm[sorted_idx];
-        float buf[QK_K];
-        const uint16_t* g_row = bf16_gate + (size_t)orig_j * D_MODEL;
-        const uint16_t* u_row = bf16_up   + (size_t)orig_j * D_MODEL;
+#pragma omp parallel for schedule(static)
+  for (int sorted_idx = 0; sorted_idx < D_FFN; ++sorted_idx) {
+    int orig_j = perm[sorted_idx];
+    float buf[QK_K];
+    const uint16_t* g_row = bf16_gate + (size_t)orig_j * D_MODEL;
+    const uint16_t* u_row = bf16_up + (size_t)orig_j * D_MODEL;
 
-        for (int b = 0; b < BLOCKS_PER_COL; ++b) {
-            for (int k = 0; k < QK_K; ++k) buf[k] = bf16_to_fp32(g_row[b * QK_K + k]);
-            quantize_block_q5_K(buf, &all_w_gate_q5[sorted_idx * BLOCKS_PER_COL + b]);
+    for (int b = 0; b < BLOCKS_PER_COL; ++b) {
+      for (int k = 0; k < QK_K; ++k) buf[k] = bf16_to_fp32(g_row[b * QK_K + k]);
+      quantize_block_q5_K(buf, &all_w_gate_q5[sorted_idx * BLOCKS_PER_COL + b]);
 
-            for (int k = 0; k < QK_K; ++k) buf[k] = bf16_to_fp32(u_row[b * QK_K + k]);
-            quantize_block_q5_K(buf, &all_packets[sorted_idx].w_up_row[b]);
+      for (int k = 0; k < QK_K; ++k) buf[k] = bf16_to_fp32(u_row[b * QK_K + k]);
+      quantize_block_q5_K(buf, &all_packets[sorted_idx].w_up_row[b]);
 
-            for (int k = 0; k < QK_K; ++k) {
-                int row_idx = b * QK_K + k;
-                buf[k] = bf16_to_fp32(bf16_down[(size_t)row_idx * D_FFN + orig_j]);
-            }
-            quantize_block_q5_K(buf, &all_packets[sorted_idx].w_down_col[b]);
-        }
+      for (int k = 0; k < QK_K; ++k) {
+        int row_idx = b * QK_K + k;
+        buf[k] = bf16_to_fp32(bf16_down[(size_t)row_idx * D_FFN + orig_j]);
+      }
+      quantize_block_q5_K(buf, &all_packets[sorted_idx].w_down_col[b]);
     }
+  }
 
-    // 3. Compute Full-Layer Ground-Truth BF16 Reference (all 17,408 neurons)
-    alignas(64) float x_fp32[D_MODEL];
-    alignas(64) block_q8_K x_q8[BLOCKS_PER_COL];
-    for (int i = 0; i < D_MODEL; ++i) x_fp32[i] = std::sin(i * 0.13f) * 0.5f;
-    quantize_row_q8_K_5120(x_fp32, x_q8);
+  // 3. Compute Full-Layer Ground-Truth BF16 Reference (all 17,408 neurons)
+  alignas(64) float x_fp32[D_MODEL];
+  alignas(64) block_q8_K x_q8[BLOCKS_PER_COL];
+  for (int i = 0; i < D_MODEL; ++i) x_fp32[i] = std::sin(i * 0.13f) * 0.5f;
+  quantize_row_q8_K_5120(x_fp32, x_q8);
 
-    std::vector<float> mid_bf16(D_FFN);
-    #pragma omp parallel for schedule(static)
-    for (int j = 0; j < D_FFN; ++j) {
-        const uint16_t* g_row = bf16_gate + (size_t)j * D_MODEL;
-        const uint16_t* u_row = bf16_up   + (size_t)j * D_MODEL;
-        float g = 0.f, u = 0.f;
-        for (int i = 0; i < D_MODEL; ++i) {
-            g += bf16_to_fp32(g_row[i]) * x_fp32[i];
-            u += bf16_to_fp32(u_row[i]) * x_fp32[i];
-        }
-        mid_bf16[j] = (g / (1.0f + std::exp(-g))) * u;
+  std::vector<float> mid_bf16(D_FFN);
+#pragma omp parallel for schedule(static)
+  for (int j = 0; j < D_FFN; ++j) {
+    const uint16_t* g_row = bf16_gate + (size_t)j * D_MODEL;
+    const uint16_t* u_row = bf16_up + (size_t)j * D_MODEL;
+    float g = 0.f, u = 0.f;
+    for (int i = 0; i < D_MODEL; ++i) {
+      g += bf16_to_fp32(g_row[i]) * x_fp32[i];
+      u += bf16_to_fp32(u_row[i]) * x_fp32[i];
     }
+    mid_bf16[j] = (g / (1.0f + std::exp(-g))) * u;
+  }
 
-    std::vector<float> y_ref_full(D_MODEL, 0.0f);
-    #pragma omp parallel for schedule(static)
-    for (int r = 0; r < D_MODEL; ++r) {
-        const uint16_t* d_row = bf16_down + (size_t)r * D_FFN;
-        float sum = 0.f;
-        for (int j = 0; j < D_FFN; ++j) sum += bf16_to_fp32(d_row[j]) * mid_bf16[j];
-        y_ref_full[r] = sum;
-    }
+  std::vector<float> y_ref_full(D_MODEL, 0.0f);
+#pragma omp parallel for schedule(static)
+  for (int r = 0; r < D_MODEL; ++r) {
+    const uint16_t* d_row = bf16_down + (size_t)r * D_FFN;
+    float sum = 0.f;
+    for (int j = 0; j < D_FFN; ++j) sum += bf16_to_fp32(d_row[j]) * mid_bf16[j];
+    y_ref_full[r] = sum;
+  }
 
-    // 4. Evaluate GPU Slice (First 6,144 Hot Neurons - 100% Dense in VRAM)
-    alignas(64) float y_gpu_dense[D_MODEL] = {0};
-    for (int j = 0; j < D_FFN_GPU_SLICE; ++j) {
-        float g_q5 = avx512_vec_dot_q5_K_q8_K_5120_fast(&all_w_gate_q5[j * BLOCKS_PER_COL], x_q8);
-        float silu_g = g_q5 / (1.0f + std::exp(-g_q5));
-        float u_q5 = avx512_vec_dot_q5_K_q8_K_5120_fast(all_packets[j].w_up_row, x_q8);
-        avx512_vec_mad_1x_q5_K_5120(y_gpu_dense, all_packets[j].w_down_col, silu_g * u_q5);
-    }
+  // 4. Evaluate GPU Slice (First 6,144 Hot Neurons - 100% Dense in VRAM)
+  alignas(64) float y_gpu_dense[D_MODEL] = {0};
+  for (int j = 0; j < D_FFN_GPU_SLICE; ++j) {
+    float g_q5 = avx512_vec_dot_q5_K_q8_K_5120_fast(&all_w_gate_q5[j * BLOCKS_PER_COL], x_q8);
+    float silu_g = g_q5 / (1.0f + std::exp(-g_q5));
+    float u_q5 = avx512_vec_dot_q5_K_q8_K_5120_fast(all_packets[j].w_up_row, x_q8);
+    avx512_vec_mad_1x_q5_K_5120(y_gpu_dense, all_packets[j].w_down_col, silu_g * u_q5);
+  }
 
-    // 5. Evaluate CPU Slice (Remaining 11,264 Cold Neurons) at Varying Gate Sparsities
-    std::vector<float> cpu_gates(D_FFN_CPU_SLICE);
-    std::vector<float> cpu_gates_abs(D_FFN_CPU_SLICE);
+  // 5. Evaluate CPU Slice (Remaining 11,264 Cold Neurons) at Varying Gate Sparsities
+  std::vector<float> cpu_gates(D_FFN_CPU_SLICE);
+  std::vector<float> cpu_gates_abs(D_FFN_CPU_SLICE);
+  for (int j = 0; j < D_FFN_CPU_SLICE; ++j) {
+    int s_idx = D_FFN_GPU_SLICE + j;
+    float g_q5 = avx512_vec_dot_q5_K_q8_K_5120_fast(&all_w_gate_q5[s_idx * BLOCKS_PER_COL], x_q8);
+    float silu_g = g_q5 / (1.0f + std::exp(-g_q5));
+    cpu_gates[j] = silu_g;
+    cpu_gates_abs[j] = std::abs(silu_g);
+  }
+  std::sort(cpu_gates_abs.begin(), cpu_gates_abs.end(), std::greater<float>());
+
+  printf("| CPU Slice Sparsity | Total Layer Active | Full-Layer Cosine Sim vs BF16 | Rel L2 Error |\n");
+  printf("|--------------------|--------------------|-------------------------------|--------------|\n");
+
+  float cpu_ratios[] = {1.00f, 0.65f, 0.50f, 0.40f, 0.35f};
+  for (float ratio : cpu_ratios) {
+    int k_idx = std::min((int)(D_FFN_CPU_SLICE * ratio), D_FFN_CPU_SLICE - 1);
+    float thresh = (ratio >= 1.0f) ? -1.0f : cpu_gates_abs[k_idx];
+
+    alignas(64) float y_total[D_MODEL];
+    std::memcpy(y_total, y_gpu_dense, sizeof(y_total));
+
+    int cpu_active = 0;
     for (int j = 0; j < D_FFN_CPU_SLICE; ++j) {
+      if (std::abs(cpu_gates[j]) >= thresh) {
+        cpu_active++;
         int s_idx = D_FFN_GPU_SLICE + j;
-        float g_q5 = avx512_vec_dot_q5_K_q8_K_5120_fast(&all_w_gate_q5[s_idx * BLOCKS_PER_COL], x_q8);
-        float silu_g = g_q5 / (1.0f + std::exp(-g_q5));
-        cpu_gates[j] = silu_g;
-        cpu_gates_abs[j] = std::abs(silu_g);
-    }
-    std::sort(cpu_gates_abs.begin(), cpu_gates_abs.end(), std::greater<float>());
-
-    printf("| CPU Slice Sparsity | Total Layer Active | Full-Layer Cosine Sim vs BF16 | Rel L2 Error |\n");
-    printf("|--------------------|--------------------|-------------------------------|--------------|\n");
-
-    float cpu_ratios[] = {1.00f, 0.65f, 0.50f, 0.40f, 0.35f};
-    for (float ratio : cpu_ratios) {
-        int k_idx = std::min((int)(D_FFN_CPU_SLICE * ratio), D_FFN_CPU_SLICE - 1);
-        float thresh = (ratio >= 1.0f) ? -1.0f : cpu_gates_abs[k_idx];
-
-        alignas(64) float y_total[D_MODEL];
-        std::memcpy(y_total, y_gpu_dense, sizeof(y_total));
-
-        int cpu_active = 0;
-        for (int j = 0; j < D_FFN_CPU_SLICE; ++j) {
-            if (std::abs(cpu_gates[j]) >= thresh) {
-                cpu_active++;
-                int s_idx = D_FFN_GPU_SLICE + j;
-                float u_j = avx512_vec_dot_q5_K_q8_K_5120_fast(all_packets[s_idx].w_up_row, x_q8);
-                avx512_vec_mad_1x_q5_K_5120(y_total, all_packets[s_idx].w_down_col, cpu_gates[j] * u_j);
-            }
-        }
-
-        double dot = 0.0, norm_ref = 0.0, norm_test = 0.0, diff_sq = 0.0;
-        for (int i = 0; i < D_MODEL; ++i) {
-            dot       += (double)y_ref_full[i] * y_total[i];
-            norm_ref  += (double)y_ref_full[i] * y_ref_full[i];
-            norm_test += (double)y_total[i] * y_total[i];
-            double d   = (double)y_ref_full[i] - y_total[i];
-            diff_sq   += d * d;
-        }
-        double cos_sim = dot / (std::sqrt(norm_ref) * std::sqrt(norm_test));
-        double rel_err = std::sqrt(diff_sq / norm_ref);
-
-        int total_active = D_FFN_GPU_SLICE + cpu_active;
-        printf("| %16.0f%%  | %5d / 17408 (%2.0f%%) |                     %.6f  |     %.4f   |\n",
-               ratio * 100.0f, total_active, 100.0f * total_active / D_FFN, cos_sim, rel_err);
+        float u_j = avx512_vec_dot_q5_K_q8_K_5120_fast(all_packets[s_idx].w_up_row, x_q8);
+        avx512_vec_mad_1x_q5_K_5120(y_total, all_packets[s_idx].w_down_col, cpu_gates[j] * u_j);
+      }
     }
 
-    free(all_packets);
-    free(all_w_gate_q5);
-    return 0;
+    double dot = 0.0, norm_ref = 0.0, norm_test = 0.0, diff_sq = 0.0;
+    for (int i = 0; i < D_MODEL; ++i) {
+      dot += (double)y_ref_full[i] * y_total[i];
+      norm_ref += (double)y_ref_full[i] * y_ref_full[i];
+      norm_test += (double)y_total[i] * y_total[i];
+      double d = (double)y_ref_full[i] - y_total[i];
+      diff_sq += d * d;
+    }
+    double cos_sim = dot / (std::sqrt(norm_ref) * std::sqrt(norm_test));
+    double rel_err = std::sqrt(diff_sq / norm_ref);
+
+    int total_active = D_FFN_GPU_SLICE + cpu_active;
+    printf("| %16.0f%%  | %5d / 17408 (%2.0f%%) |                     %.6f  |     %.4f   |\n", ratio * 100.0f, total_active,
+           100.0f * total_active / D_FFN, cos_sim, rel_err);
+  }
+
+  free(all_packets);
+  free(all_w_gate_q5);
+  return 0;
 }

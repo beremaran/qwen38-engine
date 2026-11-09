@@ -49,10 +49,14 @@ int main() {
     return 77;
   }
   const std::vector<Reference> references = {
-      {"The capital of France is", 5, {11751, 13, 198, 760, 6511, 314, 9564, 369, 19241, 13, 198, 760, 6511, 314, 14898, 369, 21047, 13, 198, 760, 6511, 314, 17163, 369}},
-      {"Write a Python function that returns the n-th Fibonacci number. def fib(n):", 16,
-       {271, 248068, 198, 760, 1156, 6587, 264, 12654, 709, 421, 4523, 279, 307, 7324, 76938, 1324, 13, 6558, 728, 3165, 264, 4101, 11, 4145}},
-      {long_prompt(), 144, {271, 760, 11316, 421, 32726, 52237, 369, 25, 2972, 623, 220, 16, 24, 15, 20, 16993, 52237, 4501, 2943, 15228, 421, 5324, 20665, 159029}},
+      {"The capital of France is", 5, {11751, 13,  198,   760, 6511,  314, 9564, 369, 19241, 13,  198,   760,
+                                       6511,  314, 14898, 369, 21047, 13,  198,  760, 6511,  314, 17163, 369}},
+      {"Write a Python function that returns the n-th Fibonacci number. def fib(n):", 16, {271, 248068, 198,   760,  1156, 6587,
+                                                                                           264, 12654,  709,   421,  4523, 279,
+                                                                                           307, 7324,   76938, 1324, 13,   6558,
+                                                                                           728, 3165,   264,   4101, 11,   4145}},
+      {long_prompt(), 144, {271, 760, 11316, 421,   32726, 52237, 369,  25,    2972, 623,  220,   16,
+                            24,  15,  20,    16993, 52237, 4501,  2943, 15228, 421,  5324, 20665, 159029}},
   };
 
   const auto tok = Tokenizer::load("model/tokenizer.json");
@@ -74,7 +78,8 @@ int main() {
     });
     int first_diff = 0;
     while (first_diff < (int)out.size() && first_diff < (int)ref.greedy.size() && out[first_diff] == ref.greedy[first_diff]) ++first_diff;
-    CHECK_MSG(first_diff >= kMustMatch, "prompt of " << ids.size() << " tokens diverges from the token-by-token prefill at output " << first_diff);
+    CHECK_MSG(first_diff >= kMustMatch,
+              "prompt of " << ids.size() << " tokens diverges from the token-by-token prefill at output " << first_diff);
   }
   return qwen38_test::finish();
 }

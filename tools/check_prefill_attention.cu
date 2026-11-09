@@ -12,13 +12,13 @@
 
 using namespace qwen38;
 
-#define CUDA_CHECK(call)                                                                               \
-  do {                                                                                                 \
-    cudaError_t err = call;                                                                            \
-    if (err != cudaSuccess) {                                                                          \
+#define CUDA_CHECK(call)                                                                                  \
+  do {                                                                                                    \
+    cudaError_t err = call;                                                                               \
+    if (err != cudaSuccess) {                                                                             \
       fprintf(stderr, "\n[FATAL CUDA ERROR] %s:%d -> %s\n", __FILE__, __LINE__, cudaGetErrorString(err)); \
-      exit(1);                                                                                         \
-    }                                                                                                  \
+      exit(1);                                                                                            \
+    }                                                                                                     \
   } while (0)
 
 static float rnd(uint32_t i) {
@@ -59,8 +59,8 @@ int main() {
   // Reference: a cache whose ring holds everything, filled and queried one token at a time.
   KvCache ref({NPOS, NPOS}, [](const CpuAttnJob&) {});
   // Process all queries (norm+RoPE in place) and fill K/V for every position.
-  cuda_attn_process_q_k_kernel<<<dim3(24, NPOS), 256>>>(d_qz, d_kraw, d_vraw, d_qn, d_kn, ref.ring_layer(0), ref.ring_size(), 0, ATTN_QZ_DIM,
-                                                       ATTN_KV_DIM, true);
+  cuda_attn_process_q_k_kernel<<<dim3(24, NPOS), 256>>>(d_qz, d_kraw, d_vraw, d_qn, d_kn, ref.ring_layer(0), ref.ring_size(), 0,
+                                                        ATTN_QZ_DIM, ATTN_KV_DIM, true);
   CUDA_CHECK(cudaDeviceSynchronize());
   std::vector<float> ref_out_all((size_t)NPOS * ATTN_Q_DIM);
   for (int p = 0; p < NPOS; ++p) {
@@ -71,7 +71,9 @@ int main() {
   }
 
   // Under test: processed queries are identical (same kernel); K/V go to a small-window cache chunk by chunk.
-  struct Case { int window, batch, chunk; };
+  struct Case {
+    int window, batch, chunk;
+  };
   const Case cases[] = {{1024, 700, 4096}, {64, 40, 32}, {64, 61, 64}, {100, 100, 48}, {300, 128, 4096}, {37, 37, 16}};
   bool ok = true;
   for (const Case& c : cases) {
@@ -83,8 +85,8 @@ int main() {
     for (int p0 = 0; p0 < NPOS; p0 += c.batch) {
       const int n = std::min(c.batch, NPOS - p0);
       // K/V of this batch into the ring (queries were already processed above).
-      cuda_attn_process_q_k_kernel<<<dim3(24, n), 256>>>(nullptr, d_kraw + (size_t)p0 * ATTN_KV_DIM, d_vraw + (size_t)p0 * ATTN_KV_DIM, d_qn, d_kn,
-                                                          kv.ring_layer(0), kv.ring_size(), p0, 0, ATTN_KV_DIM, false);
+      cuda_attn_process_q_k_kernel<<<dim3(24, n), 256>>>(nullptr, d_kraw + (size_t)p0 * ATTN_KV_DIM, d_vraw + (size_t)p0 * ATTN_KV_DIM,
+                                                         d_qn, d_kn, kv.ring_layer(0), kv.ring_size(), p0, 0, ATTN_KV_DIM, false);
       kv.write_through(0, 0, p0, n);
       pa.run(0, kv, 0, d_qz + (size_t)p0 * ATTN_QZ_DIM, n, p0, d_out);
       CUDA_CHECK(cudaDeviceSynchronize());

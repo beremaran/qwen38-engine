@@ -1,5 +1,3 @@
-#include "src/kv/kv_cache.hpp"
-
 #include <cuda_fp16.h>
 
 #include <algorithm>
@@ -7,6 +5,8 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+
+#include "src/kv/kv_cache.hpp"
 
 namespace qwen38 {
 
@@ -146,7 +146,8 @@ __global__ void cuda_kv_attn_merge_kernel(const float* __restrict__ part, int n_
 
 }  // namespace
 
-KvCache::KvCache(const KvConfig& config, CpuRunner run_cpu) : window_(config.window), max_pos_(config.max_pos), run_cpu_(std::move(run_cpu)) {
+KvCache::KvCache(const KvConfig& config, CpuRunner run_cpu)
+    : window_(config.window), max_pos_(config.max_pos), run_cpu_(std::move(run_cpu)) {
   if (window_ < 2 * N_SPEC_DRAFT) throw std::invalid_argument("kv window too small: " + std::to_string(window_));
   if (max_pos_ < window_) window_ = max_pos_;
   ring_size_ = std::min(max_pos_, window_ + N_SPEC_DRAFT);
@@ -191,7 +192,8 @@ void KvCache::write_through(cudaStream_t stream, int layer, int pos0, int n) {
 void KvCache::attend(cudaStream_t stream, int layer, int n, const int pos[], float* const d_qz[], float* const d_out[]) {
   if (n < 1 || n > N_SPEC_DRAFT) throw std::invalid_argument("attend: bad token count " + std::to_string(n));
   for (int t = 0; t < n; ++t) {
-    if (pos[t] != pos[0] + t || pos[t] < 0 || pos[t] >= max_pos_) throw std::invalid_argument("attend: positions must be consecutive and in range");
+    if (pos[t] != pos[0] + t || pos[t] < 0 || pos[t] >= max_pos_)
+      throw std::invalid_argument("attend: positions must be consecutive and in range");
   }
   write_through(stream, layer, pos[0], n);
 
@@ -230,7 +232,7 @@ void KvCache::attend(cudaStream_t stream, int layer, int n, const int pos[], flo
 
   for (int t = 0; t < n; ++t) {
     cuda_kv_attn_merge_kernel<<<ATTN_Q_HEADS, ATTN_HEAD_DIM, 0, stream>>>(d_part_ + (size_t)t * KV_PART_SLOTS * kPartFloats, n_hot[t],
-                                                                         cold > 0 ? 1 : 0, d_qz[t], d_out[t]);
+                                                                          cold > 0 ? 1 : 0, d_qz[t], d_out[t]);
   }
 }
 

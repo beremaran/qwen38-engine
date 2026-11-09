@@ -1,5 +1,3 @@
-#include "src/prefill/prefill.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -7,6 +5,7 @@
 
 #include "include/qwen38_attn_kernels.cuh"
 #include "src/prefill/gemm_q5k.cuh"
+#include "src/prefill/prefill.hpp"
 #include "src/prefill/prefill_kernels.cuh"
 
 namespace qwen38 {
@@ -42,21 +41,21 @@ Q5KMatrix standard(const block_q5_K* rows, int k) {
 
 struct Prefiller::Buffers {
   int max_batch;
-  float* x;         // residual stream [B][D_MODEL]
-  float* emb;       // input embeddings [B][D_MODEL], kept for the MTP head
-  float* xn_f;      // normed input, fp32 [B][D_MODEL]
-  __half* xn_h;     // normed input, fp16 [B][D_MODEL]
-  float* qkv;       // DeltaNet qkv [B][10240] / attention qz [B][12288]
-  float* z;         // DeltaNet z [B][6144]
-  float* k_raw;     // [B][ATTN_KV_DIM]
+  float* x;      // residual stream [B][D_MODEL]
+  float* emb;    // input embeddings [B][D_MODEL], kept for the MTP head
+  float* xn_f;   // normed input, fp32 [B][D_MODEL]
+  __half* xn_h;  // normed input, fp16 [B][D_MODEL]
+  float* qkv;    // DeltaNet qkv [B][10240] / attention qz [B][12288]
+  float* z;      // DeltaNet z [B][6144]
+  float* k_raw;  // [B][ATTN_KV_DIM]
   float* v_raw;
-  __half* attn_h;   // gated attention / DeltaNet output [B][6144]
-  __half* mid;      // FFN mid activations [B][D_FFN]
-  float* alpha;     // [B][48]
+  __half* attn_h;  // gated attention / DeltaNet output [B][6144]
+  __half* mid;     // FFN mid activations [B][D_FFN]
+  float* alpha;    // [B][48]
   float* beta;
-  __half* concat_h; // MTP fc input [B][2*D_MODEL]
-  float* cur;       // MTP fc output [B][D_MODEL]
-  float* hshift;    // hidden states shifted by one position [B][D_MODEL]
+  __half* concat_h;  // MTP fc input [B][2*D_MODEL]
+  float* cur;        // MTP fc output [B][D_MODEL]
+  float* hshift;     // hidden states shifted by one position [B][D_MODEL]
   NeuronPacket_Q5K* packets[2];
   cudaStream_t copy_stream;
   cudaEvent_t packets_ready[2];
@@ -90,8 +89,9 @@ struct Prefiller::Buffers {
   }
 
   ~Buffers() {
-    for (void* p : {(void*)x, (void*)emb, (void*)xn_f, (void*)xn_h, (void*)qkv, (void*)z, (void*)k_raw, (void*)v_raw, (void*)attn_h, (void*)mid,
-                    (void*)alpha, (void*)beta, (void*)concat_h, (void*)cur, (void*)hshift, (void*)packets[0], (void*)packets[1]}) {
+    for (void* p :
+         {(void*)x, (void*)emb, (void*)xn_f, (void*)xn_h, (void*)qkv, (void*)z, (void*)k_raw, (void*)v_raw, (void*)attn_h, (void*)mid,
+          (void*)alpha, (void*)beta, (void*)concat_h, (void*)cur, (void*)hshift, (void*)packets[0], (void*)packets[1]}) {
       cudaFree(p);
     }
     for (int i = 0; i < 2; ++i) {
@@ -105,9 +105,11 @@ struct Prefiller::Buffers {
 
 Prefiller::Prefiller(const PrefillModel& model, KvCache& kv, int max_batch)
     : model_(model), kv_(kv), max_batch_(max_batch), attention_(max_batch, kAttnChunkPositions) {
-  if (max_batch < 1 || max_batch > kv.ring_size()) throw std::invalid_argument("prefill batch must be in [1, kv ring size]: " + std::to_string(max_batch));
+  if (max_batch < 1 || max_batch > kv.ring_size())
+    throw std::invalid_argument("prefill batch must be in [1, kv ring size]: " + std::to_string(max_batch));
   b_ = std::make_unique<Buffers>(max_batch);
-  PF_CUDA_CHECK(cudaHostRegister(const_cast<NeuronPacket_Q5K*>(model.host_packets), (size_t)N_LAYERS * kLayerPacketBytes, cudaHostRegisterDefault));
+  PF_CUDA_CHECK(
+      cudaHostRegister(const_cast<NeuronPacket_Q5K*>(model.host_packets), (size_t)N_LAYERS * kLayerPacketBytes, cudaHostRegisterDefault));
   b_->host_registered = model.host_packets;
 }
 
@@ -124,8 +126,8 @@ void Prefiller::prefetch_packets(int l) {
   if (l >= N_LAYERS) return;
   const int buf = l % 2;
   PF_CUDA_CHECK(cudaStreamWaitEvent(b_->copy_stream, b_->packets_free[buf]));
-  PF_CUDA_CHECK(cudaMemcpyAsync(b_->packets[buf], model_.host_packets + (size_t)l * D_FFN_CPU_SLICE, kLayerPacketBytes, cudaMemcpyHostToDevice,
-                                b_->copy_stream));
+  PF_CUDA_CHECK(cudaMemcpyAsync(b_->packets[buf], model_.host_packets + (size_t)l * D_FFN_CPU_SLICE, kLayerPacketBytes,
+                                cudaMemcpyHostToDevice, b_->copy_stream));
   PF_CUDA_CHECK(cudaEventRecord(b_->packets_ready[buf], b_->copy_stream));
 }
 
@@ -133,32 +135,36 @@ void Prefiller::deltanet_layer(cudaStream_t s, int l, int dn_idx, int n) {
   const GPUDeltaNetWeights* w = model_.deltanet[l];
   Buffers& b = *b_;
   cuda_prefill_rmsnorm_kernel<<<n, 256, 0, s>>>(b.x, w->input_layernorm, b.xn_f, b.xn_h, D_MODEL, 0);
-  launch_gemm_q5k<GemmEpilogue::StoreF32, false>(s, b.xn_h, D_MODEL, D_MODEL, n, standard(w->in_proj_qkv, D_MODEL), {}, DELTANET_QKV_DIM, b.qkv,
-                                                 DELTANET_QKV_DIM);
+  launch_gemm_q5k<GemmEpilogue::StoreF32, false>(s, b.xn_h, D_MODEL, D_MODEL, n, standard(w->in_proj_qkv, D_MODEL), {}, DELTANET_QKV_DIM,
+                                                 b.qkv, DELTANET_QKV_DIM);
   launch_gemm_q5k<GemmEpilogue::StoreF32, false>(s, b.xn_h, D_MODEL, D_MODEL, n, standard(w->in_proj_z, D_MODEL), {}, DELTANET_Z_DIM, b.z,
                                                  DELTANET_Z_DIM);
-  cuda_prefill_deltanet_gates_kernel<<<dim3(DELTANET_V_HEADS, n), 128, 0, s>>>(b.xn_f, w->in_proj_a, w->in_proj_b, w->A_log, w->dt_bias, b.alpha,
-                                                                              b.beta);
+  cuda_prefill_deltanet_gates_kernel<<<dim3(DELTANET_V_HEADS, n), 128, 0, s>>>(b.xn_f, w->in_proj_a, w->in_proj_b, w->A_log, w->dt_bias,
+                                                                               b.alpha, b.beta);
   float* state = model_.deltanet_states + (size_t)dn_idx * (DELTANET_V_HEADS * 128 * 128);
   float* hist = model_.deltanet_conv_history + (size_t)dn_idx * (DELTANET_QKV_DIM * (CONV_KERNEL - 1));
   cuda_prefill_deltanet_conv_kernel<<<DELTANET_QKV_DIM / 128, 128, 0, s>>>(w->conv1d_weight, b.qkv, hist, n);
   cuda_prefill_deltanet_recurrent_kernel<<<DELTANET_V_HEADS, 128, 0, s>>>(b.qkv, b.z, b.alpha, b.beta, w->norm_weight, state, b.attn_h, n);
-  launch_gemm_q5k<GemmEpilogue::AddF32, false>(s, b.attn_h, DELTANET_Z_DIM, DELTANET_Z_DIM, n, standard(w->out_proj, DELTANET_Z_DIM), {}, D_MODEL, b.x,
-                                               D_MODEL);
+  launch_gemm_q5k<GemmEpilogue::AddF32, false>(s, b.attn_h, DELTANET_Z_DIM, DELTANET_Z_DIM, n, standard(w->out_proj, DELTANET_Z_DIM), {},
+                                               D_MODEL, b.x, D_MODEL);
 }
 
 void Prefiller::attention_layer(cudaStream_t s, int l, int fa_idx, int n, int p0) {
   const GPUFullAttnWeights* w = model_.fullattn[l];
   Buffers& b = *b_;
   cuda_prefill_rmsnorm_kernel<<<n, 256, 0, s>>>(b.x, w->input_layernorm, nullptr, b.xn_h, D_MODEL, 0);
-  launch_gemm_q5k<GemmEpilogue::StoreF32, false>(s, b.xn_h, D_MODEL, D_MODEL, n, standard(w->q_proj, D_MODEL), {}, ATTN_QZ_DIM, b.qkv, ATTN_QZ_DIM);
-  launch_gemm_q5k<GemmEpilogue::StoreF32, false>(s, b.xn_h, D_MODEL, D_MODEL, n, standard(w->k_proj, D_MODEL), {}, ATTN_KV_DIM, b.k_raw, ATTN_KV_DIM);
-  launch_gemm_q5k<GemmEpilogue::StoreF32, false>(s, b.xn_h, D_MODEL, D_MODEL, n, standard(w->v_proj, D_MODEL), {}, ATTN_KV_DIM, b.v_raw, ATTN_KV_DIM);
-  cuda_attn_process_q_k_kernel<<<dim3(24, n), 256, 0, s>>>(b.qkv, b.k_raw, b.v_raw, w->q_norm, w->k_norm, kv_.ring_layer(fa_idx), kv_.ring_size(), p0,
-                                                          ATTN_QZ_DIM, ATTN_KV_DIM, true);
+  launch_gemm_q5k<GemmEpilogue::StoreF32, false>(s, b.xn_h, D_MODEL, D_MODEL, n, standard(w->q_proj, D_MODEL), {}, ATTN_QZ_DIM, b.qkv,
+                                                 ATTN_QZ_DIM);
+  launch_gemm_q5k<GemmEpilogue::StoreF32, false>(s, b.xn_h, D_MODEL, D_MODEL, n, standard(w->k_proj, D_MODEL), {}, ATTN_KV_DIM, b.k_raw,
+                                                 ATTN_KV_DIM);
+  launch_gemm_q5k<GemmEpilogue::StoreF32, false>(s, b.xn_h, D_MODEL, D_MODEL, n, standard(w->v_proj, D_MODEL), {}, ATTN_KV_DIM, b.v_raw,
+                                                 ATTN_KV_DIM);
+  cuda_attn_process_q_k_kernel<<<dim3(24, n), 256, 0, s>>>(b.qkv, b.k_raw, b.v_raw, w->q_norm, w->k_norm, kv_.ring_layer(fa_idx),
+                                                           kv_.ring_size(), p0, ATTN_QZ_DIM, ATTN_KV_DIM, true);
   kv_.write_through(s, fa_idx, p0, n);
   attention_.run(s, kv_, fa_idx, b.qkv, n, p0, b.attn_h);
-  launch_gemm_q5k<GemmEpilogue::AddF32, false>(s, b.attn_h, ATTN_Q_DIM, ATTN_Q_DIM, n, standard(w->o_proj, ATTN_Q_DIM), {}, D_MODEL, b.x, D_MODEL);
+  launch_gemm_q5k<GemmEpilogue::AddF32, false>(s, b.attn_h, ATTN_Q_DIM, ATTN_Q_DIM, n, standard(w->o_proj, ATTN_Q_DIM), {}, D_MODEL, b.x,
+                                               D_MODEL);
 }
 
 void Prefiller::ffn_layer(cudaStream_t s, int l, int n) {
@@ -169,17 +175,18 @@ void Prefiller::ffn_layer(cudaStream_t s, int l, int n) {
   cuda_prefill_rmsnorm_kernel<<<n, 256, 0, s>>>(b.x, dn ? dn->post_attn_layernorm : fa->post_attn_layernorm, nullptr, b.xn_h, D_MODEL, 0);
 
   // Hot slice: neurons [0, 4096) of the mid vector, weights resident in VRAM.
-  launch_gemm_q5k<GemmEpilogue::SiluMulF16, false>(s, b.xn_h, D_MODEL, D_MODEL, n, standard(w->w_gate_gpu, D_MODEL), standard(w->w_up_gpu, D_MODEL),
-                                                   D_FFN_GPU_SLICE, b.mid, D_FFN);
+  launch_gemm_q5k<GemmEpilogue::SiluMulF16, false>(s, b.xn_h, D_MODEL, D_MODEL, n, standard(w->w_gate_gpu, D_MODEL),
+                                                   standard(w->w_up_gpu, D_MODEL), D_FFN_GPU_SLICE, b.mid, D_FFN);
   // Cold slice: gate rows are resident; up rows and down columns come from the streamed packets.
   const int buf = l % 2;
   PF_CUDA_CHECK(cudaStreamWaitEvent(s, b.packets_ready[buf]));
   const block_q5_K* packet_blocks = reinterpret_cast<const block_q5_K*>(b.packets[buf]);
   launch_gemm_q5k<GemmEpilogue::SiluMulF16, false>(s, b.xn_h, D_MODEL, D_MODEL, n, standard(w->w_gate_cpu, D_MODEL),
                                                    {packet_blocks, kPacketBlocks}, D_FFN_CPU_SLICE, b.mid + D_FFN_GPU_SLICE, D_FFN);
-  launch_gemm_q5k<GemmEpilogue::AddF32, false>(s, b.mid, D_FFN, D_FFN_GPU_SLICE, n, standard(w->w_down_gpu, D_FFN_GPU_SLICE), {}, D_MODEL, b.x, D_MODEL);
-  launch_gemm_q5k<GemmEpilogue::AddF32, true>(s, b.mid + D_FFN_GPU_SLICE, D_FFN, D_FFN_CPU_SLICE, n, {packet_blocks + BLOCKS_PER_COL, kPacketBlocks}, {},
-                                              D_MODEL, b.x, D_MODEL);
+  launch_gemm_q5k<GemmEpilogue::AddF32, false>(s, b.mid, D_FFN, D_FFN_GPU_SLICE, n, standard(w->w_down_gpu, D_FFN_GPU_SLICE), {}, D_MODEL,
+                                               b.x, D_MODEL);
+  launch_gemm_q5k<GemmEpilogue::AddF32, true>(s, b.mid + D_FFN_GPU_SLICE, D_FFN, D_FFN_CPU_SLICE, n,
+                                              {packet_blocks + BLOCKS_PER_COL, kPacketBlocks}, {}, D_MODEL, b.x, D_MODEL);
   PF_CUDA_CHECK(cudaEventRecord(b.packets_free[buf], s));
 }
 
@@ -196,19 +203,23 @@ void Prefiller::fill_mtp_kv(cudaStream_t s, int n, int p0, const float* d_prev_h
   // last hidden for i = 0, otherwise row i-1 of this batch.
   const int shift = 1 - first;
   if (first == 0) PF_CUDA_CHECK(cudaMemcpyAsync(b.hshift, d_prev_hidden, D_MODEL * sizeof(float), cudaMemcpyDeviceToDevice, s));
-  if (n > 1) PF_CUDA_CHECK(cudaMemcpyAsync(b.hshift + (size_t)shift * D_MODEL, b.x, (size_t)(n - 1) * D_MODEL * sizeof(float), cudaMemcpyDeviceToDevice, s));
+  if (n > 1)
+    PF_CUDA_CHECK(
+        cudaMemcpyAsync(b.hshift + (size_t)shift * D_MODEL, b.x, (size_t)(n - 1) * D_MODEL * sizeof(float), cudaMemcpyDeviceToDevice, s));
   // concat = [rmsnorm(embedding), rmsnorm(hidden)], matching the decode path's order.
-  cuda_prefill_rmsnorm_kernel<<<m, 256, 0, s>>>(b.emb + (size_t)first * D_MODEL, model_.mtp->pre_fc_norm_embedding, nullptr, b.concat_h, MTP_FC_IN_DIM, 0);
-  cuda_prefill_rmsnorm_kernel<<<m, 256, 0, s>>>(b.hshift, model_.mtp->pre_fc_norm_hidden, nullptr, b.concat_h,
-                                                MTP_FC_IN_DIM, D_MODEL);
-  launch_gemm_q5k<GemmEpilogue::StoreF32, false>(s, b.concat_h, MTP_FC_IN_DIM, MTP_FC_IN_DIM, m, standard(model_.mtp->fc_weight, MTP_FC_IN_DIM), {},
-                                                 D_MODEL, b.cur, D_MODEL);
+  cuda_prefill_rmsnorm_kernel<<<m, 256, 0, s>>>(b.emb + (size_t)first * D_MODEL, model_.mtp->pre_fc_norm_embedding, nullptr, b.concat_h,
+                                                MTP_FC_IN_DIM, 0);
+  cuda_prefill_rmsnorm_kernel<<<m, 256, 0, s>>>(b.hshift, model_.mtp->pre_fc_norm_hidden, nullptr, b.concat_h, MTP_FC_IN_DIM, D_MODEL);
+  launch_gemm_q5k<GemmEpilogue::StoreF32, false>(s, b.concat_h, MTP_FC_IN_DIM, MTP_FC_IN_DIM, m,
+                                                 standard(model_.mtp->fc_weight, MTP_FC_IN_DIM), {}, D_MODEL, b.cur, D_MODEL);
   cuda_prefill_rmsnorm_kernel<<<m, 256, 0, s>>>(b.cur, w->input_layernorm, nullptr, b.xn_h, D_MODEL, 0);
-  launch_gemm_q5k<GemmEpilogue::StoreF32, false>(s, b.xn_h, D_MODEL, D_MODEL, m, standard(w->k_proj, D_MODEL), {}, ATTN_KV_DIM, b.k_raw, ATTN_KV_DIM);
-  launch_gemm_q5k<GemmEpilogue::StoreF32, false>(s, b.xn_h, D_MODEL, D_MODEL, m, standard(w->v_proj, D_MODEL), {}, ATTN_KV_DIM, b.v_raw, ATTN_KV_DIM);
+  launch_gemm_q5k<GemmEpilogue::StoreF32, false>(s, b.xn_h, D_MODEL, D_MODEL, m, standard(w->k_proj, D_MODEL), {}, ATTN_KV_DIM, b.k_raw,
+                                                 ATTN_KV_DIM);
+  launch_gemm_q5k<GemmEpilogue::StoreF32, false>(s, b.xn_h, D_MODEL, D_MODEL, m, standard(w->v_proj, D_MODEL), {}, ATTN_KV_DIM, b.v_raw,
+                                                 ATTN_KV_DIM);
   const int pos0 = p0 + first - 1;
-  cuda_attn_process_q_k_kernel<<<dim3(24, m), 256, 0, s>>>(nullptr, b.k_raw, b.v_raw, w->q_norm, w->k_norm, kv_.ring_layer(FULL_ATTN_LAYERS),
-                                                          kv_.ring_size(), pos0, 0, ATTN_KV_DIM, false);
+  cuda_attn_process_q_k_kernel<<<dim3(24, m), 256, 0, s>>>(nullptr, b.k_raw, b.v_raw, w->q_norm, w->k_norm,
+                                                           kv_.ring_layer(FULL_ATTN_LAYERS), kv_.ring_size(), pos0, 0, ATTN_KV_DIM, false);
   kv_.write_through(s, FULL_ATTN_LAYERS, pos0, m);
 }
 

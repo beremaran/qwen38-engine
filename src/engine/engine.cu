@@ -460,8 +460,8 @@ int Engine::Impl::sample_token(float* d_hidden, const SamplingParams& params, co
 int Engine::Impl::mtp_draft_at_pos(const float* d_hidden_prev, int next_token_id, int mtp_pos, float* d_hidden_out, bool compute_argmax) {
   embed_to_device(next_token_id, d_mtp_embed_in);
   launch_mtp_draft_step(stream_main, d_mtp, d_hidden_prev, d_mtp_embed_in, d_mtp_concat, d_mtp_concat_q8, d_mtp_scratch_q8_5120, d_mtp_cur,
-                        d_mtp_cur_norm, d_mtp_cur_q8, d_mtp_qz, d_mtp_kv, d_mtp_attn_out, d_mtp_attn_q8, d_mtp_mid, d_mtp_mid_q8,
-                        *kv, mtp_pos, d_hidden_out);
+                        d_mtp_cur_norm, d_mtp_cur_q8, d_mtp_qz, d_mtp_kv, d_mtp_attn_out, d_mtp_attn_q8, d_mtp_mid, d_mtp_mid_q8, *kv,
+                        mtp_pos, d_hidden_out);
   if (!compute_argmax) {
     CUDA_CHECK(cudaStreamSynchronize(stream_main));
     return -1;
@@ -702,12 +702,14 @@ std::unique_ptr<Engine> Engine::load(const std::string& repacked_dir, const Engi
   kv_config.window = options.kv_window;
   Engine::Impl* raw = impl.get();
   impl->kv = std::make_unique<KvCache>(kv_config, [raw](const CpuAttnJob& job) { raw->run_cpu_attention(job); });
-  PrefillModel pm{impl->d_deltanet_layers.data(), impl->d_fullattn_layers.data(), impl->d_ffn_layers.data(), impl->d_mtp,
-                  impl->ram_cpu_neurons, impl->d_deltanet_states, impl->d_deltanet_conv_history};
+  PrefillModel pm{impl->d_deltanet_layers.data(), impl->d_fullattn_layers.data(), impl->d_ffn_layers.data(),    impl->d_mtp,
+                  impl->ram_cpu_neurons,          impl->d_deltanet_states,        impl->d_deltanet_conv_history};
   impl->prefiller = std::make_unique<Prefiller>(pm, *impl->kv, std::min(options.prefill_batch, impl->kv->window()));
   size_t free_b = 0, total_b = 0;
   cudaMemGetInfo(&free_b, &total_b);
-  fprintf(stderr, "[engine] KV cache: window %d of %d positions, VRAM %.0f MiB, pinned host %.2f GiB; prefill batch %d, VRAM %.0f MiB; VRAM free %.0f MiB\n",
+  fprintf(stderr,
+          "[engine] KV cache: window %d of %d positions, VRAM %.0f MiB, pinned host %.2f GiB; prefill batch %d, VRAM %.0f MiB; VRAM free "
+          "%.0f MiB\n",
           impl->kv->window(), impl->kv->max_pos(), impl->kv->device_bytes() / 1048576.0, impl->kv->host_bytes() / 1073741824.0,
           impl->prefiller->max_batch(), impl->prefiller->device_bytes() / 1048576.0, free_b / 1048576.0);
   impl->reset_sequence();

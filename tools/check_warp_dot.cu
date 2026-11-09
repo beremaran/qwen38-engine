@@ -17,13 +17,13 @@ namespace {
 
 int failures = 0;
 
-#define CUDA_OK(call)                                                             \
-  do {                                                                            \
-    cudaError_t e_ = (call);                                                      \
-    if (e_ != cudaSuccess) {                                                      \
+#define CUDA_OK(call)                                                                 \
+  do {                                                                                \
+    cudaError_t e_ = (call);                                                          \
+    if (e_ != cudaSuccess) {                                                          \
       std::fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); \
-      return 1;                                                                   \
-    }                                                                             \
+      return 1;                                                                       \
+    }                                                                                 \
   } while (0)
 
 void make_x(std::mt19937& rng, std::vector<block_q8_K>& x, int kind) {

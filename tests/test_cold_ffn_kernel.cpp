@@ -17,8 +17,12 @@ namespace {
 
 constexpr int kNeurons = 97;  // more than one tile, not a multiple of any tile size
 
-uint16_t to_half(float f) { return _cvtss_sh(f, 0); }
-float from_half(uint16_t h) { return _cvtsh_ss(h); }
+uint16_t to_half(float f) {
+  return _cvtss_sh(f, 0);
+}
+float from_half(uint16_t h) {
+  return _cvtsh_ss(h);
+}
 
 // The reference decoder follows the Q5_K layout, not the kernel's code paths.
 void dequantize(const block_q5_K& blk, float* out) {

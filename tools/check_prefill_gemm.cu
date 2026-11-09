@@ -10,13 +10,13 @@
 
 using namespace qwen38;
 
-#define CUDA_CHECK(call)                                                                               \
-  do {                                                                                                 \
-    cudaError_t err = call;                                                                            \
-    if (err != cudaSuccess) {                                                                          \
+#define CUDA_CHECK(call)                                                                                  \
+  do {                                                                                                    \
+    cudaError_t err = call;                                                                               \
+    if (err != cudaSuccess) {                                                                             \
       fprintf(stderr, "\n[FATAL CUDA ERROR] %s:%d -> %s\n", __FILE__, __LINE__, cudaGetErrorString(err)); \
-      exit(1);                                                                                         \
-    }                                                                                                  \
+      exit(1);                                                                                            \
+    }                                                                                                     \
   } while (0)
 
 static float rnd(uint32_t i) {

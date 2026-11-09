@@ -2,7 +2,7 @@
 JOBS ?= $(shell nproc)
 PORT ?= 8338
 
-.PHONY: all server test run clean
+.PHONY: all server test run clean format format-check
 
 all:
 	cmake -S . -B build
@@ -17,6 +17,14 @@ test: all
 
 run: server
 	./bin/qwen38_server --port $(PORT) $(ARGS)
+
+SOURCES = $(shell git ls-files '*.cpp' '*.hpp' '*.cu' '*.cuh' '*.h' ':!third_party')
+
+format:
+	clang-format -i $(SOURCES)
+
+format-check:
+	clang-format --dry-run --Werror $(SOURCES)
 
 clean:
 	rm -rf build bin

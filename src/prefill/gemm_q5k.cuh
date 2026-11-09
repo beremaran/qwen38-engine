@@ -104,13 +104,13 @@ __device__ __forceinline__ void load_w_tile(const Q5KMatrix& w, int n0, int kk, 
 // n_rows outputs. TRANSPOSED selects the cold down_proj layout. out is float* for the F32
 // epilogues and __half* for SiluMulF16.
 template <GemmEpilogue EPI, bool TRANSPOSED>
-__global__ void __launch_bounds__(256) cuda_gemm_q5k_kernel(const __half* __restrict__ x, int ldx, int K, int n_tokens, Q5KMatrix w, Q5KMatrix w2, int n_rows,
-                                                         void* out, int ldo) {
+__global__ void __launch_bounds__(256) cuda_gemm_q5k_kernel(const __half* __restrict__ x, int ldx, int K, int n_tokens, Q5KMatrix w,
+                                                            Q5KMatrix w2, int n_rows, void* out, int ldo) {
   using namespace gemm_detail;
   constexpr bool DUAL = EPI == GemmEpilogue::SiluMulF16;
   extern __shared__ __align__(128) __half smem[];
-  __half* x_s = smem;                         // [kBT][kLd]
-  __half* w_s = x_s + kBT * kLd;              // [kBN][kLd]
+  __half* x_s = smem;             // [kBT][kLd]
+  __half* w_s = x_s + kBT * kLd;  // [kBN][kLd]
   __half* w2_s = w_s + (DUAL ? kBN * kLd : 0);
 
   const int n0 = blockIdx.x * kBN;
@@ -196,8 +196,8 @@ constexpr size_t gemm_smem_bytes(bool dual) {
 
 // Host launcher. K must be a multiple of 64; x and ldx must keep rows 16-byte aligned.
 template <GemmEpilogue EPI, bool TRANSPOSED>
-void launch_gemm_q5k(cudaStream_t stream, const __half* x, int ldx, int K, int n_tokens, const Q5KMatrix& w, const Q5KMatrix& w2, int n_rows, void* out,
-                     int ldo) {
+void launch_gemm_q5k(cudaStream_t stream, const __half* x, int ldx, int K, int n_tokens, const Q5KMatrix& w, const Q5KMatrix& w2,
+                     int n_rows, void* out, int ldo) {
   constexpr bool DUAL = EPI == GemmEpilogue::SiluMulF16;
   const size_t smem = gemm_smem_bytes(DUAL);
   static bool configured = false;

@@ -1,11 +1,10 @@
-#include "src/prefill/prefill_attention.hpp"
-
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 
 #include "src/prefill/prefill_attention.cuh"
+#include "src/prefill/prefill_attention.hpp"
 
 namespace qwen38 {
 

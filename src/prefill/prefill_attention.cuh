@@ -17,11 +17,12 @@ namespace qwen38 {
 namespace attn_detail {
 
 constexpr int kQRows = 16;
-constexpr int kTile = 32;                    // key positions per tile
-constexpr int kKsLd = ATTN_HEAD_DIM + 8;     // halves per K smem row
-constexpr int kVtLd = kTile + 8;             // halves per transposed V smem row
+constexpr int kTile = 32;                 // key positions per tile
+constexpr int kKsLd = ATTN_HEAD_DIM + 8;  // halves per K smem row
+constexpr int kVtLd = kTile + 8;          // halves per transposed V smem row
 constexpr int kThreads = 32 * (ATTN_Q_HEADS / ATTN_KV_HEADS);
-constexpr size_t kSmemBytes = (size_t)(kTile * kKsLd + ATTN_HEAD_DIM * kVtLd + (ATTN_Q_HEADS / ATTN_KV_HEADS) * kQRows * kKsLd) * sizeof(__half);
+constexpr size_t kSmemBytes =
+    (size_t)(kTile * kKsLd + ATTN_HEAD_DIM * kVtLd + (ATTN_Q_HEADS / ATTN_KV_HEADS) * kQRows * kKsLd) * sizeof(__half);
 
 __device__ __forceinline__ void mma16816(float c[4], const uint32_t a[4], const uint32_t b[2]) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -40,8 +41,8 @@ struct PrefillAttnRange {
   const KvPos* kv;  // keys/values of one layer
   int kv_mod;       // > 0: ring, position p is at p % kv_mod; 0: linear, at p - kv_base
   int kv_base;
-  int lo, hi;       // attend absolute positions [lo, hi)
-  bool causal;      // a query only sees positions <= its own
+  int lo, hi;   // attend absolute positions [lo, hi)
+  bool causal;  // a query only sees positions <= its own
 };
 
 // qz: [n_tokens][ATTN_QZ_DIM] processed queries. acc: [n_tokens][24][256], ml: [n_tokens][24][2].
@@ -51,9 +52,9 @@ static __global__ void __launch_bounds__(attn_detail::kThreads, 1)
                              float* __restrict__ ml, bool init) {
   using namespace attn_detail;
   extern __shared__ __align__(128) __half smem[];
-  __half* ks = smem;                                  // [kTile][kKsLd]
-  __half* vt = ks + kTile * kKsLd;                    // [ATTN_HEAD_DIM][kVtLd]
-  __half* qs_all = vt + ATTN_HEAD_DIM * kVtLd;        // [6][kQRows][kKsLd]
+  __half* ks = smem;                            // [kTile][kKsLd]
+  __half* vt = ks + kTile * kKsLd;              // [ATTN_HEAD_DIM][kVtLd]
+  __half* qs_all = vt + ATTN_HEAD_DIM * kVtLd;  // [6][kQRows][kKsLd]
 
   const int kv_head = blockIdx.y;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -221,8 +222,8 @@ static __global__ void __launch_bounds__(attn_detail::kThreads, 1)
 }
 
 // out[t][h*256 + d] = acc / l * sigmoid(z), fp16 for the o_proj GEMM. Grid (24, tokens).
-static __global__ void cuda_prefill_attn_finalize_kernel(const float* __restrict__ qz, const float* __restrict__ acc, const float* __restrict__ ml,
-                                                         __half* __restrict__ out) {
+static __global__ void cuda_prefill_attn_finalize_kernel(const float* __restrict__ qz, const float* __restrict__ acc,
+                                                         const float* __restrict__ ml, __half* __restrict__ out) {
   const int head = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
   const size_t base = (size_t)t * ATTN_Q_HEADS + head;
   const float z = qz[(size_t)t * ATTN_QZ_DIM + head * 512 + ATTN_HEAD_DIM + d];
@@ -230,8 +231,8 @@ static __global__ void cuda_prefill_attn_finalize_kernel(const float* __restrict
   out[(size_t)t * ATTN_Q_DIM + head * ATTN_HEAD_DIM + d] = __float2half(acc[base * ATTN_HEAD_DIM + d] / ml[base * 2 + 1] * gate);
 }
 
-inline void launch_prefill_attention(cudaStream_t stream, const float* qz, int n_tokens, int pos0, const PrefillAttnRange& r, float* acc, float* ml,
-                                     bool init) {
+inline void launch_prefill_attention(cudaStream_t stream, const float* qz, int n_tokens, int pos0, const PrefillAttnRange& r, float* acc,
+                                     float* ml, bool init) {
   static bool configured = false;
   if (!configured) {
     cudaFuncSetAttribute(cuda_prefill_attn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)attn_detail::kSmemBytes);

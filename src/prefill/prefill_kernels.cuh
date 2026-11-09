@@ -24,8 +24,8 @@ __device__ __forceinline__ float block_sum_128(float v, float* s_red) {
 
 // y = x * rsqrt(mean(x^2) + eps) * (1 + w), one block per token. Writes fp16 to
 // out_h[t*ld_out + col_off ...] and, when out_f is non-null, fp32 to out_f[t*D_MODEL ...].
-static __global__ void cuda_prefill_rmsnorm_kernel(const float* __restrict__ d_x, const float* __restrict__ d_norm_w, float* __restrict__ out_f,
-                                                   __half* __restrict__ out_h, int ld_out, int col_off) {
+static __global__ void cuda_prefill_rmsnorm_kernel(const float* __restrict__ d_x, const float* __restrict__ d_norm_w,
+                                                   float* __restrict__ out_f, __half* __restrict__ out_h, int ld_out, int col_off) {
   __shared__ float s_red[8];
   const float* x = d_x + (size_t)blockIdx.x * D_MODEL;
   float ss = 0.0f;
@@ -101,9 +101,11 @@ static __global__ void cuda_prefill_deltanet_conv_kernel(const float* __restrict
 // Gated delta-rule recurrence over the batch, one block per value head. Thread v owns
 // state row v (128 floats) in registers for the whole batch. Output is the per-head
 // RMS-normed, SiLU(z)-gated value, written as fp16 for the out_proj GEMM.
-static __global__ void __launch_bounds__(128) cuda_prefill_deltanet_recurrent_kernel(
-    const float* __restrict__ d_qkv, const float* __restrict__ d_z, const float* __restrict__ d_alpha, const float* __restrict__ d_beta,
-    const float* __restrict__ d_norm_w, float* __restrict__ d_state, __half* __restrict__ d_out, int n_tokens) {
+static __global__ void __launch_bounds__(128)
+    cuda_prefill_deltanet_recurrent_kernel(const float* __restrict__ d_qkv, const float* __restrict__ d_z,
+                                           const float* __restrict__ d_alpha, const float* __restrict__ d_beta,
+                                           const float* __restrict__ d_norm_w, float* __restrict__ d_state, __half* __restrict__ d_out,
+                                           int n_tokens) {
   const int h = blockIdx.x, tid = threadIdx.x;
   const int qk_h = h / 3;
   __shared__ float s_q[128], s_k[128];
