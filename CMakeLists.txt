@@ -35,14 +35,6 @@ target_compile_options(qwen38_arch_flags INTERFACE $<$<COMPILE_LANGUAGE:CUDA>:-X
 target_link_libraries(qwen38_arch_flags INTERFACE Threads::Threads)
 target_include_directories(qwen38_arch_flags INTERFACE ${CMAKE_SOURCE_DIR})
 
-# --- milestones 1-4 (pre-existing CPU/GPU offload benchmarks, kept as-is) ---
-
-add_executable(milestone3_bench tools/milestone3_hybrid_bench.cu)
-target_link_libraries(milestone3_bench PRIVATE qwen38_arch_flags)
-
-add_executable(milestone4_pathA tools/milestone4_pathA_bench.cu)
-target_link_libraries(milestone4_pathA PRIVATE qwen38_arch_flags)
-
 # --- milestones 5-6 (offline safetensors -> Q5_K repacker tools) ---
 add_executable(repack_full_model tools/repack_full_model.cpp)
 target_link_libraries(repack_full_model PRIVATE qwen38_arch_flags OpenMP::OpenMP_CXX)
