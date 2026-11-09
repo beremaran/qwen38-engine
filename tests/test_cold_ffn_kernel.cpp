@@ -200,6 +200,44 @@ void kernel_cases() {
   for (const Case& c : cases) run_case(c, packets, rng);
 }
 
+// A token's output must not depend on its batch companions: only the companions' gates
+// change between the two runs (which neurons are live for anyone moves), so token 0's
+// result must be bit-identical. Regression: tiles were runs of live neurons, so the
+// float grouping of token 0's sum moved with the companions and near-ties flipped.
+void batch_independence_case() {
+  std::mt19937 rng(23);
+  std::vector<NeuronPacket_Q5K> packets(kNeurons);
+  random_packets(rng, packets.data(), packets.size(), 1.0f);
+  alignas(64) static XBatch x;
+  for (int t = 0; t < NT; ++t) make_x(rng, x[t], XKind::Random);
+  static float gates_a[NT][kNeurons], gates_b[NT][kNeurons];
+  for (int j = 0; j < kNeurons; ++j) {
+    gates_a[0][j] = gates_b[0][j] = j % 3 == 0 ? 0.0f : 0.3f;  // token 0 skips every third neuron
+    for (int t = 1; t < NT; ++t) {
+      gates_a[t][j] = 0.2f;                      // companions keep every neuron live
+      gates_b[t][j] = j % 5 == 0 ? 0.2f : 0.0f;  // companions live only on every fifth
+    }
+  }
+  alignas(64) static float y_a[NT][D_MODEL], y_b[NT][D_MODEL];
+  static float up[kNeurons][NT];
+  const float* ga[NT];
+  const float* gb[NT];
+  for (int t = 0; t < NT; ++t) {
+    ga[t] = gates_a[t];
+    gb[t] = gates_b[t];
+  }
+  zen4_cold_ffn_down(packets.data(), kNeurons, x, up, 0, ga, y_a);
+  zen4_cold_ffn_down(packets.data(), kNeurons, x, up, 0, gb, y_b);
+  int differ = 0;
+  for (int i = 0; i < D_MODEL; ++i) {
+    uint32_t a = 0, b = 0;  // bit patterns: equal values are not enough, the rounding must match
+    std::memcpy(&a, &y_a[0][i], 4);
+    std::memcpy(&b, &y_b[0][i], 4);
+    differ += a != b;
+  }
+  CHECK_MSG(differ == 0, "token 0's output changed with its companions' gates at " << differ << " of " << D_MODEL << " outputs");
+}
+
 // ---- worker cases ---------------------------------------------------------------
 
 constexpr int kWorkers = 8;
@@ -294,6 +332,7 @@ void worker_cases() {
 
 int main() {
   kernel_cases();
+  batch_independence_case();
   worker_cases();
   return qwen38_test::finish();
 }

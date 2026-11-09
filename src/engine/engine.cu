@@ -134,8 +134,8 @@ void read_exact(FILE* f, void* dst, size_t elem_size, size_t count, const std::s
   if (fread(dst, elem_size, count, f) != count) throw std::runtime_error("short read from " + path);
 }
 
-constexpr size_t kDeltaNetStateFloats = (size_t)48 * 48 * 128 * 128;
-constexpr size_t kDeltaNetHistFloats = (size_t)48 * DELTANET_QKV_DIM * (CONV_KERNEL - 1);
+constexpr size_t kDeltaNetStateFloats = (size_t)DELTANET_LAYERS * DELTANET_V_HEADS * DELTANET_HEAD_DIM * DELTANET_HEAD_DIM;
+constexpr size_t kDeltaNetHistFloats = (size_t)DELTANET_LAYERS * DELTANET_QKV_DIM * (CONV_KERNEL - 1);
 
 }  // namespace
 
@@ -213,6 +213,8 @@ struct Engine::Impl {
   int mtp_draft_at_pos(const float* d_hidden_prev, int next_token_id, int mtp_pos, float* d_hidden_out, bool compute_argmax);
   void run_speculative_batch(const int pos[N_SPEC_DRAFT], const int tok_ids[N_SPEC_DRAFT]);
   void restore_deltanet_snapshot(int slot);
+  void commit_step(const int fed[N_SPEC_DRAFT], int accepted, int next_anchor);
+  std::vector<TokenScore> score(const std::vector<int>& continuation);
   void run_cpu_attention(const CpuAttnJob& job);
   int max_prompt_tokens() const { return kv->max_pos() - (N_SPEC_DRAFT - 1); }
 
@@ -322,8 +324,9 @@ void Engine::Impl::allocate_state() {
   CUDA_CHECK(cudaMalloc(&d_gate_vals, N_SPEC_DRAFT * D_FFN_CPU_SLICE * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&deltanet.state, kDeltaNetStateFloats * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&deltanet.hist, kDeltaNetHistFloats * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&deltanet.state_prev, kDeltaNetStateFloats * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&deltanet.log, DELTANET_LAYERS * sizeof(DeltaNetStepLog)));
   for (int t = 0; t < N_SPEC_DRAFT - 1; ++t) {
-    CUDA_CHECK(cudaMalloc(&deltanet.state_snap[t], kDeltaNetStateFloats * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&deltanet.hist_snap[t], kDeltaNetHistFloats * sizeof(float)));
   }
   CUDA_CHECK(cudaMalloc(&d_logits, VOCAB_SIZE * sizeof(float)));
@@ -472,8 +475,7 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
     const bool is_full_attn = ((l + 1) % 4 == 0);
 
     if (!is_full_attn) {
-      launch_deltanet_layer_batch(stream_main, d_deltanet_layers[l], spec, deltanet, (size_t)dn_idx * (48 * 128 * 128),
-                                  (size_t)dn_idx * (DELTANET_QKV_DIM * (CONV_KERNEL - 1)));
+      launch_deltanet_layer_batch(stream_main, d_deltanet_layers[l], spec, deltanet, dn_idx);
       dn_idx++;
     } else {
       launch_full_attn_layer_batch(stream_main, d_fullattn_layers[l], spec, *kv, fa_idx, pos);
@@ -524,8 +526,7 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
 
 // Rewinds the DeltaNet state to just after batch slot `slot` (< N_SPEC_DRAFT - 1).
 void Engine::Impl::restore_deltanet_snapshot(int slot) {
-  CUDA_CHECK(cudaMemcpyAsync(deltanet.state, deltanet.state_snap[slot], kDeltaNetStateFloats * sizeof(float), cudaMemcpyDeviceToDevice,
-                             stream_main));
+  launch_deltanet_replay(stream_main, deltanet, slot);
   CUDA_CHECK(
       cudaMemcpyAsync(deltanet.hist, deltanet.hist_snap[slot], kDeltaNetHistFloats * sizeof(float), cudaMemcpyDeviceToDevice, stream_main));
   CUDA_CHECK(cudaStreamSynchronize(stream_main));
@@ -651,18 +652,61 @@ EndReason Engine::Impl::generate(int max_new_tokens, const SamplingParams& sampl
     stats.tokens += accepted + 1;
     stats.drafts_accepted += verified;
 
-    if (accepted < N_SPEC_DRAFT - 1) restore_deltanet_snapshot(accepted);
-    CUDA_CHECK(cudaMemcpy(d_x, spec.x[accepted], D_MODEL * sizeof(float), cudaMemcpyDeviceToDevice));
-    // Drafting filled MTP KV for positions after cur_pos - 1 from MTP's own hidden states.
-    // Rewrite the accepted ones from the target model's hidden states.
-    for (int i = 1; i <= accepted; ++i)
-      mtp_draft_at_pos(spec.x[i - 1], fed[i], cur_pos + i - 1, d_mtp_hidden_chain[0], /*compute_argmax=*/false);
-
-    for (int i = 0; i <= accepted; ++i) committed.push_back(fed[i]);
-    anchor = real_next[accepted];
+    commit_step(fed, accepted, real_next[accepted]);
     if (end) return *end;
   }
   return EndReason::MaxTokens;
+}
+
+// Keeps slots 0..accepted of the batch just run and makes `next_anchor` the anchor.
+void Engine::Impl::commit_step(const int fed[N_SPEC_DRAFT], int accepted, int next_anchor) {
+  const int cur_pos = static_cast<int>(committed.size());
+  if (accepted < N_SPEC_DRAFT - 1) restore_deltanet_snapshot(accepted);
+  CUDA_CHECK(cudaMemcpy(d_x, spec.x[accepted], D_MODEL * sizeof(float), cudaMemcpyDeviceToDevice));
+  // Drafting filled MTP KV for positions after cur_pos - 1 from MTP's own hidden states.
+  // Rewrite the accepted ones from the target model's hidden states.
+  for (int i = 1; i <= accepted; ++i)
+    mtp_draft_at_pos(spec.x[i - 1], fed[i], cur_pos + i - 1, d_mtp_hidden_chain[0], /*compute_argmax=*/false);
+  for (int i = 0; i <= accepted; ++i) committed.push_back(fed[i]);
+  anchor = next_anchor;
+}
+
+std::vector<TokenScore> Engine::Impl::score(const std::vector<int>& continuation) {
+  if (!has_anchor || committed.empty()) throw std::logic_error("score() needs a completed prepare()");
+  for (int t : continuation)
+    if (t < 0 || t >= options.vocab_limit)
+      throw std::invalid_argument("score(): token id " + std::to_string(t) + " is outside the vocabulary");
+  std::vector<TokenScore> out;
+  out.reserve(continuation.size());
+  std::vector<float> logits(options.vocab_limit);
+  const int n = static_cast<int>(continuation.size());
+  for (int i = 0; i < n;) {
+    const int cur_pos = static_cast<int>(committed.size());
+    if (cur_pos + N_SPEC_DRAFT > kv->max_pos()) throw std::length_error("score(): continuation exceeds the context");
+    // Slot s predicts continuation[i + s]; the true tokens stand in for the drafts.
+    const int valid = std::min(N_SPEC_DRAFT, n - i);
+    int fed[N_SPEC_DRAFT];
+    int pos[N_SPEC_DRAFT];
+    for (int s = 0; s < N_SPEC_DRAFT; ++s) {
+      pos[s] = cur_pos + s;
+      fed[s] = s == 0 ? anchor : s < valid ? continuation[i + s - 1] : anchor;
+    }
+    run_speculative_batch(pos, fed);
+    for (int s = 0; s < valid; ++s) {
+      compute_logits(spec.x[s], d_final_norm_1pw);
+      CUDA_CHECK(cudaMemcpy(logits.data(), d_logits, logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      int best = 0;
+      double max_logit = logits[0];
+      for (int v = 1; v < options.vocab_limit; ++v)
+        if (logits[v] > max_logit) max_logit = logits[best = v];
+      double sum = 0;
+      for (float l : logits) sum += std::exp(double(l) - max_logit);
+      out.push_back({static_cast<float>(double(logits[continuation[i + s]]) - max_logit - std::log(sum)), best});
+    }
+    commit_step(fed, valid - 1, continuation[i + valid - 1]);
+    i += valid;
+  }
+  return out;
 }
 
 Engine::Engine(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -707,6 +751,9 @@ PrepareResult Engine::prepare(const std::vector<int>& prompt, const PrefillProgr
 }
 EndReason Engine::generate(int max_new_tokens, const SamplingParams& sampling, const TokenSink& sink) {
   return impl_->generate(max_new_tokens, sampling, sink);
+}
+std::vector<TokenScore> Engine::score(const std::vector<int>& continuation) {
+  return impl_->score(continuation);
 }
 const EngineStats& Engine::stats() const {
   return impl_->stats;

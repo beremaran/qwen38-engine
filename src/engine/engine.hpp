@@ -37,6 +37,12 @@ struct EngineOptions {
   bool mtp = true;
 };
 
+// A teacher-forced token: its log-probability under the model, and the model's own top token there.
+struct TokenScore {
+  float logprob;
+  int argmax;
+};
+
 // The real engine: 64-layer hybrid GPU+CPU decode with MTP speculation.
 // One instance owns the GPU and 8 pinned CPU cores.
 class Engine final : public InferenceBackend {
@@ -51,6 +57,10 @@ class Engine final : public InferenceBackend {
   PrefixMatch match_prefix(const std::vector<int>& prompt) const override;
   PrepareResult prepare(const std::vector<int>& prompt, const PrefillProgress& progress) override;
   EndReason generate(int max_new_tokens, const SamplingParams& sampling, const TokenSink& sink) override;
+  // After prepare(prompt), feeds `continuation` through the decode path (the kernels and
+  // CPU split generate() uses), N_SPEC_DRAFT tokens per step, and scores each token.
+  // The tokens are committed, as generated ones would be.
+  std::vector<TokenScore> score(const std::vector<int>& continuation);
 
   const EngineStats& stats() const;
 

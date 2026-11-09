@@ -199,14 +199,14 @@ void zen4_cold_ffn_down(const NeuronPacket_Q5K* __restrict__ packets, int count,
       m[n_live][t] = std::fabs(v) >= 1e-4f ? v : 0.0f;
       any |= m[n_live][t] != 0.0f;
     }
-    if (!any) continue;
-    live[n_live++] = j;
-    if (n_live == kDownTile) {
-      avx512_down_tile_q5_K_5120(packets, live, m, n_live, y);
+    if (any) live[n_live++] = j;
+    // Tiles are fixed runs of neurons, not runs of live ones, so a token's sum is grouped
+    // the same way whatever its batch companions need (a product of 0 adds exactly nothing).
+    if ((j + 1) % kDownTile == 0 || j + 1 == count) {
+      if (n_live > 0) avx512_down_tile_q5_K_5120(packets, live, m, n_live, y);
       n_live = 0;
     }
   }
-  if (n_live > 0) avx512_down_tile_q5_K_5120(packets, live, m, n_live, y);
 }
 
 }  // namespace qwen38

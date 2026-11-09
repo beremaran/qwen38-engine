@@ -2,24 +2,26 @@
 
 #include <chrono>
 #include <numeric>
+#include <string>
 
 #include "repack_common.hpp"
 
 int main(int argc, char** argv) {
   using namespace qwen38;
   int max_layers = (argc > 1) ? std::atoi(argv[1]) : N_LAYERS;
+  const std::string out_dir = (argc > 2) ? argv[2] : "./repacked";
   printf("=== Qwen 3.8 27B Multi-Shard Offline Repacker (Repacking %d / %d Layers) ===\n", max_layers, N_LAYERS);
 
-  mkdir("./repacked", 0755);
+  mkdir(out_dir.c_str(), 0755);
 
   MultiShardLoader loader;
   if (!loader.init("./model", 18)) return 1;
   printf("[1/3] Mapped all 18 Safetensors shards cleanly (Vision tower ignored).\n");
 
-  FILE* f_gpu = fopen("./repacked/qwen38_gpu_weights.bin", "wb");
-  FILE* f_cpu = fopen("./repacked/qwen38_cpu_neurons.bin", "wb");
+  FILE* f_gpu = fopen((out_dir + "/qwen38_gpu_weights.bin").c_str(), "wb");
+  FILE* f_cpu = fopen((out_dir + "/qwen38_cpu_neurons.bin").c_str(), "wb");
   if (!f_gpu || !f_cpu) {
-    fprintf(stderr, "Failed to open output files in ./repacked/\n");
+    fprintf(stderr, "Failed to open output files in %s\n", out_dir.c_str());
     return 1;
   }
 

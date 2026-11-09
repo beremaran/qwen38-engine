@@ -218,11 +218,21 @@ struct SpecBuffers {
   SlotPtrs<block_q8_K> x_q8, attn_q8, mid_q8;
 };
 
-// DeltaNet recurrent state and conv history, live and after each slot except the last.
+// Per decode step, per DeltaNet layer: the values each slot's rank-1 state update used.
+struct DeltaNetStepLog {
+  float alpha[N_SPEC_DRAFT][DELTANET_V_HEADS];
+  float k[N_SPEC_DRAFT][DELTANET_QK_HEADS * DELTANET_HEAD_DIM];
+  float delta[N_SPEC_DRAFT][DELTANET_V_HEADS * DELTANET_HEAD_DIM];
+};
+
+// DeltaNet recurrent state and conv history. A decode step keeps the state from before
+// the step in state_prev and logs its updates, so a rollback replays the kept slots;
+// the conv history is small, so it is kept after each slot except the last.
 struct DeltaNetState {
   float* state;
   float* hist;
-  float* state_snap[N_SPEC_DRAFT - 1];
+  float* state_prev;
+  DeltaNetStepLog* log;  // one per DeltaNet layer
   float* hist_snap[N_SPEC_DRAFT - 1];
 };
 
@@ -232,9 +242,13 @@ void launch_ffn_gate_batch_kernel(cudaStream_t stream, const block_q5_K* w_gate_
 void launch_ffn_gpu_hot_batch_kernel(cudaStream_t stream, const block_q5_K* w_gate_gpu, const block_q5_K* w_up_gpu,
                                      SlotPtrs<block_q8_K> x_q8, SlotPtrs<float> mid);
 
-// state_offset / hist_offset select this layer inside every buffer of `dn`.
+// dn_idx selects this layer inside every buffer of `dn`.
 void launch_deltanet_layer_batch(cudaStream_t stream, const GPUDeltaNetWeights* w_dn, const SpecBuffers& b, const DeltaNetState& dn,
-                                 size_t state_offset, size_t hist_offset);
+                                 int dn_idx);
+
+// Sets every layer's state to the state after slot `slot` of the last decode step,
+// bit-identical to what that step computed.
+void launch_deltanet_replay(cudaStream_t stream, const DeltaNetState& dn, int slot);
 
 void launch_full_attn_layer_batch(cudaStream_t stream, const GPUFullAttnWeights* w_fa, const SpecBuffers& b, KvCache& kv, int kv_layer,
                                   const int pos[N_SPEC_DRAFT]);

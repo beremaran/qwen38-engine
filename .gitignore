@@ -1,6 +1,7 @@
 model/
 model-gguf/
 repacked/
+repacked.*/
 bin/
 build/
 reference-projects/

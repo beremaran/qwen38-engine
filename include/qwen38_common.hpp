@@ -14,7 +14,7 @@ constexpr int D_MODEL = 5120;  // 20 blocks of 256
 constexpr int D_FFN = 17408;   // 68 blocks of 256
 
 // Hot neurons live in VRAM and run on the GPU; cold neurons are striped over 8 CPU cores.
-constexpr int D_FFN_GPU_SLICE = 5120;
+constexpr int D_FFN_GPU_SLICE = 5632;
 constexpr int D_FFN_CPU_SLICE = D_FFN - D_FFN_GPU_SLICE;
 constexpr int NEURONS_PER_CORE = D_FFN_CPU_SLICE / 8;
 constexpr int MASK_WORDS_PER_CORE = NEURONS_PER_CORE / 64;
@@ -39,8 +39,9 @@ constexpr int ATTN_KV_DIM = 1024;   // 4 KV heads * 256 dim
 constexpr int ATTN_Q_HEADS = 24;
 constexpr int ATTN_KV_HEADS = 4;
 constexpr int ATTN_HEAD_DIM = 256;
-constexpr int ROPE_DIM = 64;                     // partial_rotary_factor: 0.25 * 256 = 64
-constexpr int FULL_ATTN_LAYERS = N_LAYERS / 4;   // layers 3,7,...,63
+constexpr int ROPE_DIM = 64;                    // partial_rotary_factor: 0.25 * 256 = 64
+constexpr int FULL_ATTN_LAYERS = N_LAYERS / 4;  // layers 3,7,...,63
+constexpr int DELTANET_LAYERS = N_LAYERS - FULL_ATTN_LAYERS;
 constexpr int KV_MAX_POS = 262144;               // the model's full context window
 constexpr int KV_LAYERS = FULL_ATTN_LAYERS + 1;  // 16 attention layers + the MTP head's one
 constexpr float RMS_NORM_EPS = 1e-6f;
