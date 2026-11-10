@@ -2,22 +2,68 @@
 //   qwen38_server [--repacked DIR] [--model-dir DIR] [--host H] [--port P]
 //                 [--model-name NAME] [--reasoning off|low|medium|xhigh]
 //                 [--max-context N] [--kv-window N] [--kv-sparse-budget N] [--prefill-batch N]
+#include <pthread.h>
+#include <unistd.h>
+
 #include <charconv>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 
 #include "src/engine/engine.hpp"
 #include "src/server/routes.hpp"
 
 namespace {
 
-httplib::Server* g_server = nullptr;
+// SIGINT, SIGTERM and SIGHUP. main() blocks them before any thread starts, so
+// every thread inherits the mask and only the sigwait() thread receives them.
+sigset_t shutdown_signals() {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGINT);
+  sigaddset(&set, SIGTERM);
+  sigaddset(&set, SIGHUP);
+  return set;
+}
 
-void on_signal(int) {
-  if (g_server) g_server->stop();
+// What a shutdown signal must stop. Null while the model loads: nothing needs a
+// clean stop then, so the signal exits at once.
+struct Serving {
+  qwen38::server::Generator* generator = nullptr;
+  httplib::Server* http = nullptr;
+};
+std::mutex g_serving_mutex;
+Serving g_serving;
+
+void set_serving(Serving serving) {
+  std::lock_guard<std::mutex> lock(g_serving_mutex);
+  g_serving = serving;
+}
+
+// The first signal cancels generation and stops the listener; a second one exits at once.
+void watch_signals() {
+  std::thread([] {
+    const sigset_t set = shutdown_signals();
+    int sig = 0;
+    sigwait(&set, &sig);
+    {
+      std::lock_guard<std::mutex> lock(g_serving_mutex);
+      if (!g_serving.http) {
+        std::fprintf(stderr, "[server] %s before the server was ready: exiting now\n", strsignal(sig));
+        _exit(128 + sig);
+      }
+      std::fprintf(stderr, "[server] %s: shutting down, send it again to exit at once\n", strsignal(sig));
+      g_serving.generator->shut_down();
+      g_serving.http->stop();
+    }
+    sigwait(&set, &sig);
+    std::fprintf(stderr, "[server] %s again: exiting now\n", strsignal(sig));
+    _exit(128 + sig);
+  }).detach();
 }
 
 [[noreturn]] void usage(const char* complaint) {
@@ -86,6 +132,10 @@ int main(int argc, char** argv) {
   }
   if (port < 1 || port > 65535) usage("--port out of range");
 
+  const sigset_t signals = shutdown_signals();
+  pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+  watch_signals();
+
   try {
     const auto tokenizer = Tokenizer::load(model_dir + "/tokenizer.json");
     const auto engine = Engine::load(repacked, engine_options);
@@ -100,15 +150,18 @@ int main(int argc, char** argv) {
     http.set_write_timeout(60, 0);
     server::register_routes(http, generator, config);
 
-    g_server = &http;
-    std::signal(SIGINT, on_signal);
-    std::signal(SIGTERM, on_signal);
-    std::fprintf(stderr, "[server] %s listening on http://%s:%d (context %d tokens, default reasoning %d)\n", config.model_name.c_str(),
-                 host.c_str(), port, config.context_tokens, static_cast<int>(config.default_reasoning));
-    if (!http.listen(host, port)) {
+    if (!http.bind_to_port(host, port)) {
       std::fprintf(stderr, "fatal: cannot listen on %s:%d\n", host.c_str(), port);
       return 1;
     }
+    // Registered after bind and before the accept loop, so a signal in between
+    // closes the bound socket and listen_after_bind() returns at once.
+    set_serving({&generator, &http});
+    std::fprintf(stderr, "[server] %s listening on http://%s:%d (context %d tokens, default reasoning %d)\n", config.model_name.c_str(),
+                 host.c_str(), port, config.context_tokens, static_cast<int>(config.default_reasoning));
+    http.listen_after_bind();
+    set_serving({});
+    std::fprintf(stderr, "[server] stopped\n");
   } catch (const std::exception& e) {
     std::fprintf(stderr, "fatal: %s\n", e.what());
     return 1;

@@ -668,5 +668,45 @@ int main() {
     f.backend.on_generate = nullptr;
     CHECK(f.log_has("queued", {"engine is free"}));
   }
+
+  // Shutdown (SIGINT/SIGTERM) cancels the request mid-decode and every queued
+  // request without touching the engine. Last: shut_down() is one-way.
+  {
+    server::Generator& gen = *f.generator;
+    server::GenerationRequest req;
+    req.conversation.messages.push_back({chat::Role::User, "hi", "", {}});
+    f.clear_log();
+    f.backend.scripts.clear();
+    f.backend.scripts.push_back(std::vector<int>(500, f.tok->encode("a")[0]));
+    std::promise<void> release;
+    std::shared_future<void> gate = release.get_future().share();
+    std::atomic<int> in_generate{0};
+    f.backend.on_generate = [&] {
+      if (in_generate.fetch_add(1) == 0) gate.wait();
+    };
+    const auto first_plan = gen.plan(req, f.log.begin());
+    const auto queued_plan = gen.plan(req, f.log.begin());
+    std::atomic<int> events{0};
+    server::GenerationResult first_result, queued_result;
+    std::thread first([&] { first_result = gen.run(first_plan, [&](const server::StreamEvent&) { return ++events, true; }, nullptr); });
+    while (in_generate.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    std::thread queued([&] { queued_result = gen.run(queued_plan, nullptr, nullptr); });
+    for (int i = 0; i < 1000 && !f.log_has("queued", {"waiting for"}); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const size_t prompts_before = f.backend.prompts.size();
+    const int delivered_before = f.backend.tokens_delivered;
+    gen.shut_down();
+    release.set_value();
+    first.join();
+    queued.join();
+    f.backend.on_generate = nullptr;
+    CHECK(first_result.cancelled);
+    CHECK_MSG(f.backend.tokens_delivered - delivered_before <= 1, "decode kept going after shut_down()");
+    CHECK_MSG(f.log_has("cancelled", {"server shut down", "during decode"}), "shutdown is logged as a client that left");
+    CHECK(queued_result.cancelled);
+    CHECK_MSG(f.backend.prompts.size() == prompts_before, "a queued request prefilled after shut_down()");
+    CHECK(f.log_has("cancelled", {"shutting down", "did not start"}));
+    const auto later = gen.run(gen.plan(req, f.log.begin()), nullptr, nullptr);
+    CHECK_MSG(later.cancelled && f.backend.prompts.size() == prompts_before, "a request after shut_down() reached the engine");
+  }
   return qwen38_test::finish();
 }

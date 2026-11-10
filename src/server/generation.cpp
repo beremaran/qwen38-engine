@@ -144,6 +144,12 @@ GenerationResult Generator::run(const PromptPlan& plan, const EventCallback& on_
     log.note(Stage::Queued, strf("engine is free after %.1f s", seconds_since(queued_at)));
   }
   running_id_ = log.id();
+  if (shutting_down_.load()) {
+    log.note(Stage::Cancelled, "server is shutting down, the request did not start");
+    GenerationResult result;
+    result.cancelled = true;
+    return result;
+  }
 
   try {
     return run_locked(plan, on_event, on_progress);
@@ -175,14 +181,14 @@ GenerationResult Generator::run_locked(const PromptPlan& plan, const EventCallba
                                     rate && *rate > 0 ? strf(", about %.0f s left", (total - done) / *rate).c_str() : ""));
       prefill_window.reset(done);
     }
-    return !on_progress || on_progress(done, total);
+    return !shutting_down_.load() && (!on_progress || on_progress(done, total));
   });
   const double prefill_seconds = seconds_since(prefill_started);
   result.cached_tokens = prepared.reused_tokens;
   if (!prepared.completed) {
     result.cancelled = true;
     log.note(Stage::Cancelled,
-             strf("client left during prefill after %d tokens, %.1f s", prepared.prefilled_tokens, log.elapsed_seconds()));
+             strf("%s during prefill after %d tokens, %.1f s", why_cancelled(), prepared.prefilled_tokens, log.elapsed_seconds()));
     return result;
   }
   if (prepared.prefilled_tokens > 0) {
@@ -231,6 +237,7 @@ GenerationResult Generator::run_locked(const PromptPlan& plan, const EventCallba
       decode_window.reset(result.completion_tokens);
       decode_stats_at_line = now;
     }
+    if (shutting_down_.load()) result.cancelled = true;
     return result.cancelled ? Flow::Stop : Flow::Continue;
   });
   const double decode_seconds = seconds_since(decode_started);
@@ -256,7 +263,8 @@ GenerationResult Generator::run_locked(const PromptPlan& plan, const EventCallba
              rate_text(result.completion_tokens, decode_seconds).c_str(),
              draft_text(backend_.decode_stats().since(decode_stats_before)).c_str(), log.elapsed_seconds()));
   } else {
-    log.note(Stage::Cancelled, strf("client left during decode after %d tokens, %.1f s", result.completion_tokens, log.elapsed_seconds()));
+    log.note(Stage::Cancelled,
+             strf("%s during decode after %d tokens, %.1f s", why_cancelled(), result.completion_tokens, log.elapsed_seconds()));
   }
   return result;
 }

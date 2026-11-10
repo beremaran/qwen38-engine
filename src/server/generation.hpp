@@ -60,7 +60,12 @@ class Generator {
 
   int max_prompt_tokens() const { return backend_.max_prompt_tokens(); }
 
+  // Cancels the running request at its next token or prefill chunk, and makes
+  // every later run() return cancelled at once. Safe from any thread; one-way.
+  void shut_down() { shutting_down_.store(true); }
+
  private:
+  const char* why_cancelled() const { return shutting_down_.load() ? "server shut down" : "client left"; }
   GenerationResult run_locked(const PromptPlan& plan, const EventCallback& on_event, const ProgressCallback& on_progress);
 
   std::mutex memory_mutex_;
@@ -68,6 +73,7 @@ class Generator {
   InferenceBackend& backend_;
   const Tokenizer& tokenizer_;
   ServerLog& log_;
+  std::atomic<bool> shutting_down_{false};
   std::atomic<uint64_t> running_id_{0};  // the request that holds mutex_; a hint for the queued line
   ReasoningMemory memory_;
 };
