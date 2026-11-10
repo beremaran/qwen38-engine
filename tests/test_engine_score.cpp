@@ -75,5 +75,42 @@ int main() {
     threw = true;
   }
   CHECK_MSG(threw, "a token id past the vocabulary must throw");
+
+  // Probes: a probe of the scored token or of the argmax returns exactly that log-probability,
+  // a duplicate probe repeats it, and an empty list is allowed at any position.
+  engine->prepare(prompt, {});
+  const std::vector<int> part(want.begin(), want.begin() + 6);
+  std::vector<std::vector<int>> probes(part.size());
+  probes[0] = {part[0], part[0], 0};
+  probes[2] = {};
+  probes[5] = {part[5]};
+  const std::vector<TokenScore> probed = engine->score(part, probes);
+  CHECK(probed.size() == part.size());
+  CHECK(probed[0].probe_logprobs.size() == 3 && probed[0].probe_logprobs[0] == probed[0].logprob &&
+        probed[0].probe_logprobs[1] == probed[0].logprob && probed[0].probe_logprobs[2] <= probed[0].argmax_logprob);
+  CHECK(probed[2].probe_logprobs.empty());
+  CHECK(probed[5].probe_logprobs.size() == 1 && probed[5].probe_logprobs[0] == probed[5].argmax_logprob);
+
+  // Malformed probes are rejected before any token is committed: the next score still
+  // sees the state right after prepare().
+  const auto rejects = [&](const std::vector<std::vector<int>>& bad, const char* what) {
+    engine->prepare(prompt, {});
+    bool rejected = false;
+    try {
+      engine->score(part, bad);
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    CHECK_MSG(rejected, what);
+    const std::vector<TokenScore> after = engine->score({part[0]});
+    CHECK_MSG(after.size() == 1 && after[0].logprob == probed[0].logprob, what << ": state moved after the rejected call");
+  };
+  rejects(std::vector<std::vector<int>>(part.size() - 1), "fewer probe lists than tokens must throw");
+  rejects(std::vector<std::vector<int>>(part.size() + 1), "more probe lists than tokens must throw");
+  std::vector<std::vector<int>> out_of_range(part.size());
+  out_of_range[3] = {-1};
+  rejects(out_of_range, "a negative probe id must throw");
+  out_of_range[3] = {options.vocab_limit};
+  rejects(out_of_range, "a probe id past the vocabulary must throw");
   return qwen38_test::finish();
 }

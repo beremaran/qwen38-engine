@@ -290,7 +290,7 @@ struct Engine::Impl {
   void run_speculative_batch(const int pos[N_SPEC_DRAFT], const int tok_ids[N_SPEC_DRAFT]);
   void restore_deltanet_snapshot(int slot);
   void commit_step(const int fed[N_SPEC_DRAFT], int accepted, int next_anchor);
-  std::vector<TokenScore> score(const std::vector<int>& continuation);
+  std::vector<TokenScore> score(const std::vector<int>& continuation, const std::vector<std::vector<int>>& probes);
   void run_cpu_attention(const CpuAttnJob& job);
   int max_prompt_tokens() const { return kv->max_pos() - (N_SPEC_DRAFT - 1); }
 
@@ -856,11 +856,18 @@ void Engine::Impl::commit_step(const int fed[N_SPEC_DRAFT], int accepted, int ne
   anchor = next_anchor;
 }
 
-std::vector<TokenScore> Engine::Impl::score(const std::vector<int>& continuation) {
+std::vector<TokenScore> Engine::Impl::score(const std::vector<int>& continuation, const std::vector<std::vector<int>>& probes) {
   if (!has_anchor || committed.empty()) throw std::logic_error("score() needs a completed prepare()");
-  for (int t : continuation)
+  if (!probes.empty() && probes.size() != continuation.size())
+    throw std::invalid_argument("score(): " + std::to_string(probes.size()) + " probe lists for " + std::to_string(continuation.size()) +
+                                " tokens");
+  const auto check_id = [&](int t) {
     if (t < 0 || t >= options.vocab_limit)
       throw std::invalid_argument("score(): token id " + std::to_string(t) + " is outside the vocabulary");
+  };
+  for (int t : continuation) check_id(t);
+  for (const auto& list : probes)
+    for (int t : list) check_id(t);
   std::vector<TokenScore> out;
   out.reserve(continuation.size());
   std::vector<float> logits(options.vocab_limit);
@@ -887,7 +894,12 @@ std::vector<TokenScore> Engine::Impl::score(const std::vector<int>& continuation
       double sum = 0;
       for (float l : logits) sum += std::exp(double(l) - max_logit);
       const double log_norm = max_logit + std::log(sum);
-      out.push_back({static_cast<float>(double(logits[continuation[i + s]]) - log_norm), best, static_cast<float>(max_logit - log_norm)});
+      TokenScore& sc = out.emplace_back();
+      sc.logprob = static_cast<float>(double(logits[continuation[i + s]]) - log_norm);
+      sc.argmax = best;
+      sc.argmax_logprob = static_cast<float>(max_logit - log_norm);
+      if (!probes.empty())
+        for (int id : probes[i + s]) sc.probe_logprobs.push_back(static_cast<float>(double(logits[id]) - log_norm));
     }
     commit_step(fed, valid - 1, continuation[i + valid - 1]);
     i += valid;
@@ -952,8 +964,8 @@ PrepareResult Engine::prepare(const std::vector<int>& prompt, const PrefillProgr
 EndReason Engine::generate(int max_new_tokens, const SamplingParams& sampling, const TokenSink& sink) {
   return impl_->generate(max_new_tokens, sampling, sink);
 }
-std::vector<TokenScore> Engine::score(const std::vector<int>& continuation) {
-  return impl_->score(continuation);
+std::vector<TokenScore> Engine::score(const std::vector<int>& continuation, const std::vector<std::vector<int>>& probes) {
+  return impl_->score(continuation, probes);
 }
 const EngineStats& Engine::stats() const {
   return impl_->stats;

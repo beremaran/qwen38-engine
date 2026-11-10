@@ -50,9 +50,10 @@ struct EngineOptions {
 
 // A teacher-forced token: its log-probability under the model, and the model's own top token there.
 struct TokenScore {
-  float logprob;         // of the scored token
-  int argmax;            // the most likely token
-  float argmax_logprob;  // and its log-probability
+  float logprob;                      // of the scored token
+  int argmax;                         // the most likely token
+  float argmax_logprob;               // and its log-probability
+  std::vector<float> probe_logprobs;  // of the probe ids asked for at this position, in order
 };
 
 // The real engine: 64-layer hybrid GPU+CPU decode with MTP speculation.
@@ -71,8 +72,10 @@ class Engine final : public InferenceBackend {
   EndReason generate(int max_new_tokens, const SamplingParams& sampling, const TokenSink& sink) override;
   // After prepare(prompt), feeds `continuation` through the decode path (the kernels and
   // CPU split generate() uses), N_SPEC_DRAFT tokens per step, and scores each token.
-  // The tokens are committed, as generated ones would be.
-  std::vector<TokenScore> score(const std::vector<int>& continuation);
+  // The tokens are committed, as generated ones would be. `probes` is empty, or has one
+  // id list per continuation token; each listed id's log-probability is returned too
+  // (a reference model's top tokens, for a KL estimate).
+  std::vector<TokenScore> score(const std::vector<int>& continuation, const std::vector<std::vector<int>>& probes = {});
 
   const EngineStats& stats() const;
 

@@ -6,7 +6,7 @@ PORT ?= 8338
 QUANT ?= Q5_K
 BUILD_DIR = build/$(QUANT)
 BIN_DIR = bin/$(QUANT)
-CMAKE_CONFIGURE = cmake -S . -B $(BUILD_DIR) -DQUANT=$(QUANT)
+CMAKE_CONFIGURE = cmake -S . -B $(BUILD_DIR) -DQUANT=$(QUANT) $(if $(LLAMA_CPP_DIR),-DLLAMA_CPP_DIR=$(LLAMA_CPP_DIR))
 
 .PHONY: all server test run clean format format-check lint model repack
 
