@@ -37,9 +37,10 @@ $(MODEL_STAMP):
 	hf download $(HF_REPO) --local-dir $(MODEL_DIR)
 
 # The repackers read ./model and write repacked/<quant> (kRepackedDir in include/qwen38_quant.hpp).
-repack: $(REPACKED_DIR)/qwen38_gpu_weights.bin $(REPACKED_DIR)/qwen38_mtp_head.bin
+repack: $(REPACKED_DIR)/qwen38_gpu_weights.bin $(REPACKED_DIR)/qwen38_cold_down.bin $(REPACKED_DIR)/qwen38_mtp_head.bin
 
-$(REPACKED_DIR)/qwen38_gpu_weights.bin: $(MODEL_STAMP)
+# One run writes the VRAM blob, the CPU neuron packets and prefill's copy of the cold down_proj.
+$(REPACKED_DIR)/qwen38_gpu_weights.bin $(REPACKED_DIR)/qwen38_cold_down.bin &: $(MODEL_STAMP)
 	$(CMAKE_CONFIGURE)
 	cmake --build $(BUILD_DIR) -j $(JOBS) --target repack_full_model
 	./$(BIN_DIR)/repack_full_model

@@ -83,6 +83,7 @@ void zen4_full_engine_worker(int core_id, CpuSpinControl* ctrl, PinnedDmaData* d
         _mm512_store_ps(&dma->y_cpu_partials[core_id][t][i], _mm512_load_ps(&y_l1_batch[t][i]));
       }
     }
+    ctrl->core_done_step[core_id].store(step, std::memory_order_release);
     ctrl->cpu_done_count.fetch_add(1, std::memory_order_release);
     idle_since = std::chrono::steady_clock::now();
   }

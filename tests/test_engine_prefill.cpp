@@ -7,10 +7,11 @@
 // cover a single batch, a ragged final batch, and several batches (the batch size here
 // is 64 so the long prompt takes three passes).
 //
-// Batched prefill feeds the model fp16 activations where the decode path uses q8, so a
-// near-tie logit could flip; none of these continuations has one in either quant, so
-// every token must match. A wrong KV entry or recurrent state derails the output within
-// a few tokens.
+// Batched prefill rounds differently from the decode path (int8 and fp16 GEMMs, other
+// summation orders), so a near-tie can flip: the 144-token prompt has one (two tokens at
+// 0.077 nats apart). The continuation is teacher forced, so every position stays comparable:
+// each generated token must be the decode argmax or within kNearTie nats of it. A wrong KV
+// entry or recurrent state makes the continuation unlikely under the decode path at once.
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -26,6 +27,7 @@ using namespace qwen38;
 namespace {
 
 constexpr int kGenerate = 24;
+constexpr float kNearTie = 0.15f;
 
 std::string long_prompt() {
   const char* sentences[] = {"The river Danube flows through ten countries before reaching the Black Sea. ",
@@ -76,11 +78,12 @@ int main() {
     const std::vector<TokenScore> scores = engine->score(forced);
     CHECK(scores.size() == forced.size());
     const size_t base = ids.size() - 2;
-    int first_diff = 0;
-    while (first_diff < (int)out.size() && base + first_diff < scores.size() && scores[base + first_diff].argmax == out[first_diff])
-      ++first_diff;
-    CHECK_MSG(first_diff == kGenerate,
-              "prompt of " << ids.size() << " tokens: batched prefill diverges from the decode path at output " << first_diff);
+    for (int i = 0; i < kGenerate && base + i < scores.size(); ++i) {
+      const TokenScore& sc = scores[base + i];
+      CHECK_MSG(sc.argmax == out[i] || sc.argmax_logprob - sc.logprob < kNearTie,
+                "prompt of " << ids.size() << " tokens, output " << i << ": batched prefill chose a token "
+                             << sc.argmax_logprob - sc.logprob << " nats below the decode path's argmax");
+    }
   }
   return qwen38_test::finish();
 }

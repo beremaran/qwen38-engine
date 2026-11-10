@@ -161,7 +161,7 @@ int main() {
         double* st = &ref[(size_t)h * HD * HD + (size_t)col * HD];
         double pred = 0;
         for (int i = 0; i < HD; ++i) pred += st[i] * k[i];
-        const double delta = beta * (v[col] - pred);
+        const double delta = beta * (v[col] - alpha * pred);  // the state decays before the rule reads it
         for (int i = 0; i < HD; ++i) st[i] = alpha * st[i] + k[i] * delta;
       }
     }

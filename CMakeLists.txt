@@ -64,6 +64,9 @@ target_link_libraries(check_deltanet_conv PRIVATE qwen38_arch_flags)
 add_executable(check_deltanet_replay tools/check_deltanet_replay.cu src/gpu/deltanet_48.cu)
 target_link_libraries(check_deltanet_replay PRIVATE qwen38_arch_flags)
 
+add_executable(check_cold_stream tools/check_cold_stream.cu src/gpu/gate_and_ffn_gpu.cu)
+target_link_libraries(check_cold_stream PRIVATE qwen38_arch_flags)
+
 add_executable(check_warp_dot tools/check_warp_dot.cu)
 target_link_libraries(check_warp_dot PRIVATE qwen38_arch_flags)
 add_executable(check_mtp_head tools/check_mtp_head.cu src/gpu/mtp_head.cu src/kv/kv_cache.cu src/kv/cpu_attention.cpp)
@@ -145,6 +148,8 @@ add_test(NAME check_deltanet_replay COMMAND check_deltanet_replay)
 set_tests_properties(check_deltanet_replay PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME check_prefill_attention COMMAND check_prefill_attention)
 add_test(NAME check_mtp_head COMMAND check_mtp_head)
+add_test(NAME check_cold_stream COMMAND check_cold_stream)
+set_tests_properties(check_cold_stream PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME check_warp_dot COMMAND check_warp_dot)
 set_tests_properties(check_warp_dot PROPERTIES SKIP_RETURN_CODE 77)
 

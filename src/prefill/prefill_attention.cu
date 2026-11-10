@@ -18,8 +18,13 @@ namespace qwen38 {
     }                                                                                                        \
   } while (0)
 
-PrefillAttention::PrefillAttention(int max_tokens, int chunk_positions) : max_tokens_(max_tokens), chunk_(chunk_positions) {
-  PA_CUDA_CHECK(cudaMalloc(&acc_, (size_t)max_tokens * ATTN_Q_HEADS * ATTN_HEAD_DIM * sizeof(float)));
+PrefillAttention::PrefillAttention(int max_tokens, int chunk_positions, float* acc_scratch, void* kv_scratch, size_t kv_scratch_bytes)
+    : max_tokens_(max_tokens),
+      chunk_(chunk_positions),
+      acc_(acc_scratch),
+      kvh_(static_cast<__half*>(kv_scratch)),
+      kvh_positions_((int)(kv_scratch_bytes / (attn_detail::kKvPosHalves * sizeof(__half)))) {
+  if (kvh_positions_ < 1) throw std::invalid_argument("PrefillAttention: the K/V scratch holds no position");
   PA_CUDA_CHECK(cudaMalloc(&ml_, (size_t)max_tokens * ATTN_Q_HEADS * 2 * sizeof(float)));
   for (int i = 0; i < 2; ++i) {
     PA_CUDA_CHECK(cudaMalloc(&stage_[i], (size_t)chunk_ * sizeof(KvPos)));
@@ -31,7 +36,6 @@ PrefillAttention::PrefillAttention(int max_tokens, int chunk_positions) : max_to
 }
 
 PrefillAttention::~PrefillAttention() {
-  cudaFree(acc_);
   cudaFree(ml_);
   for (int i = 0; i < 2; ++i) {
     cudaFree(stage_[i]);
@@ -43,10 +47,22 @@ PrefillAttention::~PrefillAttention() {
 }
 
 size_t PrefillAttention::device_bytes() const {
-  return (size_t)max_tokens_ * ATTN_Q_HEADS * (ATTN_HEAD_DIM + 2) * sizeof(float) + 2 * (size_t)chunk_ * sizeof(KvPos);
+  return (size_t)max_tokens_ * ATTN_Q_HEADS * 2 * sizeof(float) + 2 * (size_t)chunk_ * sizeof(KvPos);
 }
 
-void PrefillAttention::run(cudaStream_t stream, KvCache& kv, int layer, const float* d_qz, int n, int p0, __half* d_out) {
+// Attends positions [lo, hi) of a KvPos source in pieces that fit the fp16 scratch.
+void PrefillAttention::attend(cudaStream_t stream, const KvPos* kv, int kv_mod, int kv_base, int lo, int hi, bool causal, const float* d_qz,
+                              int n, int p0, bool& init) {
+  for (int a = lo; a < hi; a += kvh_positions_) {
+    const int b = std::min(hi, a + kvh_positions_);
+    cuda_prefill_kv_dequant_kernel<<<b - a, 256, 0, stream>>>(kv, kv_mod, kv_base, a, kvh_);
+    const PrefillAttnRange r{kvh_, a, a, b, causal};
+    launch_prefill_attention(stream, d_qz, n, p0, r, acc_, ml_, init);
+    init = false;
+  }
+}
+
+void PrefillAttention::run(cudaStream_t stream, KvCache& kv, int layer, const float* d_qz, int n, int p0, __half* d_out, const XQ* q8_out) {
   if (n < 1 || n > max_tokens_ || n > kv.ring_size()) throw std::invalid_argument("PrefillAttention::run: bad token count");
   if (p0 + n > kv.max_pos()) throw std::invalid_argument("PrefillAttention::run: positions beyond the cache");
 
@@ -67,15 +83,14 @@ void PrefillAttention::run(cudaStream_t stream, KvCache& kv, int layer, const fl
     PA_CUDA_CHECK(cudaMemcpyAsync(stage_[buf], host + start, (size_t)len * sizeof(KvPos), cudaMemcpyHostToDevice, copy_stream_));
     PA_CUDA_CHECK(cudaEventRecord(ready_[buf], copy_stream_));
     PA_CUDA_CHECK(cudaStreamWaitEvent(stream, ready_[buf]));
-    PrefillAttnRange r{stage_[buf], 0, start, start, start + len, false};
-    launch_prefill_attention(stream, d_qz, n, p0, r, acc_, ml_, init);
-    init = false;
+    attend(stream, stage_[buf], 0, start, start, start + len, false, d_qz, n, p0, init);
     PA_CUDA_CHECK(cudaEventRecord(free_[buf], stream));
   }
-
-  PrefillAttnRange ring{kv.ring_layer(layer), kv.ring_size(), 0, cold, p0 + n, true};
-  launch_prefill_attention(stream, d_qz, n, p0, ring, acc_, ml_, init);
-  cuda_prefill_attn_finalize_kernel<<<dim3(ATTN_Q_HEADS, n), ATTN_HEAD_DIM, 0, stream>>>(d_qz, acc_, ml_, d_out);
+  attend(stream, kv.ring_layer(layer), kv.ring_size(), 0, cold, p0 + n, true, d_qz, n, p0, init);
+  if (d_out)
+    cuda_prefill_attn_finalize_kernel<<<dim3(ATTN_Q_HEADS, n), ATTN_HEAD_DIM, 0, stream>>>(d_qz, acc_, ml_, d_out);
+  else
+    cuda_prefill_attn_finalize_q8_kernel<<<dim3(ATTN_Q_HEADS, n), ATTN_HEAD_DIM, 0, stream>>>(d_qz, acc_, ml_, *q8_out);
 }
 
 }  // namespace qwen38

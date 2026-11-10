@@ -20,7 +20,8 @@ int main(int argc, char** argv) {
 
   FILE* f_gpu = fopen((out_dir + "/qwen38_gpu_weights.bin").c_str(), "wb");
   FILE* f_cpu = fopen((out_dir + "/qwen38_cpu_neurons.bin").c_str(), "wb");
-  if (!f_gpu || !f_cpu) {
+  FILE* f_down = fopen((out_dir + "/qwen38_cold_down.bin").c_str(), "wb");
+  if (!f_gpu || !f_cpu || !f_down) {
     fprintf(stderr, "Failed to open output files in %s\n", out_dir.c_str());
     return 1;
   }
@@ -136,15 +137,12 @@ int main(int argc, char** argv) {
       }
     }
 
-// 2. Pack Remaining 13,312 Colder Neurons with Round-Robin Core Striping!
+// 2. Pack the cold neurons in rank order. Every neuron is computed, so which CPU core or the
+// GPU stream takes which one does not matter for the result.
 #pragma omp parallel for schedule(static)
     for (int rank = 0; rank < D_FFN_CPU_SLICE; ++rank) {
       int orig_j = perm[D_FFN_GPU_SLICE + rank];
-
-      // Round-Robin Stripe across 8 cores so every core gets identical active density!
-      int target_core = rank % 8;
-      int slot_in_core = rank / 8;
-      int striped_idx = target_core * NEURONS_PER_CORE + slot_in_core;
+      const int striped_idx = rank;
 
       float buf[QK_K];
       const uint16_t* g_row = bf16_gate + (size_t)orig_j * D_MODEL;
@@ -165,8 +163,22 @@ int main(int argc, char** argv) {
       }
     }
 
+    // 3. The cold down_proj again, row = output, quantized along the cold neurons in slice order:
+    // prefill's int8 GEMM needs scales that run along K.
+    std::vector<block_qw> cold_down((size_t)D_MODEL * BLOCKS_CPU_SLICE);
+#pragma omp parallel for schedule(static)
+    for (int r = 0; r < D_MODEL; ++r) {
+      float buf[QK_K];
+      const uint16_t* d_row = bf16_down + (size_t)r * D_FFN;
+      for (int b = 0; b < BLOCKS_CPU_SLICE; ++b) {
+        for (int k = 0; k < QK_K; ++k) buf[k] = bf16_to_fp32(d_row[perm[D_FFN_GPU_SLICE + b * QK_K + k]]);
+        quantize_block(buf, &cold_down[(size_t)r * BLOCKS_CPU_SLICE + b]);
+      }
+    }
+
     fwrite(layer_gpu_ffn, sizeof(GPUFFNWeights), 1, f_gpu);
     fwrite(layer_cpu_packets.data(), sizeof(NeuronPacket), D_FFN_CPU_SLICE, f_cpu);
+    fwrite(cold_down.data(), sizeof(block_qw), cold_down.size(), f_down);
     total_gpu_bytes += sizeof(GPUFFNWeights);
     total_cpu_bytes += D_FFN_CPU_SLICE * sizeof(NeuronPacket);
 
@@ -179,6 +191,7 @@ int main(int argc, char** argv) {
 
   fclose(f_gpu);
   fclose(f_cpu);
+  fclose(f_down);
   auto t_end = std::chrono::high_resolution_clock::now();
   double total_sec = std::chrono::duration<double>(t_end - t_start).count();
 

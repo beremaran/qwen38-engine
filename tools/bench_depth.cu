@@ -106,7 +106,11 @@ int main(int argc, char** argv) {
 
   printf("== GPU prefill attention, n=512 tokens, one layer ==\n");
   const int n = 512;
-  PrefillAttention pa(n, 4096);
+  float* d_acc;  // the output accumulator the attention borrows
+  CK(cudaMalloc(&d_acc, (size_t)n * ATTN_Q_HEADS * ATTN_HEAD_DIM * sizeof(float)));
+  void* d_kvh;  // fp16 K/V scratch, as prefill gives it (2048 x 17408 bytes)
+  CK(cudaMalloc(&d_kvh, (size_t)2048 * 17408));
+  PrefillAttention pa(n, 4096, d_acc, d_kvh, (size_t)2048 * 17408);
   std::vector<KvPos> ringfill(kv.ring_size());
   for (int i = 0; i < kv.ring_size(); ++i) ringfill[i] = pattern[i % 4096];
   CK(cudaMemcpy(kv.ring_layer(0), ringfill.data(), ringfill.size() * sizeof(KvPos), cudaMemcpyHostToDevice));

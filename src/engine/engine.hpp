@@ -37,8 +37,9 @@ struct EngineOptions {
 
 // A teacher-forced token: its log-probability under the model, and the model's own top token there.
 struct TokenScore {
-  float logprob;
-  int argmax;
+  float logprob;         // of the scored token
+  int argmax;            // the most likely token
+  float argmax_logprob;  // and its log-probability
 };
 
 // The real engine: 64-layer hybrid GPU+CPU decode with MTP speculation.

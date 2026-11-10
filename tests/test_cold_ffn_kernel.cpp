@@ -6,10 +6,10 @@
 // large scales, extreme or all-zero activations, live-neuron counts that do and do not
 // fill a tile, and every split point of the up pass (none, part, all).
 //
-// Worker cases run the 8 pinned zen4_full_engine_worker threads over the full
-// D_FFN_CPU_SLICE as the engine drives them: gates land in the DMA buffer after the
-// start signal (stale gates there are NaN), gate_ready comes before, right after, or
-// long after the start, and consecutive steps switch layer and activations.
+// Worker cases run the 8 pinned zen4_full_engine_worker threads over their part of the cold
+// slice (the first 8 * NEURONS_PER_CORE neurons; the GPU streams the rest) as the engine drives them: gates land in the DMA buffer after
+// the start signal (stale gates there are NaN), gate_ready comes before, right after, or long after the start, and consecutive steps switch
+// layer and activations.
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -328,7 +328,7 @@ void worker_cases() {
     alignas(64) static float y[NT][D_MODEL];
     run_step(rig, st.layer, x, gates, st.timing, y);
     const NeuronPacket* layer = rig.neurons.get() + size_t(st.layer) * D_FFN_CPU_SLICE;
-    compare(st.name, reference(layer, D_FFN_CPU_SLICE, x, [](int t, int j) { return gates[t][j]; }), y);
+    compare(st.name, reference(layer, 8 * NEURONS_PER_CORE, x, [](int t, int j) { return gates[t][j]; }), y);
   }
 }
 

@@ -17,23 +17,35 @@ constexpr int D_MODEL = 5120;  // 20 blocks of 256
 constexpr int D_FFN = 17408;   // 68 blocks of 256
 
 // A smaller quant frees VRAM, so it keeps more hot neurons on the GPU and the CPU
-// reads fewer bytes per layer.
-// Each value is the largest step of 512 that fits the VRAM budget of the 5632-neuron
-// Q5_K layout (the CPU slice must stay a multiple of 8 cores x 64 neurons).
+// reads fewer bytes per layer. Q4_K: the largest step of 512 that leaves more VRAM free than
+// the Q5_K layout does (with --kv-window 65536 --prefill-batch 2048).
 #if defined(QWEN38_QUANT_Q5_K)
 constexpr int D_FFN_GPU_SLICE = 5632;
 #else
-constexpr int D_FFN_GPU_SLICE = 11776;
+constexpr int D_FFN_GPU_SLICE = 12800;
 #endif
 
-// Hot neurons live in VRAM and run on the GPU; cold neurons are striped over 8 CPU cores.
+// Hot neurons live in VRAM and run on the GPU. Cold neurons (the "CPU slice") live in host RAM
+// as NeuronPackets. In decode, 8 CPU cores compute the first 8 * NEURONS_PER_CORE of them from
+// DDR5, and the GPU computes the last D_FFN_STREAM_SLICE, reading their packets from the same
+// pinned RAM over PCIe. The GPU's DMA reads do not pass the CPU's Infinity Fabric link (about
+// 53 GB/s), so together they read the slice faster than the cores alone.
 constexpr int D_FFN_CPU_SLICE = D_FFN - D_FFN_GPU_SLICE;
-constexpr int NEURONS_PER_CORE = D_FFN_CPU_SLICE / 8;
-static_assert(NEURONS_PER_CORE % 64 == 0, "each core owns whole bitmask words");
+#if defined(QWEN38_QUANT_Q5_K)
+constexpr int D_FFN_STREAM_SLICE = 4096;
+#else
+constexpr int D_FFN_STREAM_SLICE = 2048;
+#endif
+constexpr int NEURONS_PER_CORE = (D_FFN_CPU_SLICE - D_FFN_STREAM_SLICE) / 8;
+static_assert(NEURONS_PER_CORE * 8 + D_FFN_STREAM_SLICE == D_FFN_CPU_SLICE, "the cores split their part evenly");
 
 constexpr int QK_K = 256;
 constexpr int BLOCKS_PER_COL = D_MODEL / QK_K;  // 20 blocks
 constexpr int BLOCKS_GPU_SLICE = D_FFN_GPU_SLICE / QK_K;
+// Prefill also keeps the cold down_proj quantized along the cold neurons ([D_MODEL rows][this many
+// blocks] per layer, qwen38_cold_down.bin), so its GEMM sums whole blocks in integers like the rest.
+constexpr int BLOCKS_CPU_SLICE = D_FFN_CPU_SLICE / QK_K;
+static_assert(D_FFN_CPU_SLICE % QK_K == 0, "the cold slice is whole blocks along K");
 
 // DeltaNet (48 layers) & Full Attention (16 layers) constants from config.json
 constexpr int DELTANET_QKV_DIM = 10240;  // 2048 Q + 2048 K + 6144 V
@@ -256,6 +268,9 @@ struct alignas(4096) CpuSpinControl {
   std::atomic<int32_t> shutdown_flag{0};
   // Reaches an FFN step's cpu_start_layer value once dma->gate_vals holds that layer's gates.
   std::atomic<int32_t> gate_ready{-1};
+  // Core c stores the FFN step's cpu_start_layer value here once dma->y_cpu_partials[c] holds its
+  // partial, so the driver can copy each partial to the GPU while the other cores still run.
+  std::atomic<int32_t> core_done_step[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
   // Written by the driver before the release-store on cpu_start_layer.
   CpuJob job = CpuJob::Ffn;
   int32_t ffn_layer = 0;

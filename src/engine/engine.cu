@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -75,22 +76,82 @@ static __global__ void cuda_argmax_kernel(const float* __restrict__ d_logits, in
   if (threadIdx.x == 0) *d_best_id = i;
 }
 
-// Extracts the k largest logits, best first, by masking each winner with -inf.
-// Destroys d_logits.
-static __global__ void cuda_topk_kernel(float* d_logits, int limit, int k, float* __restrict__ d_vals, int* __restrict__ d_ids) {
-  __shared__ float s_val[256];
-  __shared__ int s_idx[256];
+// Top-k of the logits in two passes, best first, ties to the lowest id (as block_argmax).
+// Pass 1: each of kTopkSlices blocks takes the k best of its slice, in shared memory.
+// Pass 2: one block takes the k best of those candidates. The global k best are among them.
+constexpr int kTopkSlices = 64;  // the merge's candidates fit in 32 KiB of shared memory
+constexpr int kTopkSliceMax = (VOCAB_SIZE + kTopkSlices - 1) / kTopkSlices;
+
+// k rounds of block argmax over s_v[0, n) (ids s_id), masking each winner; writes vals/ids.
+__device__ inline void block_topk_smem(float* s_v, const int* s_id, int n, int k, float* vals, int* ids) {
+  __shared__ float r_val[256];
+  __shared__ int r_pos[256];
+  const int tid = threadIdx.x;
   for (int r = 0; r < k; ++r) {
-    float v;
-    int i;
-    block_argmax(d_logits, limit, s_val, s_idx, v, i);
-    if (threadIdx.x == 0) {
-      d_vals[r] = v;
-      d_ids[r] = i;
-      d_logits[i] = -INFINITY;
+    float best_v = -INFINITY;
+    int best_p = -1;
+    for (int p = tid; p < n; p += 256) {
+      const float v = s_v[p];
+      if (best_p < 0 || v > best_v || (v == best_v && s_id[p] < s_id[best_p])) {
+        best_v = v;
+        best_p = p;
+      }
+    }
+    r_val[tid] = best_v;
+    r_pos[tid] = best_p;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+      if (tid < stride) {
+        const int pa = r_pos[tid], pb = r_pos[tid + stride];
+        const bool take =
+            pb >= 0 && (pa < 0 || r_val[tid + stride] > r_val[tid] || (r_val[tid + stride] == r_val[tid] && s_id[pb] < s_id[pa]));
+        if (take) {
+          r_val[tid] = r_val[tid + stride];
+          r_pos[tid] = pb;
+        }
+      }
+      __syncthreads();
+    }
+    if (tid == 0) {
+      const int p = r_pos[0];
+      vals[r] = p >= 0 ? r_val[0] : -INFINITY;
+      ids[r] = p >= 0 ? s_id[p] : 0;
+      if (p >= 0) s_v[p] = -INFINITY;
     }
     __syncthreads();
   }
+}
+
+static __global__ void __launch_bounds__(256)
+    cuda_topk_slices_kernel(const float* __restrict__ d_logits, int limit, int k, float* __restrict__ c_vals, int* __restrict__ c_ids) {
+  __shared__ float s_v[kTopkSliceMax];
+  __shared__ int s_id[kTopkSliceMax];
+  const int slice = (limit + kTopkSlices - 1) / kTopkSlices;
+  const int lo = blockIdx.x * slice, n = max(0, min(limit - lo, slice));
+  for (int p = threadIdx.x; p < n; p += 256) {
+    s_v[p] = d_logits[lo + p];
+    s_id[p] = lo + p;
+  }
+  __syncthreads();
+  block_topk_smem(s_v, s_id, n, min(k, n), c_vals + blockIdx.x * k, c_ids + blockIdx.x * k);
+  if (threadIdx.x == 0)
+    for (int r = min(k, n); r < k; ++r) {  // a short slice pads with entries that never win
+      c_vals[blockIdx.x * k + r] = -INFINITY;
+      c_ids[blockIdx.x * k + r] = INT_MAX;
+    }
+}
+
+static __global__ void __launch_bounds__(256) cuda_topk_merge_kernel(const float* __restrict__ c_vals, const int* __restrict__ c_ids, int k,
+                                                                     float* __restrict__ d_vals, int* __restrict__ d_ids) {
+  __shared__ float s_v[kTopkSlices * SamplingParams::kMaxTopK];
+  __shared__ int s_id[kTopkSlices * SamplingParams::kMaxTopK];
+  const int n = kTopkSlices * k;
+  for (int p = threadIdx.x; p < n; p += 256) {
+    s_v[p] = c_vals[p];
+    s_id[p] = c_ids[p];
+  }
+  __syncthreads();
+  block_topk_smem(s_v, s_id, n, k, d_vals, d_ids);
 }
 
 // mode 0: repetition penalty (divide positive logits, multiply negative ones).
@@ -143,11 +204,14 @@ struct Engine::Impl {
   EngineOptions options;
   std::mt19937_64 rng{std::random_device{}()};
   float* d_topk_vals = nullptr;
+  float* d_topk_cand_vals = nullptr;  // [kTopkSlices][k]
+  int* d_topk_cand_ids = nullptr;
   int* d_topk_ids = nullptr;
   int* d_penalty_ids = nullptr;
 
   // Host weights
   NeuronPacket* ram_cpu_neurons = nullptr;
+  block_qw* ram_cold_down = nullptr;  // prefill's copy of the cold down_proj, quantized along K
   std::vector<uint16_t> embed_tokens_bf16;
 
   // Device weights
@@ -163,13 +227,16 @@ struct Engine::Impl {
   float *d_x, *d_x_norm, *d_gate_vals;
   DeltaNetState deltanet{};
   float* d_logits;
+  SlotPtrs<float> slot_logits;  // [N_SPEC_DRAFT][VOCAB_SIZE]: the batch's slots after one LM-head pass
   std::unique_ptr<KvCache> kv;
   std::unique_ptr<Prefiller> prefiller;
   int* d_best_id;
   block_q8_K* d_x_q8;
+  block_q8_K* d_spec_x_q8;  // [N_SPEC_DRAFT][BLOCKS_PER_COL], behind spec.x_q8
 
   SpecBuffers spec{};
   float* d_cpu_partials_spec;
+  float* d_stream_partials;  // [kColdStreamGroups][N_SPEC_DRAFT][D_MODEL]
 
   // MTP head scratch
   float *d_mtp_concat, *d_mtp_cur, *d_mtp_cur_norm, *d_mtp_qz, *d_mtp_kv, *d_mtp_attn_out, *d_mtp_mid;
@@ -182,6 +249,10 @@ struct Engine::Impl {
   PinnedDmaData* dma = nullptr;
   std::vector<std::thread> workers;
   cudaStream_t stream_main = nullptr;
+  cudaStream_t stream_cold = nullptr;  // decode's streamed cold neurons, beside the hot FFN
+  cudaEvent_t ev_stream_done = nullptr;
+  cudaStream_t stream_copy = nullptr;  // CPU partials to the GPU, one core at a time
+  cudaEvent_t ev_partials_on_gpu = nullptr;
   cudaEvent_t ev_x_on_host = nullptr, ev_gate_on_host = nullptr;
   int global_step = 0;
 
@@ -205,9 +276,11 @@ struct Engine::Impl {
 
   void embed_to_device(int token_id, float* d_target);
   void compute_logits(float* d_hidden, const float* d_norm_w);
-  int argmax_logits();
+  void compute_slot_logits();
+  int argmax_logits(const float* d_l);
   struct History;
   Distribution distribution(float* d_hidden, const float* d_norm_w, const SamplingParams& params, const History* history);
+  Distribution distribution_from_logits(float* d_l, const SamplingParams& params, const History* history);
   void mtp_draft_at_pos(const float* d_hidden_prev, int next_token_id, int mtp_pos, float* d_hidden_out);
   void run_speculative_batch(const int pos[N_SPEC_DRAFT], const int tok_ids[N_SPEC_DRAFT]);
   void restore_deltanet_snapshot(int slot);
@@ -228,14 +301,18 @@ Engine::Impl::~Impl() {
     ctrl->cpu_start_layer.store(global_step + 100, std::memory_order_release);
     for (auto& th : workers) th.join();
   }
-  prefiller.reset();  // unpins ram_cpu_neurons
+  prefiller.reset();
   kv.reset();
+  if (ram_cpu_neurons) cudaHostUnregister(ram_cpu_neurons);
+  if (ram_cold_down) cudaHostUnregister(ram_cold_down);
+  if (!embed_tokens_bf16.empty()) cudaHostUnregister(embed_tokens_bf16.data());
   if (dma) {
     cudaHostUnregister(dma);
     free(dma);
   }
   delete ctrl;
   free(ram_cpu_neurons);
+  free(ram_cold_down);
 }
 
 void Engine::Impl::load_weights(const std::string& dir) {
@@ -250,6 +327,22 @@ void Engine::Impl::load_weights(const std::string& dir) {
     for (int l = 0; l < N_LAYERS; ++l) {
       read_exact(f.get(), ram_cpu_neurons + (size_t)l * D_FFN_CPU_SLICE, sizeof(NeuronPacket), D_FFN_CPU_SLICE, path);
     }
+    // Page-locked and mapped: prefill copies the up rows to VRAM, and decode's streamed cold
+    // neurons are read in place by the GPU. Needs a GPU that can use the host pointer directly.
+    int direct = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&direct, cudaDevAttrCanUseHostPointerForRegisteredMem, 0));
+    if (!direct) throw std::runtime_error("the GPU cannot read registered host memory through its host pointer");
+    CUDA_CHECK(cudaHostRegister(ram_cpu_neurons, total_bytes, cudaHostRegisterMapped));
+  }
+  {
+    const std::string path = dir + "/qwen38_cold_down.bin";
+    const size_t count = (size_t)N_LAYERS * D_MODEL * BLOCKS_CPU_SLICE;
+    FilePtr f = open_file(path, count * sizeof(block_qw));
+    ram_cold_down = (block_qw*)aligned_alloc(2 * 1024 * 1024, count * sizeof(block_qw));
+    if (!ram_cold_down) throw std::runtime_error("cannot allocate the cold down_proj memory");
+    madvise(ram_cold_down, count * sizeof(block_qw), MADV_HUGEPAGE);
+    read_exact(f.get(), ram_cold_down, sizeof(block_qw), count, path);
+    CUDA_CHECK(cudaHostRegister(ram_cold_down, count * sizeof(block_qw), cudaHostRegisterDefault));  // prefill copies it per layer
   }
   const auto t_ram1 = std::chrono::high_resolution_clock::now();
   fprintf(stderr, "[engine 1/3] CPU neurons into DDR5 hugepages: %.2f s\n", std::chrono::duration<double>(t_ram1 - t_ram0).count());
@@ -293,6 +386,8 @@ void Engine::Impl::load_weights(const std::string& dir) {
     FilePtr f = open_file(path, (size_t)VOCAB_SIZE * D_MODEL * sizeof(uint16_t));
     embed_tokens_bf16.resize((size_t)VOCAB_SIZE * D_MODEL);
     read_exact(f.get(), embed_tokens_bf16.data(), sizeof(uint16_t), embed_tokens_bf16.size(), path);
+    // Mapped: prefill's embedding kernel gathers rows straight from it.
+    CUDA_CHECK(cudaHostRegister(embed_tokens_bf16.data(), embed_tokens_bf16.size() * sizeof(uint16_t), cudaHostRegisterMapped));
   }
   CUDA_CHECK(cudaMalloc(&d_final_norm_1pw, D_MODEL * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_mtp_norm_1pw, D_MODEL * sizeof(float)));
@@ -318,8 +413,8 @@ void Engine::Impl::load_weights(const std::string& dir) {
 
 void Engine::Impl::allocate_state() {
   CUDA_CHECK(cudaMalloc(&d_x, D_MODEL * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_x_norm, D_MODEL * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_gate_vals, N_SPEC_DRAFT * D_FFN_CPU_SLICE * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_x_norm, D_MODEL * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&deltanet.state, kDeltaNetStateFloats * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&deltanet.hist, kDeltaNetHistFloats * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&deltanet.state_prev, kDeltaNetStateFloats * sizeof(float)));
@@ -328,13 +423,17 @@ void Engine::Impl::allocate_state() {
     CUDA_CHECK(cudaMalloc(&deltanet.hist_snap[t], kDeltaNetHistFloats * sizeof(float)));
   }
   CUDA_CHECK(cudaMalloc(&d_logits, VOCAB_SIZE * sizeof(float)));
+  for (int t = 0; t < N_SPEC_DRAFT; ++t) CUDA_CHECK(cudaMalloc(&slot_logits.p[t], VOCAB_SIZE * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_best_id, sizeof(int)));
   CUDA_CHECK(cudaMalloc(&d_x_q8, BLOCKS_PER_COL * sizeof(block_q8_K)));
+  // The slots' x_q8 are contiguous, so one copy takes them all to the CPU cores.
+  CUDA_CHECK(cudaMalloc(&d_spec_x_q8, N_SPEC_DRAFT * BLOCKS_PER_COL * sizeof(block_q8_K)));
+  for (int t = 0; t < N_SPEC_DRAFT; ++t) spec.x_q8.p[t] = d_spec_x_q8 + t * BLOCKS_PER_COL;
+  static_assert(sizeof(PinnedDmaData::x_q8) == N_SPEC_DRAFT * BLOCKS_PER_COL * sizeof(block_q8_K), "same layout as dma->x_q8");
 
   for (int t = 0; t < N_SPEC_DRAFT; ++t) {
     CUDA_CHECK(cudaMalloc(&spec.x.p[t], D_MODEL * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&spec.x_norm.p[t], D_MODEL * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&spec.x_q8.p[t], BLOCKS_PER_COL * sizeof(block_q8_K)));
     CUDA_CHECK(cudaMalloc(&spec.qkv.p[t], ATTN_QZ_DIM * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&spec.z.p[t], DELTANET_Z_DIM * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&spec.attn_out.p[t], ATTN_Q_DIM * sizeof(float)));
@@ -343,6 +442,7 @@ void Engine::Impl::allocate_state() {
     CUDA_CHECK(cudaMalloc(&spec.mid_q8.p[t], BLOCKS_GPU_SLICE * sizeof(block_q8_K)));
   }
   CUDA_CHECK(cudaMalloc(&d_cpu_partials_spec, 8 * N_SPEC_DRAFT * D_MODEL * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_stream_partials, (size_t)kColdStreamGroups * N_SPEC_DRAFT * D_MODEL * sizeof(float)));
 
   CUDA_CHECK(cudaMalloc(&d_mtp_concat, MTP_FC_IN_DIM * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_mtp_cur, D_MODEL * sizeof(float)));
@@ -360,9 +460,18 @@ void Engine::Impl::allocate_state() {
   CUDA_CHECK(cudaMalloc(&d_mtp_mid_q8, (D_FFN / QK_K) * sizeof(block_q8_K)));
 
   CUDA_CHECK(cudaMalloc(&d_topk_vals, SamplingParams::kMaxTopK * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_topk_cand_vals, kTopkSlices * SamplingParams::kMaxTopK * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_topk_cand_ids, kTopkSlices * SamplingParams::kMaxTopK * sizeof(int)));
   CUDA_CHECK(cudaMalloc(&d_topk_ids, SamplingParams::kMaxTopK * sizeof(int)));
   CUDA_CHECK(cudaMalloc(&d_penalty_ids, (size_t)VOCAB_SIZE * sizeof(int)));
-  CUDA_CHECK(cudaStreamCreate(&stream_main));
+  // The main stream's blocks go first, so the hot FFN is not queued behind the streamed neurons.
+  int prio_low = 0, prio_high = 0;
+  CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&prio_low, &prio_high));
+  CUDA_CHECK(cudaStreamCreateWithPriority(&stream_main, cudaStreamDefault, prio_high));
+  CUDA_CHECK(cudaStreamCreateWithPriority(&stream_cold, cudaStreamNonBlocking, prio_low));
+  CUDA_CHECK(cudaEventCreateWithFlags(&ev_stream_done, cudaEventDisableTiming));
+  CUDA_CHECK(cudaStreamCreateWithFlags(&stream_copy, cudaStreamNonBlocking));
+  CUDA_CHECK(cudaEventCreateWithFlags(&ev_partials_on_gpu, cudaEventDisableTiming));
   CUDA_CHECK(cudaEventCreateWithFlags(&ev_x_on_host, cudaEventDisableTiming));
   CUDA_CHECK(cudaEventCreateWithFlags(&ev_gate_on_host, cudaEventDisableTiming));
 }
@@ -403,8 +512,15 @@ void Engine::Impl::compute_logits(float* d_hidden, const float* d_norm_w) {
   cuda_matvec_qw_kernel<BLOCKS_PER_COL><<<VOCAB_SIZE / 8, 256, 0, stream_main>>>(d_lm_head_qw, d_x_q8, d_logits, VOCAB_SIZE, false);
 }
 
-int Engine::Impl::argmax_logits() {
-  cuda_argmax_kernel<<<1, 256, 0, stream_main>>>(d_logits, options.vocab_limit, d_best_id);
+// Logits of every slot of the batch just run, reading the LM head once. Each slot's values are
+// the same as compute_logits gives (the batched dot sums each token the same way).
+void Engine::Impl::compute_slot_logits() {
+  cuda_rmsnorm_and_quant_q8K_batch_kernel<<<N_SPEC_DRAFT, 256, 0, stream_main>>>(spec.x, d_final_norm_1pw, SlotPtrs<float>{}, spec.x_q8);
+  launch_matvec_qw_batch<BLOCKS_PER_COL>(stream_main, d_lm_head_qw, spec.x_q8, slot_logits, VOCAB_SIZE);
+}
+
+int Engine::Impl::argmax_logits(const float* d_l) {
+  cuda_argmax_kernel<<<1, 256, 0, stream_main>>>(d_l, options.vocab_limit, d_best_id);
   int best_id = 0;
   CUDA_CHECK(cudaMemcpyAsync(&best_id, d_best_id, sizeof(int), cudaMemcpyDeviceToHost, stream_main));
   CUDA_CHECK(cudaStreamSynchronize(stream_main));
@@ -421,21 +537,27 @@ struct Engine::Impl::History {
 // The distribution the next token is drawn from. Penalties apply only with a history.
 Distribution Engine::Impl::distribution(float* d_hidden, const float* d_norm_w, const SamplingParams& params, const History* history) {
   compute_logits(d_hidden, d_norm_w);
+  return distribution_from_logits(d_logits, params, history);
+}
+
+// Same, from logits already on the GPU (penalties change them in place).
+Distribution Engine::Impl::distribution_from_logits(float* d_l, const SamplingParams& params, const History* history) {
   auto penalize = [&](const std::unordered_set<int>& ids, int mode, float amount) {
     if (ids.empty()) return;
     const std::vector<int> flat(ids.begin(), ids.end());
     CUDA_CHECK(cudaMemcpyAsync(d_penalty_ids, flat.data(), flat.size() * sizeof(int), cudaMemcpyHostToDevice, stream_main));
     const int n = static_cast<int>(flat.size());
-    cuda_penalty_kernel<<<(n + 255) / 256, 256, 0, stream_main>>>(d_logits, d_penalty_ids, n, mode, amount);
+    cuda_penalty_kernel<<<(n + 255) / 256, 256, 0, stream_main>>>(d_l, d_penalty_ids, n, mode, amount);
     CUDA_CHECK(cudaStreamSynchronize(stream_main));  // `flat` dies at the end of this lambda
   };
   if (history && params.repetition_penalty != 1.0f) penalize(history->all, 0, params.repetition_penalty);
   if (history && params.presence_penalty != 0.0f) penalize(history->output, 1, params.presence_penalty);
 
-  if (params.greedy()) return {{argmax_logits(), 1.0}};
+  if (params.greedy()) return {{argmax_logits(d_l), 1.0}};
 
   const int k = params.candidate_count();
-  cuda_topk_kernel<<<1, 256, 0, stream_main>>>(d_logits, options.vocab_limit, k, d_topk_vals, d_topk_ids);
+  cuda_topk_slices_kernel<<<kTopkSlices, 256, 0, stream_main>>>(d_l, options.vocab_limit, k, d_topk_cand_vals, d_topk_cand_ids);
+  cuda_topk_merge_kernel<<<1, 256, 0, stream_main>>>(d_topk_cand_vals, d_topk_cand_ids, k, d_topk_vals, d_topk_ids);
   std::vector<float> vals(k);
   std::vector<int> ids(k);
   CUDA_CHECK(cudaMemcpyAsync(vals.data(), d_topk_vals, k * sizeof(float), cudaMemcpyDeviceToHost, stream_main));
@@ -475,12 +597,14 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
     const float* post_norm_w = is_full_attn ? d_fullattn_layers[l]->post_attn_layernorm : d_deltanet_layers[l]->post_attn_layernorm;
 
     cuda_rmsnorm_and_quant_q8K_batch_kernel<<<N_SPEC_DRAFT, 256, 0, stream_main>>>(spec.x, post_norm_w, SlotPtrs<float>{}, spec.x_q8);
+    CUDA_CHECK(cudaMemcpyAsync(dma->x_q8, d_spec_x_q8, sizeof(dma->x_q8), cudaMemcpyDeviceToHost, stream_main));
+    CUDA_CHECK(cudaEventRecord(ev_x_on_host, stream_main));
+    // The streamed cold neurons need only x: they start first and run beside everything below.
+    CUDA_CHECK(cudaStreamWaitEvent(stream_cold, ev_x_on_host));
+    launch_cold_stream_ffn(stream_cold, ram_cpu_neurons + (size_t)l * D_FFN_CPU_SLICE, w_ffn->w_gate_cpu, spec.x_q8, d_stream_partials);
+    CUDA_CHECK(cudaEventRecord(ev_stream_done, stream_cold));
 
     // The CPU starts its up pass as soon as x is on the host; the gate follows while it runs.
-    for (int t = 0; t < N_SPEC_DRAFT; ++t) {
-      CUDA_CHECK(cudaMemcpyAsync(dma->x_q8[t], spec.x_q8[t], sizeof(dma->x_q8[t]), cudaMemcpyDeviceToHost, stream_main));
-    }
-    CUDA_CHECK(cudaEventRecord(ev_x_on_host, stream_main));
     launch_ffn_gate_batch_kernel(stream_main, w_ffn->w_gate_cpu, spec.x_q8, d_gate_vals);
     CUDA_CHECK(cudaMemcpyAsync(dma->gate_vals, d_gate_vals, sizeof(dma->gate_vals), cudaMemcpyDeviceToHost, stream_main));
     CUDA_CHECK(cudaEventRecord(ev_gate_on_host, stream_main));
@@ -492,19 +616,29 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
     ctrl->cpu_done_count.store(0, std::memory_order_relaxed);
     ctrl->cpu_start_layer.store(ffn_step, std::memory_order_release);
 
-    // Queued before the gate wait, so the GPU goes from the gate copies straight into the hot FFN.
+    // Queued before the gate wait, so the GPU goes from the gate straight into the hot FFN.
     launch_ffn_gpu_hot_batch_kernel(stream_main, w_ffn->w_gate_gpu, w_ffn->w_up_gpu, spec.x_q8, spec.mid);
     cuda_quantize_vec_to_q8K_batch_kernel<<<dim3(BLOCKS_GPU_SLICE, N_SPEC_DRAFT), 32, 0, stream_main>>>(spec.mid, spec.mid_q8);
-    cuda_matvec_qw_batch_kernel<BLOCKS_GPU_SLICE>
-        <<<D_MODEL / 8, 256, 0, stream_main>>>(w_ffn->w_down_gpu, spec.mid_q8, spec.x, D_MODEL, true);
+    launch_matvec_qw_batch<BLOCKS_GPU_SLICE>(stream_main, w_ffn->w_down_gpu, spec.mid_q8, spec.x, D_MODEL, true);
 
     CUDA_CHECK(cudaEventSynchronize(ev_gate_on_host));
     ctrl->gate_ready.store(ffn_step, std::memory_order_release);
 
-    while (ctrl->cpu_done_count.load(std::memory_order_acquire) < 8) _mm_pause();
-
-    CUDA_CHECK(cudaMemcpyAsync(d_cpu_partials_spec, dma->y_cpu_partials, sizeof(dma->y_cpu_partials), cudaMemcpyHostToDevice, stream_main));
-    cuda_add_cpu_partials_batch_kernel<<<D_MODEL / 256, 256, 0, stream_main>>>(spec.x, d_cpu_partials_spec);
+    // Each core's partial goes to the GPU as soon as that core is done, on its own stream, so only
+    // the last core's copy follows the CPU's critical path.
+    for (unsigned pending = 0xFFu; pending;) {
+      for (int c = 0; c < 8; ++c) {
+        if (!(pending & (1u << c)) || ctrl->core_done_step[c].load(std::memory_order_acquire) != ffn_step) continue;
+        CUDA_CHECK(cudaMemcpyAsync(d_cpu_partials_spec + (size_t)c * N_SPEC_DRAFT * D_MODEL, dma->y_cpu_partials[c],
+                                   sizeof(dma->y_cpu_partials[c]), cudaMemcpyHostToDevice, stream_copy));
+        pending &= ~(1u << c);
+      }
+      if (pending) _mm_pause();
+    }
+    CUDA_CHECK(cudaEventRecord(ev_partials_on_gpu, stream_copy));
+    CUDA_CHECK(cudaStreamWaitEvent(stream_main, ev_partials_on_gpu));
+    CUDA_CHECK(cudaStreamWaitEvent(stream_main, ev_stream_done));
+    cuda_add_cold_partials_batch_kernel<<<D_MODEL / 256, 256, 0, stream_main>>>(spec.x, d_cpu_partials_spec, d_stream_partials);
     CUDA_CHECK(cudaStreamSynchronize(stream_main));
 
     stats.layer_dispatches++;
@@ -554,14 +688,9 @@ PrepareResult Engine::Impl::prepare(const std::vector<int>& prompt, const Prefil
   PrepareResult result;
   result.reused_tokens = static_cast<int>(committed.size());
   const int total = n - 1 - result.reused_tokens;
-  std::vector<float> embeddings((size_t)prefiller->max_batch() * D_MODEL);
   for (int p = static_cast<int>(committed.size()); p < n - 1;) {
     const int count = std::min(prefiller->max_batch(), n - 1 - p);
-    for (int i = 0; i < count; ++i) {
-      const uint16_t* row = &embed_tokens_bf16[(size_t)prompt[p + i] * D_MODEL];
-      for (int d = 0; d < D_MODEL; ++d) embeddings[(size_t)i * D_MODEL + d] = bf16_to_fp32(row[d]);
-    }
-    prefiller->run(stream_main, embeddings.data(), count, p, p == 0 ? nullptr : d_x, d_x);
+    prefiller->run(stream_main, prompt.data() + p, count, p, p == 0 ? nullptr : d_x, d_x);
     committed.insert(committed.end(), prompt.begin() + p, prompt.begin() + p + count);
     p += count;
     anchor = prompt[p];
@@ -607,6 +736,7 @@ EndReason Engine::Impl::generate(int max_new_tokens, const SamplingParams& sampl
       }
     }
     run_speculative_batch(pos, fed);
+    compute_slot_logits();
 
     // Slot s holds the target's distribution for the token after fed[s]. verify_draft
     // keeps fed[s + 1] or replaces it with a token that has the target's exact
@@ -614,7 +744,7 @@ EndReason Engine::Impl::generate(int max_new_tokens, const SamplingParams& sampl
     std::array<int, N_SPEC_DRAFT> real_next{};
     int verified = 0;
     for (int slot = 0; slot < N_SPEC_DRAFT; ++slot) {
-      const Distribution target = distribution(spec.x[slot], d_final_norm_1pw, sampling, &history);
+      const Distribution target = distribution_from_logits(slot_logits[slot], sampling, &history);
       const bool last = !options.mtp || slot + 1 == N_SPEC_DRAFT;
       const Verdict verdict = last ? Verdict{draw(target, rng), false} : verify_draft(target, proposal[slot + 1], fed[slot + 1], rng);
       real_next[slot] = verdict.token;
@@ -686,16 +816,17 @@ std::vector<TokenScore> Engine::Impl::score(const std::vector<int>& continuation
       fed[s] = s == 0 ? anchor : s < valid ? continuation[i + s - 1] : anchor;
     }
     run_speculative_batch(pos, fed);
+    compute_slot_logits();
     for (int s = 0; s < valid; ++s) {
-      compute_logits(spec.x[s], d_final_norm_1pw);
-      CUDA_CHECK(cudaMemcpy(logits.data(), d_logits, logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(logits.data(), slot_logits[s], logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
       int best = 0;
       double max_logit = logits[0];
       for (int v = 1; v < options.vocab_limit; ++v)
         if (logits[v] > max_logit) max_logit = logits[best = v];
       double sum = 0;
       for (float l : logits) sum += std::exp(double(l) - max_logit);
-      out.push_back({static_cast<float>(double(logits[continuation[i + s]]) - max_logit - std::log(sum)), best});
+      const double log_norm = max_logit + std::log(sum);
+      out.push_back({static_cast<float>(double(logits[continuation[i + s]]) - log_norm), best, static_cast<float>(max_logit - log_norm)});
     }
     commit_step(fed, valid - 1, continuation[i + valid - 1]);
     i += valid;
@@ -718,8 +849,15 @@ std::unique_ptr<Engine> Engine::load(const std::string& repacked_dir, const Engi
   kv_config.sparse_budget = options.kv_sparse_budget;
   Engine::Impl* raw = impl.get();
   impl->kv = std::make_unique<KvCache>(kv_config, [raw](const CpuAttnJob& job) { raw->run_cpu_attention(job); });
-  PrefillModel pm{impl->d_deltanet_layers.data(), impl->d_fullattn_layers.data(), impl->d_ffn_layers.data(), impl->d_mtp,
-                  impl->ram_cpu_neurons,          impl->deltanet.state,           impl->deltanet.hist};
+  PrefillModel pm{impl->d_deltanet_layers.data(),
+                  impl->d_fullattn_layers.data(),
+                  impl->d_ffn_layers.data(),
+                  impl->d_mtp,
+                  impl->ram_cpu_neurons,
+                  impl->ram_cold_down,
+                  impl->embed_tokens_bf16.data(),
+                  impl->deltanet.state,
+                  impl->deltanet.hist};
   impl->prefiller = std::make_unique<Prefiller>(pm, *impl->kv, std::min(options.prefill_batch, impl->kv->window()));
   size_t free_b = 0, total_b = 0;
   cudaMemGetInfo(&free_b, &total_b);

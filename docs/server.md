@@ -22,12 +22,20 @@ QUANT=Q4_K make model repack server
 ./bin/Q4_K/qwen38_server --port 8338
 ```
 
-| `QUANT` | Hot FFN neurons per layer (GPU) | Cold neuron bytes per layer (CPU) | Decode, greedy bench | NLL change vs Q5_K |
-|---|---|---|---|---|
-| `Q5_K` (default) | 5632 | 82.9 MB | 15.5 tok/s | — |
-| `Q4_K` | 11776 | 32.4 MB | 26–29 tok/s | +0.017 nats/token, 92% same top-1 |
+| `QUANT` | Hot FFN neurons per layer (GPU) | Cold neurons per layer (CPU + PCIe stream) | NLL change vs Q5_K |
+|---|---|---|---|
+| `Q5_K` (default) | 5632 | 11776 (7680 + 4096) | — |
+| `Q4_K` | 12800 | 4608 (2560 + 2048) | +0.017 nats/token, 92% same top-1 |
 
-Both use the same VRAM budget: with `--kv-window 65536 --prefill-batch 2048`, Q5_K leaves 142 MiB of VRAM free and Q4_K leaves 286 MiB. Q4_K decodes faster because the CPU part of each FFN reads fewer bytes from RAM, and RAM bandwidth limits the decode.
+Q4_K with `--kv-window 65536 --prefill-batch 2048 --kv-sparse-budget 2048`, measured on 2026-11-10 (RTX 4070 Ti SUPER, Ryzen 7 7800X3D):
+
+| Measure | Result |
+|---|---|
+| Prefill, 5,205 / 13,224 / 29,507-token prompts | 2394 / 2264 / 2001–2012 tokens per second (4 runs at 29.5k) |
+| Decode, 3 thinking prompts x 500 tokens, seed 1 | 40.4–42.8 tokens per second, 41.3 on average (61.3 ms per step) |
+| VRAM free | 146 MiB |
+
+Q4_K decodes faster because each FFN has fewer cold bytes to read from host RAM, and that read limits the decode.
 
 Stop other programs that hold more than 2.5 GiB of VRAM first.
 
@@ -131,13 +139,26 @@ Prefill runs many prompt tokens per pass on the GPU. Each pass reads every weigh
 
 | Part | How |
 |---|---|
-| Projections and FFN | Tensor-core GEMM that dequantizes Q4_K/Q5_K tiles on the fly (fp16 activations, fp32 accumulation) |
-| Cold FFN weights | Streamed from host RAM through a double buffer while the previous layer computes. The FFN is always dense. |
-| DeltaNet | Batched conv and gates. The recurrence walks the tokens in order with the state in registers. |
-| Attention | Tensor-core flash attention over the ring, plus cold positions streamed in chunks of 4096 |
+| Projections and FFN | Int8 tensor-core GEMM (`src/prefill/gemm_q8.cuh`). Activations are quantized like decode's Q8_K (int8, one scale per 256 values). Per 256-value superblock it computes decode's dot product: sub-block dots in int8 MMA, scale sums exact in int32, the mins in an fp16 MMA with fp32 sums (their activation factor as an fp16 hi + lo pair). Weights come in by a 3-stage cp.async pipeline (2 for Q5_K) and are expanded from nibbles as the MMA fragments load. |
+| Cold FFN weights | The up rows (out of the neuron packets) and a copy of the cold down_proj quantized along the cold neurons (`qwen38_cold_down.bin`, 849 MB for Q4_K) are streamed from host RAM through a double buffer while the previous layer computes. The FFN is always dense. |
+| Embeddings | The GPU gathers the batch's rows from the bf16 table in mapped host memory. |
+| DeltaNet | Batched gates, and the conv in parallel chunks of 64 tokens. The recurrence walks the tokens in order: each lane pair keeps one state column in registers. The output norm writes the int8 GEMM input directly. |
+| Attention | Tensor-core flash attention over the ring, plus cold positions streamed in chunks of 4096. Each range is first dequantized to fp16 once (into the free FFN mid buffer), not once per query block. 12 warps per 16 tokens and KV head; each warp pair splits the head dims. Sums are fp32: fp16 partial sums here measured +0.011 nats/token at 28k depth. |
 | MTP head | Only its K and V are filled. Its output is not needed during prefill. |
 
-Quantized KV and fp16 activations change results a little. A near-tie token can flip against the older token-by-token path. A different `--kv-window` also changes the order of the sums in attention, so it can flip a near-tie token too (measured: a logit gap of 0.02 flipped between window 8 and the full window).
+Quantized KV and int8 activations change results a little. A near-tie token can flip against the older token-by-token path. A different `--kv-window` also changes the order of the sums in attention, so it can flip a near-tie token too (measured: a logit gap of 0.02 flipped between window 8 and the full window).
+
+## Decode
+
+Each step runs N_SPEC_DRAFT = 4 tokens (the anchor and 3 MTP drafts) through every layer, then verifies the drafts with one LM-head pass for all 4 slots. In each layer's FFN, three parts run at the same time:
+
+| Part | Where | Reads |
+|---|---|---|
+| Hot neurons | GPU | VRAM |
+| Cold neurons 0 .. 8 * NEURONS_PER_CORE | 8 CPU cores | DDR5 through the CPU's Infinity Fabric link (about 53 GB/s) |
+| The last D_FFN_STREAM_SLICE cold neurons | GPU, 32 blocks | the same pinned host RAM, over PCIe (about 24 GB/s) |
+
+The GPU's DMA reads do not pass the CPU's link, so together they read the cold slice faster than the cores alone. Each core's partial goes to the GPU as soon as that core is done. A token's sum does not depend on its batch companions: the CPU sums fixed tiles and the GPU fixed neuron groups, in a fixed order.
 
 ## Long context
 
@@ -200,6 +221,8 @@ The mean NLL does not change. Near-tie tokens flip about twice as often as betwe
 The variable-tracking failure is the model's: exact attention gives the same answer.
 
 ## Quality
+
+The DeltaNet recurrence decays the state before the delta rule reads it, as the model does: `v_pred = (alpha * S) . k`, then `S = alpha * S + beta * k * (v - v_pred)`. Until 2026-11-10 both paths read the undecayed state; the fix lowered the NLL by 0.018 ± 0.007 nats/token (eval_nll, 4096-token prefill, 2048 scored tokens).
 
 The engine computes every FFN neuron, like llama.cpp. The FFN does not skip neurons.
 

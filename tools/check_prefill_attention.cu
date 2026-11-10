@@ -78,7 +78,11 @@ int main() {
   bool ok = true;
   for (const Case& c : cases) {
     KvCache kv({NPOS, c.window}, [](const CpuAttnJob&) {});
-    PrefillAttention pa(c.batch, c.chunk);
+    float* d_acc;  // the output accumulator the attention borrows
+    CUDA_CHECK(cudaMalloc(&d_acc, (size_t)c.batch * ATTN_Q_HEADS * ATTN_HEAD_DIM * sizeof(float)));
+    void* d_kvh;  // fp16 K/V scratch, small so that ranges split
+    CUDA_CHECK(cudaMalloc(&d_kvh, (size_t)1000 * 4096));
+    PrefillAttention pa(c.batch, c.chunk, d_acc, d_kvh, (size_t)1000 * 4096);
     __half* d_out;
     CUDA_CHECK(cudaMalloc(&d_out, (size_t)c.batch * ATTN_Q_DIM * 2));
     double worst = 0, ref_rms = 0;

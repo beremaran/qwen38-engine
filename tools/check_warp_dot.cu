@@ -86,7 +86,7 @@ int check(std::mt19937& rng, int rows) {
   CUDA_OK(cudaMalloc(&d_out1, rows * sizeof(float)));
   const int grid = (rows + 7) / 8;
   cuda_matvec_qw_kernel<NB><<<grid, 256>>>(d_w, d_x[0], d_out1, rows);
-  cuda_matvec_qw_batch_kernel<NB><<<grid, 256>>>(d_w, d_x, d_outn, rows);
+  launch_matvec_qw_batch<NB>(0, d_w, d_x, d_outn, rows);
   CUDA_OK(cudaDeviceSynchronize());
 
   std::vector<float> got1(rows), gotn[NT];

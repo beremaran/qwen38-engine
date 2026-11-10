@@ -1,12 +1,10 @@
 // Standalone numeric check for the Gated DeltaNet conv1d pre-pass kernel used by
-// prefill (cuda_prefill_deltanet_conv_kernel), which advances a whole batch of tokens
-// per launch. Feeds a short deterministic sequence of per-channel "raw qkv_mixed" values
-// across several launches of different batch sizes and simulated token
-// positions (so the causal conv1d ring buffer actually gets exercised across
-// timesteps, not just a single call against zero history) and compares
-// against a plain CPU implementation of the same math: 4-tap causal FIR,
-// SiLU, then L2-norm (x / sqrt(sum(x^2) + eps), no weight) on the Q and K
-// head-blocks only, V left un-normed.
+// prefill (cuda_prefill_deltanet_conv_bounds_kernel + cuda_prefill_deltanet_conv_kernel), which
+// advance a whole batch of tokens per launch in parallel chunks of kConvChunk tokens. Feeds a short deterministic sequence of per-channel
+// "raw qkv_mixed" values across several launches of different batch sizes and simulated token positions (so the causal conv1d ring buffer
+// actually gets exercised across timesteps, not just a single call against zero history) and compares against a plain CPU implementation of
+// the same math: 4-tap causal FIR, SiLU, then L2-norm (x / sqrt(sum(x^2) + eps), no weight) on the Q and K head-blocks only, V left
+// un-normed.
 
 #include <cmath>
 #include <cstdio>
@@ -66,8 +64,12 @@ int main() {
 
   std::vector<float> h_hist_cpu(DELTANET_QKV_DIM * 3, 0.0f);
 
-  constexpr int kBatches[] = {1, 3, 2, 1};  // 7 tokens: more than the history depth (3), so every slot rotates, across launch boundaries
-  constexpr int kMaxBatch = 3;
+  constexpr int kBatches[] = {
+      1,  2, 3,   63, 64,
+      65, 1, 130, 200};  // 1-3: less than the history depth, so slots rotate across launches; 63-65, 130, 200: kConvChunk edges
+  constexpr int kMaxBatch = 200;
+  float* d_bounds;
+  CUDA_CHECK(cudaMalloc(&d_bounds, (size_t)((kMaxBatch + kConvChunk - 1) / kConvChunk) * DELTANET_QKV_DIM * 3 * sizeof(float)));
   float *d_weight, *d_qkv, *d_hist;
   CUDA_CHECK(cudaMalloc(&d_weight, h_weight.size() * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_qkv, (size_t)kMaxBatch * DELTANET_QKV_DIM * sizeof(float)));
@@ -88,7 +90,8 @@ int main() {
       }
     CUDA_CHECK(cudaMemcpy(d_qkv, h_qkv_gpu.data(), h_qkv_gpu.size() * sizeof(float), cudaMemcpyHostToDevice));
 
-    cuda_prefill_deltanet_conv_kernel<<<N_BLOCKS, 128>>>(d_weight, d_qkv, d_hist, batch);
+    cuda_prefill_deltanet_conv_bounds_kernel<<<N_BLOCKS, 128>>>(d_qkv, d_hist, d_bounds, batch);
+    cuda_prefill_deltanet_conv_kernel<<<dim3(N_BLOCKS, (batch + kConvChunk - 1) / kConvChunk), 128>>>(d_weight, d_qkv, d_bounds, batch);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaMemcpy(h_qkv_gpu.data(), d_qkv, h_qkv_gpu.size() * sizeof(float), cudaMemcpyDeviceToHost));

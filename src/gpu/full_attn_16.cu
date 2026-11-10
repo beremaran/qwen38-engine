@@ -10,9 +10,9 @@ void launch_full_attn_layer_batch(cudaStream_t stream, const GPUFullAttnWeights*
 
   SlotPtrs<float> v = b.z;
   for (int t = 0; t < N_SPEC_DRAFT; ++t) v.p[t] += ATTN_KV_DIM;
-  cuda_matvec_qw_batch_kernel<BLOCKS_PER_COL><<<ATTN_QZ_DIM / 8, 256, 0, stream>>>(w_fa->q_proj, b.x_q8, b.qkv, ATTN_QZ_DIM);
-  cuda_matvec_qw_batch_kernel<BLOCKS_PER_COL><<<ATTN_KV_DIM / 8, 256, 0, stream>>>(w_fa->k_proj, b.x_q8, b.z, ATTN_KV_DIM);
-  cuda_matvec_qw_batch_kernel<BLOCKS_PER_COL><<<ATTN_KV_DIM / 8, 256, 0, stream>>>(w_fa->v_proj, b.x_q8, v, ATTN_KV_DIM);
+  launch_matvec_qw_batch<BLOCKS_PER_COL>(stream, w_fa->q_proj, b.x_q8, b.qkv, ATTN_QZ_DIM);
+  launch_matvec_qw_batch<BLOCKS_PER_COL>(stream, w_fa->k_proj, b.x_q8, b.z, ATTN_KV_DIM);
+  launch_matvec_qw_batch<BLOCKS_PER_COL>(stream, w_fa->v_proj, b.x_q8, v, ATTN_KV_DIM);
 
   for (int t = 0; t < N_SPEC_DRAFT; ++t) {
     cuda_attn_process_q_k_kernel<<<24, 256, 0, stream>>>(b.qkv[t], b.z[t], v[t], w_fa->q_norm, w_fa->k_norm, kv.ring_layer(kv_layer),
@@ -21,7 +21,7 @@ void launch_full_attn_layer_batch(cudaStream_t stream, const GPUFullAttnWeights*
   kv.attend(stream, kv_layer, N_SPEC_DRAFT, pos, b.qkv.p, b.attn_out.p);
 
   cuda_quantize_vec_to_q8K_batch_kernel<<<dim3(BLOCKS_ATTN_OUT, N_SPEC_DRAFT), 32, 0, stream>>>(b.attn_out, b.attn_q8);
-  cuda_matvec_qw_batch_kernel<BLOCKS_ATTN_OUT><<<D_MODEL / 8, 256, 0, stream>>>(w_fa->o_proj, b.attn_q8, b.x, D_MODEL, true);
+  launch_matvec_qw_batch<BLOCKS_ATTN_OUT>(stream, w_fa->o_proj, b.attn_q8, b.x, D_MODEL, true);
 }
 
 }  // namespace qwen38
