@@ -7,8 +7,8 @@
 // prints the time of one layer. Needs no model files.
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <vector>
 

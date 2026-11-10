@@ -36,7 +36,6 @@ struct QwMatrixOf {
 };
 using QwMatrix = QwMatrixOf<block_qw>;
 
-
 // Activations for the int8 GEMM: q[t][k], d[t][k / 256] (scale), and per superblock b the 8
 // sub-block min factors f_s = d * (sum of q over sub-block s) as fp16 pairs: f[t][16 b + s] = hi,
 // f[t][16 b + 8 + s] = lo, with hi + lo = f_s to about 22 bits. ld: values per row, a multiple of 256.
@@ -49,9 +48,9 @@ struct XQ {
 
 namespace q8_detail {
 
-constexpr int kBT = 128;     // tokens per block
-constexpr int kBW = 128;     // staged weight rows per block
-constexpr int kBK = 128;     // K values (= bytes) per step: half a superblock, 4 sub-blocks
+constexpr int kBT = 128;  // tokens per block
+constexpr int kBW = 128;  // staged weight rows per block
+constexpr int kBK = 128;  // K values (= bytes) per step: half a superblock, 4 sub-blocks
 constexpr int kSub = kBK / 32;
 constexpr int kThreads = 256;
 constexpr int kWarpTokens = 64;  // 2 x 4 warps of 64 tokens x 32 staged rows
@@ -82,7 +81,7 @@ template <class B>
 constexpr int kStageBytes = kOffWr + kBW * kRowBytes<B>;
 
 // Scales decoded from the raw headers, double buffered (step kk uses buffer kk % 2).
-constexpr int kOffSc = 0;                  // [kBW][kSub] uint8: the step's 4 sub-block scales
+constexpr int kOffSc = 0;                    // [kBW][kSub] uint8: the step's 4 sub-block scales
 constexpr int kOffMi = kOffSc + kBW * kSub;  // [kBW][8] uint8: the superblock's mins (even steps)
 constexpr int kOffWd = kOffMi + kBW * 8;     // [kBW] float: d
 constexpr int kOffWdm = kOffWd + kBW * 4;    // [kBW] float: dmin
@@ -181,9 +180,7 @@ __device__ __forceinline__ uint32_t bytes_to_half2(uint32_t w, int sel) {
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t r[4], const uint8_t* p) {
   const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(a));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
 }
 
 // c = a * b, fp16 inputs, fp32 accumulate, K = 16 (fresh accumulator).
@@ -237,7 +234,7 @@ __device__ __forceinline__ void warp_quantize_xq(const float v[8], const XQ& x, 
 // gets the fp32 normed rows [t][D_MODEL]. One block of 256 threads per token.
 template <class T>
 __global__ void __launch_bounds__(256) cuda_prefill_rmsnorm_q8_kernel(const T* __restrict__ d_x, const float* __restrict__ d_norm_w,
-                                                                     float* __restrict__ out_f, XQ out, int col_off) {
+                                                                      float* __restrict__ out_f, XQ out, int col_off) {
   static_assert(std::is_same_v<T, float> || std::is_same_v<T, uint16_t>, "fp32 or bf16 input");
   const auto load = [](T v) {
     if constexpr (std::is_same_v<T, float>)
@@ -286,8 +283,9 @@ __global__ void __launch_bounds__(256) cuda_prefill_rmsnorm_q8_kernel(const T* _
 // DeltaNet output: per-head RMS norm of the recurrence output o (in the V slots of qkv), times
 // norm_w and SiLU(z), quantized for the out_proj GEMM. One block of 256 threads per token and head
 // pair: the pair's 256 values are one superblock. Grid (DELTANET_V_HEADS / 2, tokens).
-static __global__ void __launch_bounds__(256) cuda_prefill_deltanet_out_q8_kernel(const float* __restrict__ d_qkv, const float* __restrict__ d_z,
-                                                                                  const float* __restrict__ d_norm_w, XQ out) {
+static __global__ void __launch_bounds__(256)
+    cuda_prefill_deltanet_out_q8_kernel(const float* __restrict__ d_qkv, const float* __restrict__ d_z, const float* __restrict__ d_norm_w,
+                                        XQ out) {
   __shared__ float s_red[8];
   __shared__ float s_v[QK_K];
   const int pair = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
@@ -334,8 +332,8 @@ inline void launch_quantize_f16(cudaStream_t s, const __half* src, int lds, int 
 // out[t][n] (see GemmEpilogue) = sum over k < K of x[t][k] * w[n][k]. K must be a multiple
 // of 256 and x.ld >= K; n_rows and ldo even. Launch through launch_gemm_q8.
 template <GemmEpilogue EPI, class B>
-__global__ void __launch_bounds__(q8_detail::kThreads, 1)
-    cuda_gemm_q8_kernel(XQ x, int K, int n_tokens, QwMatrixOf<B> w, QwMatrixOf<B> w2, int n_rows, int split, int k_split, void* out, int ldo) {
+__global__ void __launch_bounds__(q8_detail::kThreads, 1) cuda_gemm_q8_kernel(XQ x, int K, int n_tokens, QwMatrixOf<B> w, QwMatrixOf<B> w2,
+                                                                              int n_rows, int split, int k_split, void* out, int ldo) {
   using namespace q8_detail;
   constexpr bool DUAL = EPI == GemmEpilogue::SiluMulF16;
   constexpr int kBN = DUAL ? kBW / 2 : kBW;
