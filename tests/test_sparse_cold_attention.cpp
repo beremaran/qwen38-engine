@@ -53,7 +53,7 @@ Fixture make(int cold_len, int ntok, uint32_t seed, int needle_page = -1) {
   std::normal_distribution<float> nd(0.0f, 1.0f);
   Fixture f{std::vector<KvPos>(cold_len), std::vector<float>((size_t)ntok * ATTN_QZ_DIM), ntok, cold_len};
   for (float& x : f.q) x = nd(rng);
-  for (int i = 0; i < 256; ++i) f.q[i] = -std::fabs(f.q[i]);  // head 0 of token 0: every q_d negative
+  for (int i = 0; i < 256; ++i) f.q[i] = -std::fabs(f.q[i]);                                        // head 0 of token 0: every q_d negative
   if (ntok > 1) std::fill(f.q.begin() + ATTN_QZ_DIM + 512, f.q.begin() + ATTN_QZ_DIM + 768, 0.0f);  // a zero query head
   std::vector<float> k(ATTN_KV_DIM), v(ATTN_KV_DIM);
   for (int p = 0; p < cold_len; ++p) {
@@ -122,7 +122,8 @@ void select(const Fixture& f, Buffers& b, int budget_pages) {
 // Merges the 8 partials of (token t, query head h) into the normalized attention output.
 std::vector<double> merged(const Buffers& b, int t, int h) {
   double m = -INFINITY;
-  for (int c = 0; c < KV_CPU_PARTS; ++c) m = std::max(m, (double)b.out[(((size_t)t * KV_CPU_PARTS + c) * ATTN_Q_HEADS + h) * ATTN_PART_STRIDE + ATTN_PART_M]);
+  for (int c = 0; c < KV_CPU_PARTS; ++c)
+    m = std::max(m, (double)b.out[(((size_t)t * KV_CPU_PARTS + c) * ATTN_Q_HEADS + h) * ATTN_PART_STRIDE + ATTN_PART_M]);
   std::vector<double> acc(ATTN_HEAD_DIM, 0.0);
   double l = 0;
   for (int c = 0; c < KV_CPU_PARTS; ++c) {
@@ -168,8 +169,8 @@ void bound_is_upper_bound(int ntok) {
           }
         }
         const float bound = b.bounds[(size_t)(t * ATTN_KV_HEADS + g) * b.stride + pg];
-        CHECK_MSG(bound >= worst - 1e-5 * scale, "ntok " << ntok << " t " << t << " g " << g << " page " << pg << ": bound " << bound
-                                                         << " < true max score " << worst);
+        CHECK_MSG(bound >= worst - 1e-5 * scale,
+                  "ntok " << ntok << " t " << t << " g " << g << " page " << pg << ": bound " << bound << " < true max score " << worst);
       }
 }
 
