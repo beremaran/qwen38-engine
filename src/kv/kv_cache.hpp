@@ -47,6 +47,11 @@ class KvCache {
   KvPos* ring_layer(int layer) const { return ring_ + (size_t)layer * ring_size_; }
   int ring_size() const { return ring_size_; }
   const KvPos* host_layer(int layer) const { return host_ + (size_t)layer * max_pos_; }
+  KvPos* host_layer(int layer) { return host_ + (size_t)layer * max_pos_; }
+
+  // After positions [0, n) of every layer's host store were filled from outside (a disk
+  // checkpoint): copies the newest of them into the ring and forgets the page summaries.
+  void restored(cudaStream_t stream, int n);
 
   // Copies n freshly written ring slots starting at pos0 to the host store. attend()
   // does this itself; prefill calls it for a whole batch.

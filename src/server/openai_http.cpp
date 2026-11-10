@@ -2,6 +2,7 @@
 //   qwen38_server [--repacked DIR] [--model-dir DIR] [--host H] [--port P]
 //                 [--model-name NAME] [--reasoning off|low|medium|xhigh]
 //                 [--max-context N] [--kv-window N] [--kv-sparse-budget N] [--prefill-batch N]
+//                 [--use-disk-kv-checkpoints [--disk-kv-checkpoint-size SIZE] [--disk-kv-checkpoint-dir DIR]]
 #include <pthread.h>
 #include <unistd.h>
 
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -70,9 +72,38 @@ void watch_signals() {
   std::fprintf(stderr,
                "%s\nusage: qwen38_server [--repacked DIR] [--model-dir DIR] [--host H] [--port P] [--model-name NAME]\n"
                "                     [--reasoning off|low|medium|xhigh]\n"
-               "                     [--max-context N] [--kv-window N] [--kv-sparse-budget N] [--prefill-batch N]\n",
+               "                     [--max-context N] [--kv-window N] [--kv-sparse-budget N] [--prefill-batch N]\n"
+               "                     [--use-disk-kv-checkpoints [--disk-kv-checkpoint-size SIZE] [--disk-kv-checkpoint-dir DIR]]\n"
+               "                     SIZE is bytes with an optional K, M, G or T suffix (powers of 1024), default 32G\n",
                complaint);
   std::exit(2);
+}
+
+// "32G" -> 32 << 30. Nothing may follow the suffix; zero is refused.
+std::optional<uint64_t> parse_size(const std::string& v) {
+  uint64_t n = 0;
+  const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+  if (ec != std::errc() || end == v.data()) return std::nullopt;
+  const std::string suffix(end, v.data() + v.size());
+  int shift = 0;
+  if (suffix == "K")
+    shift = 10;
+  else if (suffix == "M")
+    shift = 20;
+  else if (suffix == "G")
+    shift = 30;
+  else if (suffix == "T")
+    shift = 40;
+  else if (!suffix.empty())
+    return std::nullopt;
+  if (n == 0 || n > (UINT64_MAX >> shift)) return std::nullopt;
+  return n << shift;
+}
+
+std::string default_checkpoint_dir() {
+  if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) return std::string(xdg) + "/qwen38/kv-checkpoints";
+  if (const char* home = std::getenv("HOME"); home && *home) return std::string(home) + "/.cache/qwen38/kv-checkpoints";
+  return ".qwen38-kv-checkpoints";
 }
 
 }  // namespace
@@ -83,6 +114,9 @@ int main(int argc, char** argv) {
   int port = 8338;
   server::ServerConfig config;
   EngineOptions engine_options;
+  bool use_disk_checkpoints = false;
+  std::optional<uint64_t> checkpoint_size;
+  std::optional<std::string> checkpoint_dir;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -115,6 +149,14 @@ int main(int argc, char** argv) {
       engine_options.kv_sparse_budget = number(0);
     else if (arg == "--prefill-batch")
       engine_options.prefill_batch = number(0);
+    else if (arg == "--use-disk-kv-checkpoints")
+      use_disk_checkpoints = true;
+    else if (arg == "--disk-kv-checkpoint-size") {
+      const std::string v = value();
+      checkpoint_size = parse_size(v);
+      if (!checkpoint_size) usage(("bad size for --disk-kv-checkpoint-size: " + v).c_str());
+    } else if (arg == "--disk-kv-checkpoint-dir")
+      checkpoint_dir = value();
     else if (arg == "--reasoning") {
       const std::string v = value();
       if (v == "off")
@@ -131,6 +173,8 @@ int main(int argc, char** argv) {
       usage(("unknown argument " + arg).c_str());
   }
   if (port < 1 || port > 65535) usage("--port out of range");
+  if (!use_disk_checkpoints && (checkpoint_size || checkpoint_dir))
+    usage("--disk-kv-checkpoint-size and --disk-kv-checkpoint-dir need --use-disk-kv-checkpoints");
 
   const sigset_t signals = shutdown_signals();
   pthread_sigmask(SIG_BLOCK, &signals, nullptr);
@@ -138,6 +182,13 @@ int main(int argc, char** argv) {
 
   try {
     const auto tokenizer = Tokenizer::load(model_dir + "/tokenizer.json");
+    if (use_disk_checkpoints) {
+      DiskCheckpointOptions disk;
+      disk.dir = checkpoint_dir.value_or(default_checkpoint_dir());
+      if (checkpoint_size) disk.max_bytes = *checkpoint_size;
+      disk.boundary_token = tokenizer->added_token_id("<|im_end|>");
+      engine_options.disk_checkpoints = disk;
+    }
     const auto engine = Engine::load(repacked, engine_options);
     config.context_tokens = engine->max_prompt_tokens();
     server::ServerLog log;

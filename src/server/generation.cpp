@@ -92,6 +92,10 @@ std::string draft_text(const DecodeStats& delta) {
 
 std::string cache_line(const PrefixMatch& match, int prompt_tokens) {
   const int prefill = prompt_tokens - 1 - match.reused_tokens();
+  if (match.from_disk()) {
+    return strf("DISK restoring %d of %d prompt tokens from a disk checkpoint (%.0f%%), prefilling %d", match.disk_tokens, prompt_tokens,
+                100.0 * match.disk_tokens / prompt_tokens, prefill);
+  }
   if (match.reusable) {
     return strf("HIT  reusing %d of %d prompt tokens (%.0f%%), prefilling %d", match.reused_tokens(), prompt_tokens,
                 100.0 * match.reused_tokens() / prompt_tokens, prefill);

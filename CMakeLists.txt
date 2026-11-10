@@ -90,13 +90,18 @@ add_library(qwen38_engine STATIC
   src/gpu/gate_and_ffn_gpu.cu
   src/gpu/mtp_head.cu
 )
-target_link_libraries(qwen38_engine PUBLIC qwen38_arch_flags OpenMP::OpenMP_CXX qwen38_sampler)
+target_link_libraries(qwen38_engine PUBLIC qwen38_arch_flags OpenMP::OpenMP_CXX qwen38_sampler qwen38_disk_checkpoints)
 target_compile_options(qwen38_engine PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp>)
 
 # --- server stack: tokenizer, chat, engine, HTTP ---
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
 pkg_check_modules(ICU REQUIRED IMPORTED_TARGET icu-uc)
+
+add_library(qwen38_disk_checkpoints STATIC src/kv/disk_checkpoints.cpp)
+target_include_directories(qwen38_disk_checkpoints PUBLIC ${CMAKE_SOURCE_DIR})
+target_link_libraries(qwen38_disk_checkpoints PUBLIC Threads::Threads)
+target_compile_options(qwen38_disk_checkpoints PRIVATE -Wall -Wextra)
 
 add_library(qwen38_sampler STATIC src/engine/sampler.cpp)
 target_include_directories(qwen38_sampler PUBLIC ${CMAKE_SOURCE_DIR})
@@ -138,6 +143,7 @@ endfunction()
 
 qwen38_add_test(test_tokenizer qwen38_tokenizer)
 qwen38_add_test(test_sampler qwen38_sampler)
+qwen38_add_test(test_disk_checkpoints qwen38_disk_checkpoints)
 qwen38_add_test(test_prompt qwen38_chat)
 qwen38_add_test(test_output_parser qwen38_chat)
 qwen38_add_test(test_server_http qwen38_server_lib)
@@ -168,6 +174,7 @@ qwen38_add_test(test_engine_kv_tiering qwen38_engine qwen38_tokenizer)
 qwen38_add_test(test_engine_no_mtp qwen38_engine qwen38_tokenizer)
 qwen38_add_test(test_engine_prefill qwen38_engine qwen38_tokenizer)
 qwen38_add_test(test_engine_score qwen38_engine qwen38_tokenizer)
+qwen38_add_test(test_engine_disk_checkpoints qwen38_engine qwen38_tokenizer)
 
 add_executable(qwen38_server src/server/openai_http.cpp)
 target_link_libraries(qwen38_server PRIVATE qwen38_server_lib qwen38_engine)

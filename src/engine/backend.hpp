@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <vector>
 
@@ -20,8 +21,11 @@ struct PrefixMatch {
   int state_tokens = 0;   // tokens the held state covers, pending token included; 0 on a fresh backend
   int common_tokens = 0;  // leading tokens the state and the prompt share
   bool reusable = false;  // the whole state is a prefix of the prompt, so prepare() keeps it
-  // Prompt tokens prepare() skips. The pending token is not a processed one.
-  int reused_tokens() const { return reusable ? state_tokens - 1 : 0; }
+  int disk_tokens = 0;    // prompt tokens the longest stored disk checkpoint covers; 0 when none
+  int held_tokens() const { return reusable ? state_tokens - 1 : 0; }  // the pending token is not a processed one
+  bool from_disk() const { return disk_tokens > held_tokens(); }
+  // Prompt tokens prepare() skips.
+  int reused_tokens() const { return std::max(held_tokens(), disk_tokens); }
 };
 
 // Speculative decoding counters, cumulative over the backend's life. A step proposes
@@ -36,7 +40,7 @@ struct DecodeStats {
 };
 
 struct PrepareResult {
-  int reused_tokens = 0;     // prompt tokens already in model state (prefix cache hit)
+  int reused_tokens = 0;     // prompt tokens already in model state or restored from disk (prefix cache hit)
   int prefilled_tokens = 0;  // prompt tokens run through the model by this call
   bool completed = false;    // false when the progress callback aborted prefill
 };

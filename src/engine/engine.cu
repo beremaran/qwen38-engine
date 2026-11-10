@@ -23,6 +23,7 @@
 #include "include/qwen38_mtp_kernels.cuh"
 #include "include/zen4_kernels.hpp"
 #include "src/engine/engine.hpp"
+#include "src/kv/disk_checkpoints.hpp"
 #include "src/kv/kv_cache.hpp"
 #include "src/prefill/prefill.hpp"
 
@@ -230,6 +231,7 @@ struct Engine::Impl {
   SlotPtrs<float> slot_logits;  // [N_SPEC_DRAFT][VOCAB_SIZE]: the batch's slots after one LM-head pass
   std::unique_ptr<KvCache> kv;
   std::unique_ptr<Prefiller> prefiller;
+  std::unique_ptr<DiskCheckpoints> disk;  // null when disk checkpoints are off
   int* d_best_id;
   block_q8_K* d_x_q8;
   block_q8_K* d_spec_x_q8;  // [N_SPEC_DRAFT][BLOCKS_PER_COL], behind spec.x_q8
@@ -273,6 +275,9 @@ struct Engine::Impl {
   void allocate_state();
   void start_workers();
   void reset_sequence();
+  std::vector<char*> kv_layer_bases();
+  void save_checkpoint();
+  bool restore_checkpoint(const std::vector<int>& prompt, int c);
 
   void embed_to_device(int token_id, float* d_target);
   void compute_logits(float* d_hidden, const float* d_norm_w);
@@ -502,6 +507,49 @@ void Engine::Impl::reset_sequence() {
   CUDA_CHECK(cudaStreamSynchronize(stream_main));
 }
 
+std::vector<char*> Engine::Impl::kv_layer_bases() {
+  std::vector<char*> bases(KV_LAYERS);
+  for (int l = 0; l < KV_LAYERS; ++l) bases[l] = reinterpret_cast<char*>(kv->host_layer(l));
+  return bases;
+}
+
+// The recurrent part of a checkpoint, in this order: DeltaNet state, conv history, d_x.
+constexpr size_t kCheckpointRecurrentBytes = (kDeltaNetStateFloats + kDeltaNetHistFloats + D_MODEL) * sizeof(float);
+
+// Stores the committed tokens as a disk checkpoint. The KV of every committed position is in the host store.
+void Engine::Impl::save_checkpoint() {
+  std::vector<char> recurrent(kCheckpointRecurrentBytes);
+  char* at = recurrent.data();
+  CUDA_CHECK(cudaStreamSynchronize(stream_main));  // the host store copies are queued on this stream
+  CUDA_CHECK(cudaMemcpy(at, deltanet.state, kDeltaNetStateFloats * sizeof(float), cudaMemcpyDeviceToHost));
+  at += kDeltaNetStateFloats * sizeof(float);
+  CUDA_CHECK(cudaMemcpy(at, deltanet.hist, kDeltaNetHistFloats * sizeof(float), cudaMemcpyDeviceToHost));
+  at += kDeltaNetHistFloats * sizeof(float);
+  CUDA_CHECK(cudaMemcpy(at, d_x, D_MODEL * sizeof(float), cudaMemcpyDeviceToHost));
+  const auto bases = kv_layer_bases();
+  disk->save(committed, static_cast<int>(committed.size()), bases.data(), std::move(recurrent));
+}
+
+// Puts the model in the state of prompt[0..c) committed, prompt[c] pending. False when the
+// checkpoint could not be read; the host KV store is then overwritten and the caller resets.
+bool Engine::Impl::restore_checkpoint(const std::vector<int>& prompt, int c) {
+  std::vector<char> recurrent;
+  const auto bases = kv_layer_bases();
+  CUDA_CHECK(cudaStreamSynchronize(stream_main));
+  if (!disk->load(prompt, c, bases.data(), recurrent)) return false;
+  const char* at = recurrent.data();
+  CUDA_CHECK(cudaMemcpy(deltanet.state, at, kDeltaNetStateFloats * sizeof(float), cudaMemcpyHostToDevice));
+  at += kDeltaNetStateFloats * sizeof(float);
+  CUDA_CHECK(cudaMemcpy(deltanet.hist, at, kDeltaNetHistFloats * sizeof(float), cudaMemcpyHostToDevice));
+  at += kDeltaNetHistFloats * sizeof(float);
+  CUDA_CHECK(cudaMemcpy(d_x, at, D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
+  kv->restored(stream_main, c);
+  committed.assign(prompt.begin(), prompt.begin() + c);
+  has_anchor = true;
+  anchor = prompt[c];
+  return true;
+}
+
 void Engine::Impl::embed_to_device(int token_id, float* d_target) {
   for (int i = 0; i < D_MODEL; ++i) h_x_stage[i] = bf16_to_fp32(embed_tokens_bf16[(size_t)token_id * D_MODEL + i]);
   CUDA_CHECK(cudaMemcpy(d_target, h_x_stage.data(), D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
@@ -656,6 +704,7 @@ void Engine::Impl::restore_deltanet_snapshot(int slot) {
 // The held state is committed + anchor.
 PrefixMatch Engine::Impl::match_prefix(const std::vector<int>& prompt) const {
   PrefixMatch match;
+  if (disk) match.disk_tokens = disk->longest_prefix(prompt, static_cast<int>(prompt.size()) - 1);
   if (!has_anchor) return match;
   match.state_tokens = static_cast<int>(committed.size()) + 1;
   const size_t limit = std::min(committed.size(), prompt.size());
@@ -679,7 +728,10 @@ PrepareResult Engine::Impl::prepare(const std::vector<int>& prompt, const Prefil
   }
 
   // DeltaNet state cannot be rewound, so any state that is not a prefix of the prompt resets.
-  if (!match_prefix(prompt).reusable) {
+  // A longer disk checkpoint replaces the held state.
+  const PrefixMatch match = match_prefix(prompt);
+  const bool restored = match.from_disk() && restore_checkpoint(prompt, match.disk_tokens);
+  if (!restored && (!match.reusable || match.from_disk())) {  // a failed restore has overwritten the held KV
     reset_sequence();
     has_anchor = true;
     anchor = prompt[0];
@@ -688,13 +740,22 @@ PrepareResult Engine::Impl::prepare(const std::vector<int>& prompt, const Prefil
   PrepareResult result;
   result.reused_tokens = static_cast<int>(committed.size());
   const int total = n - 1 - result.reused_tokens;
+  const std::vector<int> stops = disk ? checkpoint_plan(prompt, result.reused_tokens, n - 1, options.disk_checkpoints->boundary_token,
+                                                        options.disk_checkpoints->interval)
+                                      : std::vector<int>{};
+  auto next_stop = stops.begin();
   for (int p = static_cast<int>(committed.size()); p < n - 1;) {
-    const int count = std::min(prefiller->max_batch(), n - 1 - p);
+    // Batches end at checkpoint positions; batch boundaries do not change the result.
+    const int count = std::min({prefiller->max_batch(), n - 1 - p, next_stop == stops.end() ? n : *next_stop - p});
     prefiller->run(stream_main, prompt.data() + p, count, p, p == 0 ? nullptr : d_x, d_x);
     committed.insert(committed.end(), prompt.begin() + p, prompt.begin() + p + count);
     p += count;
     anchor = prompt[p];
     result.prefilled_tokens += count;
+    if (next_stop != stops.end() && p == *next_stop) {
+      save_checkpoint();
+      ++next_stop;
+    }
     if (progress && !progress(result.prefilled_tokens, total)) return result;
   }
   result.completed = true;
@@ -859,6 +920,12 @@ std::unique_ptr<Engine> Engine::load(const std::string& repacked_dir, const Engi
                   impl->deltanet.state,
                   impl->deltanet.hist};
   impl->prefiller = std::make_unique<Prefiller>(pm, *impl->kv, std::min(options.prefill_batch, impl->kv->window()));
+  if (const auto& dc = options.disk_checkpoints) {
+    impl->disk =
+        std::make_unique<DiskCheckpoints>(dc->dir, dc->max_bytes, CheckpointLayout{KV_LAYERS, sizeof(KvPos), kCheckpointRecurrentBytes});
+    fprintf(stderr, "[engine] disk KV checkpoints: %s, %zu checkpoints, %.1f of %.1f GiB\n", dc->dir.c_str(), impl->disk->checkpoints(),
+            impl->disk->bytes() / 1073741824.0, dc->max_bytes / 1073741824.0);
+  }
   size_t free_b = 0, total_b = 0;
   cudaMemGetInfo(&free_b, &total_b);
   fprintf(stderr,

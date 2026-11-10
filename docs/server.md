@@ -47,6 +47,9 @@ Stop other programs that hold more than 2.5 GiB of VRAM first.
 | `--max-context` | `262144` | Positions the KV cache holds. Each costs 36 KiB of pinned host RAM (17 attention layers). The full window needs 9 GiB. |
 | `--kv-window` | `65536` | Newest positions kept in VRAM (about 36 KiB each). Older ones are attended on the CPU. A larger window is faster at long context and leaves less VRAM free. |
 | `--kv-sparse-budget` | `2048` | Cold positions attended per token and KV head. `0` attends every cold position (exact). Otherwise the CPU attends page 0, the newest partial page and the pages of 16 positions with the highest score bound (Quest-style), up to this many positions. See [Sparse cold attention](#sparse-cold-attention). |
+| `--use-disk-kv-checkpoints` | off | Saves prefix checkpoints to disk and resumes a prompt from the longest one that matches. See [Disk KV checkpoints](#disk-kv-checkpoints). |
+| `--disk-kv-checkpoint-size` | `32G` | Disk limit for the checkpoints. A number of bytes with an optional `K`, `M`, `G` or `T` suffix (powers of 1024). Needs `--use-disk-kv-checkpoints`. |
+| `--disk-kv-checkpoint-dir` | `$XDG_CACHE_HOME/qwen38/kv-checkpoints` (or `~/.cache/...`) | Where the checkpoints go. Needs `--use-disk-kv-checkpoints`. |
 | `--prefill-batch` | `2048` | Prompt tokens per prefill pass, at most the KV window. |
 | `--repacked`, `--model-dir` | `repacked/<quant>`, `model` | Weight and tokenizer directories. |
 
@@ -80,7 +83,7 @@ The server writes one line for each stage change of a request to stderr. All lin
 | `received` | The request arrived. |
 | `tokenized` | The prompt is ready. Shows the token count and the request shape. `restored reasoning` counts the turns that got their thinking back from the server memory. |
 | `queued` | Another request holds the engine. Shows which one, and how long this request waited. |
-| `cache` | `HIT`: the engine keeps the earlier state and reads only the new tokens. `MISS`: the earlier state is not a prefix of the prompt, so the engine reads all tokens again. The line shows how many leading tokens still matched. `COLD`: the engine has no earlier state. |
+| `cache` | `DISK`: the engine restores a disk checkpoint and reads only the tokens after it. `HIT`: the engine keeps the earlier state and reads only the new tokens. `MISS`: the earlier state is not a prefix of the prompt, so the engine reads all tokens again. The line shows how many leading tokens still matched. `COLD`: the engine has no earlier state. |
 | `prefill` | A progress line every 5 s (tokens done, speed since the last line, time left). Then one `done` line with the average speed. |
 | `decode` | The first token, then a progress line every 5 s with the speed since the last line. Each line also shows `tokens/step` and the share of drafts the model accepted (MTP speculation). More accepted drafts mean faster decode. |
 | `done` | The result and the average speeds. |
@@ -147,6 +150,25 @@ Prefill runs many prompt tokens per pass on the GPU. Each pass reads every weigh
 | MTP head | Only its K and V are filled. Its output is not needed during prefill. |
 
 Quantized KV and int8 activations change results a little. A near-tie token can flip against the older token-by-token path. A different `--kv-window` also changes the order of the sums in attention, so it can flip a near-tie token too (measured: a logit gap of 0.02 flipped between window 8 and the full window).
+
+## Disk KV checkpoints
+
+Harnesses do not always send the history back the same way. Then the held state is not a prefix of the prompt, and the engine must read the full prompt again. With `--use-disk-kv-checkpoints`, the engine also keeps prefix checkpoints on disk.
+
+The 48 DeltaNet layers keep a recurrent state that cannot be cut back to a shorter prefix. A checkpoint is valid only at the position where it was saved. Thus a prompt resumes from the **longest saved checkpoint that is a prefix of the prompt**, not from the longest common prefix.
+
+| Part of a checkpoint | Size | Shared |
+|---|---|---|
+| DeltaNet state, conv history, last hidden state | ~157 MB | No, one for each checkpoint |
+| KV of every position before it (17 layers) | ~37 KB per position | Yes, in chunks of 1024 positions keyed by a hash of the prefix |
+
+During prefill, the engine saves a checkpoint at these positions:
+
+- After the first `<|im_end|>`: the end of the system message, which most requests share.
+- After the last `<|im_end|>`: the end of the newest message, before the assistant turn.
+- At every multiple of 16384 positions.
+
+A background thread writes the files. When the total size is more than the limit, the least recently used checkpoint is deleted, and then the KV chunks that no checkpoint uses. The use order is kept in the file times, so it is not lost when the server restarts. Each file has a checksum; a damaged file is deleted, and the request reads the full prompt.
 
 ## Decode
 

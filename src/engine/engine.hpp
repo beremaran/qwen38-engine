@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "include/qwen38_quant.hpp"
@@ -13,6 +15,15 @@ struct EngineStats {
   long long tokens = 0;
   long long drafts_accepted = 0;
   long long layer_dispatches = 0;
+};
+
+// Prefix checkpoints on disk (see DiskCheckpoints). Each costs ~157 MB of recurrent state
+// plus 37 KB of KV per position, shared between checkpoints with a common prefix.
+struct DiskCheckpointOptions {
+  std::string dir;
+  uint64_t max_bytes = 32ull << 30;
+  int boundary_token = -1;  // <|im_end|>: checkpoint after the first and the last one of a prompt; -1 disables
+  int interval = 16384;     // also checkpoint at every multiple of this many positions
 };
 
 struct EngineOptions {
@@ -33,6 +44,8 @@ struct EngineOptions {
   // MTP speculation: draft two extra tokens per step and keep the ones the model
   // confirms. Off, every step commits exactly one token and no draft is computed.
   bool mtp = true;
+  // Off when empty.
+  std::optional<DiskCheckpointOptions> disk_checkpoints;
 };
 
 // A teacher-forced token: its log-probability under the model, and the model's own top token there.

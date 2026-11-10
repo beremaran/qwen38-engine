@@ -188,6 +188,22 @@ size_t KvCache::host_bytes() const {
   return (size_t)KV_LAYERS * max_pos_ * sizeof(KvPos);
 }
 
+void KvCache::restored(cudaStream_t stream, int n) {
+  if (n < 0 || n > max_pos_) throw std::invalid_argument("restored: range outside the store");
+  if (!summarized_.empty()) std::fill(summarized_.begin(), summarized_.end(), 0);
+  for (int layer = 0; layer < KV_LAYERS; ++layer) {
+    const KvPos* store = host_layer(layer);
+    for (int pos0 = std::max(0, n - ring_size_); pos0 < n;) {
+      const int slot_idx = pos0 % ring_size_;
+      const int run = std::min(n - pos0, ring_size_ - slot_idx);  // contiguous until the ring wraps
+      KV_CUDA_CHECK(
+          cudaMemcpyAsync(ring_layer(layer) + slot_idx, store + pos0, (size_t)run * sizeof(KvPos), cudaMemcpyHostToDevice, stream));
+      pos0 += run;
+    }
+  }
+  KV_CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
 void KvCache::write_through(cudaStream_t stream, int layer, int pos0, int n) {
   if (n > ring_size_ || pos0 < 0 || pos0 + n > max_pos_) throw std::invalid_argument("write_through: range outside the ring or store");
   KvPos* store = host_ + (size_t)layer * max_pos_;
