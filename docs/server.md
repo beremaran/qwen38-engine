@@ -122,7 +122,7 @@ The server keeps the reasoning of finished turns. It puts the reasoning back whe
 |---|---|
 | Context | 262144 tokens (`--max-context`) |
 | Prefill speed | about 900 tokens per second at short context, falling as the context grows (see "Long context") |
-| Decode speed | about 15 to 16 tokens per second at short context (dense, MTP on; see `docs/llama-cpp-comparison.md`) |
+| Decode speed | about 15 to 16 tokens per second at short context (dense, MTP on) |
 
 ## KV cache and prefill
 
