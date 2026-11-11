@@ -59,7 +59,7 @@ Stop other programs that hold more than 2.5 GiB of VRAM first.
 |---|---|
 | `GET /health` | Returns `{"status":"ok"}`. |
 | `GET /v1/models` | Reports `max_model_len`. |
-| `POST /v1/chat/completions` | Streaming and non-streaming. Tools, `tool_calls`, `reasoning_content`, `stream_options.include_usage`. |
+| `POST /v1/chat/completions` | Streaming and non-streaming. Tools, `tool_calls`, `reasoning_content`, `stream_options.include_usage`, `stop`. |
 | `POST /v1/responses` | Streaming and non-streaming. `instructions`, `input` items (`message`, `reasoning`, `function_call`, `function_call_output`), function tools, `reasoning.effort`. `previous_response_id` is not supported: send the full input. |
 
 The server answers one request at a time. Other requests wait.
@@ -112,7 +112,9 @@ Sampling defaults follow `model/README.md`.
 A request can override each value, and can set `seed`. `temperature: 0` selects greedy decoding.
 `top_k` above 64 is treated as 64.
 
-The server rejects `n` above 1, `logprobs`, `stop`, `frequency_penalty`, non-function tools, image input and `tool_choice` other than `auto` and `none`.
+The server rejects `n` above 1, `logprobs`, `frequency_penalty`, non-function tools, image input and `tool_choice` other than `auto` and `none`.
+
+`stop` (chat completions only) takes a string or up to 4 strings. The answer ends before the first match to complete, and the match is not returned; generation stops there. The reasoning and tool calls are not searched.
 
 ## Reasoning memory
 

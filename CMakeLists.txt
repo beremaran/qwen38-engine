@@ -124,6 +124,7 @@ add_library(qwen38_server_lib STATIC
   src/server/generation.cpp
   src/server/request_log.cpp
   src/server/request_options.cpp
+  src/server/stop_sequences.cpp
   src/server/wire.cpp
   src/server/chat_completions.cpp
   src/server/responses.cpp
@@ -147,6 +148,7 @@ qwen38_add_test(test_disk_checkpoints qwen38_disk_checkpoints)
 qwen38_add_test(test_prompt qwen38_chat)
 qwen38_add_test(test_output_parser qwen38_chat)
 qwen38_add_test(test_server_http qwen38_server_lib)
+qwen38_add_test(test_stop_sequences qwen38_server_lib)
 add_test(NAME check_attn_decode COMMAND check_attn_decode)
 add_test(NAME check_prefill_gemm COMMAND check_prefill_gemm)
 add_test(NAME check_deltanet_conv COMMAND check_deltanet_conv)

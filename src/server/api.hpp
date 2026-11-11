@@ -8,6 +8,7 @@
 #include "src/chat/chat.hpp"
 #include "src/chat/output_parser.hpp"
 #include "src/engine/sampler.hpp"
+#include "src/server/stop_sequences.hpp"
 
 namespace qwen38::server {
 
@@ -44,6 +45,7 @@ struct GenerationRequest {
   chat::Conversation conversation;
   SamplingParams sampling;
   std::optional<int> max_output_tokens;
+  StopSequences stop;  // chat completions only
   bool stream = false;
   bool include_usage = false;  // chat completions stream_options.include_usage
 };

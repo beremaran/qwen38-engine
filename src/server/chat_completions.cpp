@@ -95,6 +95,7 @@ GenerationRequest parse_chat_completions(const Json& body, chat::Reasoning serve
   for (const char* key : {"max_completion_tokens", "max_tokens"}) {
     if (!req.max_output_tokens && body.contains(key) && !body[key].is_null()) req.max_output_tokens = parse_token_limit(body[key], key);
   }
+  req.stop = parse_stop(body);
   req.stream = body.value("stream", false);
   if (body.contains("stream_options") && body["stream_options"].is_object())
     req.include_usage = body["stream_options"].value("include_usage", false);

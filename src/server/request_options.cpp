@@ -89,6 +89,25 @@ void apply_sampling_overrides(const Json& body, SamplingParams& s) {
   if (const auto problem = s.validate()) throw ApiError(400, "invalid_value", *problem);
 }
 
+StopSequences parse_stop(const Json& body) {
+  if (!body.contains("stop") || body["stop"].is_null()) return {};
+  const Json& stop = body["stop"];
+  std::vector<std::string> out;
+  if (stop.is_string()) {
+    if (!stop.get<std::string>().empty()) out.push_back(stop.get<std::string>());
+  } else if (stop.is_array()) {
+    if (stop.size() > StopSequences::kMax) throw ApiError(400, "invalid_value", "stop has more than 4 sequences", "stop");
+    for (const Json& s : stop) {
+      if (!s.is_string()) throw ApiError(400, "invalid_type", "stop must be a string or an array of strings", "stop");
+      if (s.get<std::string>().empty()) throw ApiError(400, "invalid_value", "stop sequences must not be empty", "stop");
+      out.push_back(s.get<std::string>());
+    }
+  } else {
+    throw ApiError(400, "invalid_type", "stop must be a string or an array of strings", "stop");
+  }
+  return StopSequences(std::move(out));
+}
+
 void reject_unsupported(const Json& body) {
   if (body.contains("n") && body["n"].is_number() && body["n"].get<double>() != 1) {
     throw ApiError(400, "unsupported_value", "only n=1 is supported", "n");
@@ -102,11 +121,6 @@ void reject_unsupported(const Json& body) {
   if (body.contains("frequency_penalty") && body["frequency_penalty"].is_number() && body["frequency_penalty"].get<double>() != 0) {
     throw ApiError(400, "unsupported_value", "frequency_penalty is not supported; use presence_penalty or repetition_penalty",
                    "frequency_penalty");
-  }
-  if (body.contains("stop") && !body["stop"].is_null()) {
-    const Json& stop = body["stop"];
-    const bool empty = (stop.is_string() && stop.get<std::string>().empty()) || (stop.is_array() && stop.empty());
-    if (!empty) throw ApiError(400, "unsupported_value", "stop sequences are not supported", "stop");
   }
   if (body.contains("response_format") && body["response_format"].is_object() && body["response_format"].value("type", "text") != "text") {
     throw ApiError(400, "unsupported_value", "only response_format text is supported", "response_format");

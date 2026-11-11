@@ -455,6 +455,51 @@ int main() {
     CHECK(ok == 4);
   }
 
+  // Stop sequences end the answer before the match. Generation stops there, the match is
+  // not returned, and a match in the reasoning does not count. Streaming gives the same text.
+  {
+    const std::string script = "Think Q: about it.\n</think>\n\nThe answer is 42.\nQ: What next?\nA: more";
+    f.say(script);
+    const int delivered_before = f.backend.tokens_delivered;
+    const auto r = f.post("/v1/chat/completions", chat_request("q", {{"stop", Json::array({"\nQ:", "never"})}}));
+    CHECK(r && r->status == 200);
+    const Json j = parse(r->body);
+    CHECK(j["choices"][0]["message"]["content"] == "The answer is 42.");
+    CHECK(j["choices"][0]["message"]["reasoning_content"] == "Think Q: about it.");
+    CHECK(j["choices"][0]["finish_reason"] == "stop");
+    const int used = f.backend.tokens_delivered - delivered_before;
+    CHECK_MSG(used < static_cast<int>(f.tok->encode(script).size()), "generation did not stop at the match: " << used << " tokens");
+    CHECK(j["usage"]["completion_tokens"] == used);
+
+    f.say(script);
+    const auto s = f.post("/v1/chat/completions", chat_request("q", {{"stop", "\nQ:"}, {"stream", true}}));
+    CHECK(s && s->status == 200);
+    std::string content;
+    Json finish = nullptr;
+    for (const auto& [name, e] : parse_sse(s->body).events) {
+      if (e["choices"].empty()) continue;
+      const Json& d = e["choices"][0]["delta"];
+      if (d.contains("content")) content += d["content"].get<std::string>();
+      if (!e["choices"][0]["finish_reason"].is_null()) finish = e["choices"][0]["finish_reason"];
+    }
+    CHECK_MSG(content == "The answer is 42.", "streamed content '" << content << "'");
+    CHECK(finish == "stop");
+
+    // A partial match at the very end is returned, and max_tokens still reports length.
+    f.say("t\n</think>\n\nabc\nQ");
+    const auto p = f.post("/v1/chat/completions", chat_request("q", {{"stop", "\nQ:"}}));
+    CHECK(p && parse(p->body)["choices"][0]["message"]["content"] == "abc\nQ");
+    f.say("t\n</think>\n\nabc def ghi jkl");
+    const auto l = f.post("/v1/chat/completions", chat_request("q", {{"stop", "zzz"}, {"max_tokens", 6}}));
+    CHECK(l && parse(l->body)["choices"][0]["finish_reason"] == "length");
+    // "" and [] mean no stop sequences.
+    for (const Json& none : {Json(""), Json::array()}) {
+      f.say("t\n</think>\n\nfull text");
+      const auto n = f.post("/v1/chat/completions", chat_request("q", {{"stop", none}}));
+      CHECK(n && n->status == 200 && parse(n->body)["choices"][0]["message"]["content"] == "full text");
+    }
+  }
+
   // Rejections at the boundary. Each names the field and never reaches the backend.
   {
     const size_t calls_before = f.backend.prompts.size();
@@ -463,7 +508,13 @@ int main() {
     CHECK(f.post_raw("/v1/chat/completions", "[1,2]")->status == 400);
     expect_error(f, "/v1/chat/completions", {{"messages", Json::array()}}, 400, "invalid_value", "empty messages");
     expect_error(f, "/v1/chat/completions", Json::object(), 400, "invalid_value", "missing messages");
-    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"stop", "END"}}, 400, "unsupported_value", "stop");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"stop", Json::array({"a", "b", "c", "d", "e"})}}, 400, "invalid_value",
+                 "five stop sequences");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"stop", Json::array({"a", 1})}}, 400, "invalid_type", "numeric stop");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"stop", Json::array({"a", ""})}}, 400, "invalid_value",
+                 "empty stop in array");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"stop", {{"s", "x"}}}}, 400, "invalid_type", "object stop");
+    expect_error(f, "/v1/responses", {{"input", "x"}, {"stop", "END"}}, 400, "unsupported_value", "stop on responses");
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"n", 2}}, 400, "unsupported_value", "n");
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"logprobs", true}}, 400, "unsupported_value", "logprobs");
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"frequency_penalty", 0.5}}, 400, "unsupported_value",

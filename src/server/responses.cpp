@@ -112,6 +112,9 @@ Json usage_json(const GenerationResult& r) {
 GenerationRequest parse_responses(const Json& body, chat::Reasoning server_default) {
   if (!body.is_object()) throw ApiError(400, "invalid_type", "request body must be a JSON object");
   reject_unsupported(body);
+  if (body.contains("stop") && !body["stop"].is_null()) {
+    throw ApiError(400, "unsupported_value", "the Responses API has no stop field; use /v1/chat/completions", "stop");
+  }
   if (body.contains("previous_response_id") && !body["previous_response_id"].is_null()) {
     throw ApiError(400, "unsupported_value", "previous_response_id is not supported; send the full input each time",
                    "previous_response_id");

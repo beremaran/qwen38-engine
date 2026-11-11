@@ -204,19 +204,38 @@ GenerationResult Generator::run_locked(const PromptPlan& plan, const EventCallba
   const int end_of_text = tokenizer_.added_token_id("<|endoftext|>");
   chat::OutputParser parser(tokenizer_, request.conversation.reasoning, request.conversation.tools);
   std::vector<chat::OutputEvent> events;
+  StopMatcher stop(request.stop);
 
+  auto emit = [&](chat::OutputEvent& ev) {
+    StreamEvent out;
+    out.kind = ev.kind;
+    if (ev.kind == chat::OutputEvent::Kind::ToolCall) {
+      out.call = {make_call_id(), ev.call.name, ev.call.arguments};
+      result.tool_calls.push_back(out.call);
+    } else {
+      out.text = std::move(ev.text);
+      (ev.kind == chat::OutputEvent::Kind::Reasoning ? result.reasoning : result.content) += out.text;
+    }
+    if (on_event && !on_event(out)) result.cancelled = true;
+  };
+  // Answer text held back as a possible stop-sequence start is sent once other output
+  // shows that the answer text has ended.
+  auto emit_held = [&] {
+    chat::OutputEvent held;
+    held.kind = chat::OutputEvent::Kind::Content;
+    held.text = stop.flush();
+    if (!held.text.empty()) emit(held);
+  };
   auto deliver = [&](std::vector<chat::OutputEvent>& batch) {
     for (chat::OutputEvent& ev : batch) {
-      StreamEvent out;
-      out.kind = ev.kind;
-      if (ev.kind == chat::OutputEvent::Kind::ToolCall) {
-        out.call = {make_call_id(), ev.call.name, ev.call.arguments};
-        result.tool_calls.push_back(out.call);
-      } else {
-        out.text = std::move(ev.text);
-        (ev.kind == chat::OutputEvent::Kind::Reasoning ? result.reasoning : result.content) += out.text;
+      if (stop.stopped()) break;  // nothing after a stop sequence reaches the client
+      if (ev.kind != chat::OutputEvent::Kind::Content) {
+        emit_held();
+      } else if (!request.stop.empty()) {
+        ev.text = stop.feed(ev.text);
+        if (ev.text.empty()) continue;
       }
-      if (on_event && !on_event(out)) result.cancelled = true;
+      emit(ev);
     }
     batch.clear();
   };
@@ -242,14 +261,17 @@ GenerationResult Generator::run_locked(const PromptPlan& plan, const EventCallba
       decode_stats_at_line = now;
     }
     if (shutting_down_.load()) result.cancelled = true;
-    return result.cancelled ? Flow::Stop : Flow::Continue;
+    return result.cancelled || stop.stopped() ? Flow::Stop : Flow::Continue;
   });
   const double decode_seconds = seconds_since(decode_started);
   parser.finish(events);
   deliver(events);
+  emit_held();
   result.reasoning_tokens = parser.reasoning_tokens();
 
-  if (end == EndReason::MaxTokens || end == EndReason::ContextFull) {
+  if (stop.stopped()) {
+    result.finish = FinishReason::Stop;
+  } else if (end == EndReason::MaxTokens || end == EndReason::ContextFull) {
     result.finish = FinishReason::Length;
   } else if (!result.tool_calls.empty()) {
     result.finish = FinishReason::ToolCalls;

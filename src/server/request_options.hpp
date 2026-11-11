@@ -26,7 +26,12 @@ SamplingParams default_sampling(chat::Reasoning reasoning);
 // and seed from `body`, then validates. Throws ApiError.
 void apply_sampling_overrides(const Json& body, SamplingParams& sampling);
 
-// Rejects fields the engine cannot honor (n > 1, logprobs, stop, frequency_penalty, ...).
+// Reads chat completions `stop` (absent, null, a string, or an array of strings). Throws
+// ApiError for a wrong type, an empty string in an array, or more than StopSequences::kMax.
+// "" and [] mean none.
+StopSequences parse_stop(const Json& body);
+
+// Rejects fields the engine cannot honor (n > 1, logprobs, frequency_penalty, ...).
 void reject_unsupported(const Json& body);
 
 }  // namespace qwen38::server
