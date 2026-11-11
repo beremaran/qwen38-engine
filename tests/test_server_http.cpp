@@ -204,6 +204,19 @@ int main() {
           s.repetition_penalty == 1.1f);
     CHECK(s.seed && *s.seed == 99);
     CHECK(f.last_prompt_text().find("Reasoning effort is set to low") != std::string::npos);
+
+    // Seeds keep every bit up to 2^64 - 1; an integral float up to 2^53 is accepted.
+    const auto seed_of = [&](const Json& seed) {
+      f.say("a\n</think>\n\nb");
+      const auto rr = f.post("/v1/chat/completions", chat_request("Hi", {{"seed", seed}}));
+      CHECK(rr && rr->status == 200);
+      return f.backend.sampling.back().seed;
+    };
+    CHECK(seed_of(Json(uint64_t{18446744073709551615ull})) == uint64_t{18446744073709551615ull});
+    CHECK(seed_of(Json(uint64_t{9223372036854775809ull})) == uint64_t{9223372036854775809ull});  // past int64, needs all 64 bits
+    CHECK(seed_of(Json(0)) == uint64_t{0});
+    CHECK(seed_of(Json(42.0)) == uint64_t{42});
+    CHECK(seed_of(Json(9007199254740992.0)) == uint64_t{9007199254740992ull});
     f.say("a\n</think>\n\nb");
     f.post("/v1/chat/completions", chat_request("Hi", {{"reasoning_effort", "medium"}}));
     CHECK(f.last_prompt_text().find("Reasoning effort is set") == std::string::npos);
@@ -523,6 +536,11 @@ int main() {
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"temperature", -1}}, 400, "invalid_value", "negative temperature");
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"temperature", "hot"}}, 400, "invalid_type", "string temperature");
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"top_k", 2.5}}, 400, "invalid_value", "fractional top_k");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"seed", -1}}, 400, "invalid_value", "negative seed");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"seed", 1.5}}, 400, "invalid_value", "fractional seed");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"seed", 1.2e19}}, 400, "invalid_value", "seed above 2^53 as a float");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"seed", 1e300}}, 400, "invalid_value", "huge seed");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"seed", "7"}}, 400, "invalid_type", "string seed");
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"max_tokens", 0}}, 400, "invalid_value", "max_tokens 0");
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"max_tokens", 1.5}}, 400, "invalid_value", "fractional max_tokens");
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"reasoning_effort", "extreme"}}, 400, "invalid_value", "effort");

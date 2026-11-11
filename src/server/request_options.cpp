@@ -24,6 +24,25 @@ std::optional<double> read_number(const Json& body, const char* key) {
   return body[key].get<double>();
 }
 
+// An integer in [0, 2^64). The JSON value is read as an integer, not through a double,
+// so large seeds keep every bit and out-of-range ones are rejected, not cast.
+std::optional<uint64_t> read_seed(const Json& body) {
+  if (!body.contains("seed") || body["seed"].is_null()) return std::nullopt;
+  const Json& v = body["seed"];
+  if (v.is_number_unsigned()) return v.get<uint64_t>();
+  if (v.is_number_integer()) {
+    if (v.get<int64_t>() < 0) throw ApiError(400, "invalid_value", "seed must be an integer in [0, 2^64)", "seed");
+    return static_cast<uint64_t>(v.get<int64_t>());
+  }
+  if (v.is_number_float()) {
+    const double d = v.get<double>();
+    // 2^53: above it a double no longer holds every integer, so the client's value is already lost.
+    if (std::isfinite(d) && d >= 0 && d <= 9007199254740992.0 && d == std::floor(d)) return static_cast<uint64_t>(d);
+    throw ApiError(400, "invalid_value", "seed must be an integer in [0, 2^64)", "seed");
+  }
+  throw ApiError(400, "invalid_type", "seed must be a number", "seed");
+}
+
 }  // namespace
 
 ReasoningFields reasoning_fields_from_body(const Json& body) {
@@ -85,7 +104,7 @@ void apply_sampling_overrides(const Json& body, SamplingParams& s) {
   if (auto v = read_number(body, "min_p")) s.min_p = static_cast<float>(*v);
   if (auto v = read_number(body, "presence_penalty")) s.presence_penalty = static_cast<float>(*v);
   if (auto v = read_number(body, "repetition_penalty")) s.repetition_penalty = static_cast<float>(*v);
-  if (auto v = read_number(body, "seed")) s.seed = static_cast<uint64_t>(static_cast<int64_t>(*v));
+  s.seed = read_seed(body);
   if (const auto problem = s.validate()) throw ApiError(400, "invalid_value", *problem);
 }
 

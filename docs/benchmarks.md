@@ -1,6 +1,6 @@
 # Benchmarks
 
-This page gives the evidence for the claims in the README: how close the engine is to the BF16 model, how fast it is, and what it costs. Every number has the commit, the command and the sample size. The raw files are not in the repository (they are large); the commands below make them again.
+This page gives the evidence for the claims in the README: how close the engine is to the BF16 model, how fast it is, and what it costs. Every number has its commit and sample size. The fidelity, MTP and task-eval sections give the exact commands. The speed, retrieval and robustness sections describe the method; their clients were one-off scripts and are not in the repository. The raw result files are not in the repository either (they are large).
 
 All results are from one machine:
 
@@ -10,7 +10,7 @@ All results are from one machine:
 | CPU | Ryzen 7 7800X3D (8 cores, AVX-512) |
 | RAM | 64 GB DDR5 |
 | OS | Linux 7.0.0-42, g++ 15.2 |
-| Engine | commit `cafd485` (speed, MTP), `17cde21` (fidelity) |
+| Engine | commit `17cde21` (fidelity), `cafd485` (speed, MTP), `3b5e608` (task evals, retrieval, robustness) |
 | llama.cpp | commit `372dc5ca1`, CUDA build |
 | Model | Qwen3.8-27B, BF16 safetensors from Hugging Face; GGUFs converted from the same weights |
 
@@ -21,11 +21,11 @@ The machine was idle during the runs: no VM, no other GPU program.
 | Question | Answer |
 |---|---|
 | Does the engine compute the same model? | Yes. Q5_K agrees with BF16 on the top token 95.4% of the time (KL 0.010), close to llama.cpp's own Q5_K (95.8%, KL 0.009). |
-| Does quality hold at long context? | Yes. KL to BF16 does not grow from 2k to 258k tokens, and a 4-key needle test finds 15 of 15 needles up to 240k tokens. |
+| Does quality hold at long context? | Mostly. Top-1 agreement stays at about 95% (Q5_K) from 8k to 258k. KL grows a little with the default sparse attention (Q5_K 0.0066 at 8k, 0.0095 at 258k); with exact attention it is 0.0073 at 258k. A 4-key needle test (Q4_K) finds 15 of 15 needles up to 240k tokens. |
 | What does Q4_K cost? | KL 0.029, about 3x Q5_K, and 55% more than llama.cpp Q4_K_M. See [Known gaps](#known-gaps). |
 | Is the server stable? | 698 mixed requests in 60 minutes with 0 errors, no VRAM growth, and correct 400 answers for bad input. |
 | Does MTP speculation change the output? | No measurable change: a chi-square test of 3000 samples per mode gives p = 0.20 to 0.44. |
-| How fast is it? | Decode at 4k context: Q5_K 15.3 tok/s, Q4_K 35.4 tok/s. llama.cpp on the same machine and context: 4.8 / 5.6 tok/s. At 245k: 11.2 / 19.1 vs 2.1 / 2.2 tok/s. |
+| How fast is it? | Decode at 4k context: Q5_K 15.3 tok/s, Q4_K 35.4 tok/s. llama.cpp on the same machine and context: 4.8 / 5.6 tok/s (9.3 / 12.9 with a 40k context). At 245k: 11.2 / 19.1 vs 2.1 / 2.2 tok/s. Two cautions: the engine uses MTP speculation and llama.cpp does not (without MTP the engine would be about 2.3x slower, see [Speed](#speed)); and engine Q4_K is less accurate than llama.cpp Q4_K_M, so that pair is not at equal quality. Q5_K against Q5_K is the fair pair. |
 
 ## Fidelity against BF16
 
@@ -65,18 +65,18 @@ The whole test set is one document. The engine prefills the first N tokens, then
 | 128k | 96.14% ± 0.83 | 0.0092 ± 0.0005 | +0.0047 ± 0.0035 | 93.46% ± 1.07 | 0.0244 ± 0.0016 | +0.0218 ± 0.0057 |
 | 258k | 95.36% ± 0.91 | 0.0095 ± 0.0005 | +0.0054 ± 0.0038 | 91.75% ± 1.19 | 0.0221 ± 0.0014 | +0.0159 ± 0.0057 |
 
-These runs use the server defaults: KV window 65,536 in VRAM, int8 KV, and sparse attention over older positions (`--kv-sparse-budget 2048`). So the 128k and 258k rows include the cost of the int8 KV cache, the CPU attention and the sparse attention.
+These runs use the server defaults: KV window 65,536 in VRAM, int8 KV, and sparse attention over older positions (`--kv-sparse-budget 2048`, the same flag in the server and in `eval_nll`). So the 128k and 258k rows include the cost of the int8 KV cache, the CPU attention and the sparse attention. These rows are 2,048 tokens of one long text, so do not compare them with the short-context table above, which is 110k tokens of 60 short texts.
 
-The same depths with exact attention over every old position (`--sparse-budget 0`) show what the sparse attention costs:
+The same depths with exact attention over every old position (`--kv-sparse-budget 0`) show what the sparse attention costs:
 
-| Depth | Quant | KL, sparse (default) | KL, exact | Top-1, sparse | Top-1, exact | Scored at (sparse / exact) |
+| Depth | Quant | KL, sparse (default) | KL, exact | Top-1, sparse | Top-1, exact | Scoring speed, sparse / exact |
 |---|---|---|---|---|---|---|
-| 128k | Q5_K | 0.0092 ± 0.0005 | 0.0091 ± 0.0006 | 96.14% | 95.90% | – / 16.4 tok/s |
-| 128k | Q4_K | 0.0244 ± 0.0016 | 0.0242 ± 0.0015 | 93.46% | 93.21% | – / 23.1 tok/s |
-| 258k | Q5_K | 0.0095 ± 0.0005 | 0.0073 ± 0.0005 | 95.36% | 95.36% | – / 8.8 tok/s |
-| 258k | Q4_K | 0.0221 ± 0.0014 | 0.0216 ± 0.0018 | 91.75% | 92.82% | – / 10.4 tok/s |
+| 128k | Q5_K | 0.0092 ± 0.0005 | 0.0091 ± 0.0006 | 96.14% | 95.90% | 23.0 / 16.4 tok/s |
+| 128k | Q4_K | 0.0244 ± 0.0016 | 0.0242 ± 0.0015 | 93.46% | 93.21% | 41.7 / 23.1 tok/s |
+| 258k | Q5_K | 0.0095 ± 0.0005 | 0.0073 ± 0.0005 | 95.36% | 95.36% | 19.6 / 8.8 tok/s |
+| 258k | Q4_K | 0.0221 ± 0.0014 | 0.0216 ± 0.0018 | 91.75% | 92.82% | 33.1 / 10.4 tok/s |
 
-At 128k the sparse attention costs nothing measurable. At 258k it adds about 0.002 KL on Q5_K. The speed tables below use the sparse default.
+At 128k the sparse attention costs nothing measurable. At 258k it adds about 0.002 KL on Q5_K, about 4 standard errors, and doubles the speed. The scoring speed is teacher-forced (every draft slot holds a true token), so it is higher than generation speed. The speed tables below use the sparse default.
 
 ### Long-context retrieval
 
@@ -88,7 +88,7 @@ A check in the style of RULER `niah_multikey`: 4 sentences "The special magic nu
 | 130,731 | 5 | 0 | 111 s |
 | 239,648 | 5 | 0 | 295 s |
 
-This is a small check (15 requests), not a full RULER run.
+This is a small check (15 requests, Q4_K only), not a full RULER run.
 
 ### Commands
 
@@ -115,7 +115,7 @@ The engine drafts 3 tokens with the model's MTP head and verifies them with spec
 | Check | What it does | Result |
 |---|---|---|
 | `tests/test_sampler.cpp` | 400,000 draws through `verify_draft` with a proposal that has a token outside the target and lacks one of the target's | Each output frequency is within 0.005 of the target; the acceptance rate is the expected 0.4 |
-| `tools/check_mtp_sampling` | 3000 full generations per mode (MTP on, MTP off), model-card sampling, first 3 tokens | Two-sample chi-square p-values below |
+| `tools/check_mtp_sampling` | 3000 full generations per mode (MTP on, MTP off), model-card sampling, first 3 tokens. Run: `./bin/Q5_K/check_mtp_sampling 3000` (52 min) | Two-sample chi-square p-values below |
 
 | Tokens compared | Degrees of freedom | p |
 |---|---|---|
@@ -124,7 +124,7 @@ The engine drafts 3 tokens with the model's MTP head and verifies them with spec
 | token 3 | 50 | 0.444 |
 | tokens 1–3 together | 129 | 0.326 |
 
-51.6% of the drafts were accepted in the MTP run, so drafts decided many of tokens 2 and 3. Limit: no run with a deliberately wrong verifier was made, so the power of this test is not measured.
+Each test compares the counts of the two modes in a 2 × k table. Token values (or triples) with fewer than 10 samples in both modes together are merged into one "other" cell, so every expected count is at least 5. That is why the joint test has 129 degrees of freedom and not thousands. 51.6% of the drafts were accepted in the MTP run, so drafts decided many of tokens 2 and 3. Limit: no run with a deliberately wrong verifier was made, so the power of this test is not measured.
 
 ## Speed
 
@@ -151,7 +151,9 @@ llama.cpp runs `llama-server` with `-c 262144 -fa on -ctk q8_0 -ctv q8_0 --fit o
 | 130,661 | 13.1 (11.9–14.4) | 24.6 (21.2–28.5) | 2.81 | 3.04 | – | – |
 | 244,581 | 11.2 (10.9–11.4) | 19.1 (18.7–19.6) | 2.06 | 2.17 | – | – |
 
-The engine's spread comes from MTP: the share of accepted drafts depends on the text (32% to 59% of drafts per request here). llama.cpp's speed is almost constant.
+The engine's spread comes from MTP: the share of accepted drafts depends on the text and on the sampling settings (32% to 59% of drafts per request here, at temperature 1.0; a lower temperature or more predictable text gives more). llama.cpp's speed is almost constant.
+
+MTP is part of the engine and cannot be turned off in the server. The median was 2.29 tokens per step (Q5_K) and 2.28 (Q4_K). A step reads the weights once whatever the number of drafts, so without MTP the engine would decode at about the measured speed divided by 2.3: about 6.7 tok/s for Q5_K and 15.5 tok/s for Q4_K at 4k. This is derived, not measured. So for Q5_K against llama.cpp Q5_K at a 262k context, the engine's kernels and CPU/GPU split give about 1.4x (6.7 against 4.8 tok/s), and MTP gives the rest. Against llama.cpp with a 40k context, Q5_K without MTP would be slower (6.7 against 9.3 tok/s): at short context, most of the engine's decode lead comes from MTP.
 
 ### Prefill, tokens per second (time to first token)
 
@@ -164,10 +166,10 @@ The engine's spread comes from MTP: the share of accepted drafts depends on the 
 
 ### Memory
 
-| | engine Q5_K | engine Q4_K |
-|---|---|---|
-| Peak VRAM | 15.7 GB | 15.9 GB |
-| Peak RAM (server process) | 18.1 GB | 15.2 GB |
+| | engine Q5_K | engine Q4_K | llama.cpp Q5_K (262k ctx) | llama.cpp Q4_K_M (262k ctx) |
+|---|---|---|---|---|
+| Peak VRAM (whole GPU) | 15.7 GB | 15.9 GB | 15.1 GB | 14.7 GB |
+| Peak RAM (server process) | 18.1 GB | 15.2 GB | 25.1 GB | 23.3 GB |
 
 ### Why decode is this fast, and what limits it
 
@@ -202,7 +204,7 @@ Engine Q4_K, server defaults, commit `3b5e608`.
 |---|---|
 | Malformed JSON, a JSON array body, an empty body, raw invalid UTF-8 bytes | 400, server stays healthy |
 | Wrong types (`messages` a string, `temperature` a string), negative or huge `max_tokens`, unknown role | 400 with the field named |
-| `seed` above 2^64 | 200 |
+| `seed` above 2^64 | The run here gave 200: the server cast a double that was out of range to an integer, which is undefined behavior in C++. Fixed after this run: a seed must be an integer in [0, 2^64), else 400 (see [Failures](#failures-found-during-development)) |
 | Prompt of about 600k tokens, plain and streaming | 400 `context_length_exceeded` before any prefill |
 | Client leaves during a 100k-token prefill | Prefill stops; the next request is answered in 0.6 s |
 | Client leaves during decode | Decode stops; the next request is answered in 0.3 s |
@@ -219,6 +221,7 @@ These are real faults that the checks above, or earlier forms of them, found. Th
 | Sparse FFN gate (skip cold neurons with small gate values, factor 1.15) | Short prompts passed; a 291-token tool-calling prompt failed | The gate was removed (`220894f`); the FFN is always dense |
 | Output depended on the other tokens in the batch | Exact-equality test | Fixed with fixed 16-neuron CPU tiles; `test_cold_ffn_kernel` guards it |
 | The server rejected OpenAI `stop` | lm-eval GSM8K failed on every request | `stop` is supported (`3b5e608`). Its unit test also found that a first version gave a different result when the text streamed in different pieces |
+| An out-of-range `seed` went through a double-to-integer cast (undefined behavior), and seeds above 2^53 lost bits | A review of this page | The seed is now read as a JSON integer; out-of-range, negative and fractional seeds give 400 |
 
 ## Known gaps
 
@@ -229,4 +232,5 @@ These are real faults that the checks above, or earlier forms of them, found. Th
 | One model, one GPU class | Qwen3.8-27B only. Tested only on sm_89 with AVX-512. |
 | One request at a time | No batching across requests. |
 | ik_llama.cpp | Not compared. |
-| Task evals | Q4_K only, short thinking, subsets. No GPQA (gated dataset), no tool-calling or coding benchmark, no llama.cpp task baseline (it decodes at about 5 tok/s here). |
+| Task evals and retrieval | Q4_K only, short thinking, subsets. No GPQA yet, no tool-calling or coding benchmark, no llama.cpp task baseline (it decodes at about 5 tok/s here). |
+| MTP-off speed | Derived from tokens per step, not measured: the server has no switch for it. |

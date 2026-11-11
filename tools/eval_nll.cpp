@@ -2,11 +2,11 @@
 // should not move the model's output: neuron splits, kernels, quantization of activations.
 // Each document's first --prefill tokens (default 2, the least prepare takes) are the prompt; every later
 // token up to --max-tokens is scored. A long --prefill scores tokens at depth, for long-context changes
-// such as --sparse-budget. The run uses the server's settings (KV window 65536, prefill batch 2048) unless
+// such as --kv-sparse-budget. The run uses the server's settings (KV window 65536, prefill batch 2048) unless
 // told otherwise, so a configuration that does not fit in VRAM fails here too.
 //
 //   eval_nll OUT.tsv DOC... [--repacked DIR] [--reference REF.tsv] [--max-tokens N] [--prefill N]
-//                           [--kv-window N] [--sparse-budget N]
+//                           [--kv-window N] [--kv-sparse-budget N]
 //
 // OUT.tsv is the score file of tools/fidelity.hpp. With --reference (same documents: an
 // earlier eval_nll run, or ref_logprobs on llama.cpp), it also prints the paired difference:
@@ -46,7 +46,7 @@ int main(int argc, char** argv) {
       prefill = std::atoi(argv[++i]);
     else if (a == "--kv-window" && i + 1 < argc)
       options.kv_window = std::atoi(argv[++i]);
-    else if (a == "--sparse-budget" && i + 1 < argc)
+    else if (a == "--kv-sparse-budget" && i + 1 < argc)
       options.kv_sparse_budget = std::atoi(argv[++i]);
     else if (out_path.empty())
       out_path = a;
@@ -56,7 +56,7 @@ int main(int argc, char** argv) {
   if (out_path.empty() || docs.empty() || prefill < 2 || max_tokens <= prefill) {
     std::fprintf(stderr,
                  "usage: eval_nll OUT.tsv DOC... [--repacked DIR] [--reference REF.tsv] [--max-tokens N > prefill]\n"
-                 "                [--prefill N >= 2] [--kv-window N] [--sparse-budget N]\n");
+                 "                [--prefill N >= 2] [--kv-window N] [--kv-sparse-budget N]\n");
     return 2;
   }
 
