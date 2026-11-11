@@ -52,6 +52,7 @@ Stop other programs that hold more than 2.5 GiB of VRAM first.
 | `--disk-kv-checkpoint-dir` | `$XDG_CACHE_HOME/qwen38/kv-checkpoints` (or `~/.cache/...`) | Where the checkpoints go. Needs `--use-disk-kv-checkpoints`. |
 | `--prefill-batch` | `2048` | Prompt tokens per prefill pass, at most the KV window. |
 | `--repacked`, `--model-dir` | `repacked/<quant>`, `model` | Weight and tokenizer directories. |
+| `--help` | - | Print the flag list and exit. |
 
 ## Endpoints
 

@@ -1,11 +1,9 @@
 // OpenAI-compatible HTTP server for the Qwen3.8-27B engine.
-//   qwen38_server [--repacked DIR] [--model-dir DIR] [--host H] [--port P]
-//                 [--model-name NAME] [--reasoning off|low|medium|xhigh]
-//                 [--max-context N] [--kv-window N] [--kv-sparse-budget N] [--prefill-batch N]
-//                 [--use-disk-kv-checkpoints [--disk-kv-checkpoint-size SIZE] [--disk-kv-checkpoint-dir DIR]]
+// The full flag list is printed by --help.
 #include <pthread.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <charconv>
 #include <csignal>
 #include <cstdio>
@@ -13,8 +11,10 @@
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "src/engine/engine.hpp"
 #include "src/server/routes.hpp"
@@ -68,14 +68,76 @@ void watch_signals() {
   }).detach();
 }
 
+// Break text into whole words of at most `max` characters.
+std::vector<std::string> wrap_text(const std::string& text, int max) {
+  std::vector<std::string> lines;
+  std::istringstream in(text);
+  std::string line, word;
+  while (in >> word) {
+    if (line.empty())
+      line = word;
+    else if (static_cast<int>(line.size()) + 1 + static_cast<int>(word.size()) <= max)
+      line += ' ' + word;
+    else {
+      lines.push_back(line);
+      line = word;
+    }
+  }
+  if (!line.empty()) lines.push_back(line);
+  return lines;
+}
+
+// One flag and its description, as shown by --help and after an argument error.
+struct HelpFlag {
+  const char* spec;
+  const char* desc;
+};
+
+void print_usage(std::FILE* out) {
+  const HelpFlag flags[] = {
+      {"--help", "Print this help and exit."},
+      {"--host HOST", "Host to listen on. Default: 127.0.0.1."},
+      {"--port PORT", "Port to listen on. Default: 8338."},
+      {"--model-name NAME", "Model name returned by /v1/models. Default: qwen3.8-27b."},
+      {"--repacked DIR", "Repacked weight directory. Default: repacked/<quant>."},
+      {"--model-dir DIR", "Tokenizer and model-file directory. Default: model."},
+      {"--reasoning LEVEL", "Default reasoning effort when a request sets none. off, low, medium or xhigh. Default: xhigh."},
+      {"--max-context N",
+       "KV cache positions held. Each costs 36 KiB of pinned host RAM (17 attention layers); the full 262144 window "
+       "needs 9 GiB. Default: 262144."},
+      {"--kv-window N",
+       "Newest positions kept in VRAM (about 36 KiB each). Older ones are attended on the CPU. A larger window is "
+       "faster at long context and leaves less VRAM free. Default: 65536."},
+      {"--kv-sparse-budget N",
+       "Cold positions attended per token and KV head. 0 attends every cold position (exact). Otherwise the CPU "
+       "attends page 0, the newest partial page and the pages of the 16 positions with the highest score bound "
+       "(Quest-style), up to this many. Default: 2048."},
+      {"--prefill-batch N", "Prompt tokens per prefill pass, at most the KV window. Default: 2048."},
+      {"--use-disk-kv-checkpoints", "Save prefix checkpoints to disk and resume a prompt from the longest one that matches. Default: off."},
+      {"--disk-kv-checkpoint-size SIZE",
+       "Disk limit for the checkpoints. Bytes with an optional K, M, G or T suffix (powers of 1024). Needs "
+       "--use-disk-kv-checkpoints. Default: 32G."},
+      {"--disk-kv-checkpoint-dir DIR",
+       "Where the checkpoints go. Needs --use-disk-kv-checkpoints. Default: $XDG_CACHE_HOME/qwen38/kv-checkpoints, or "
+       "~/.cache/qwen38/kv-checkpoints."},
+  };
+  int spec_w = 0;
+  for (const HelpFlag& f : flags) spec_w = std::max(spec_w, static_cast<int>(std::strlen(f.spec)));
+  const int desc_col = 2 + spec_w + 2;  // 2-space indent, spec, 2-space gap
+  const int width = 80;
+  std::fprintf(out, "usage: qwen38_server [options]\n\n");
+  std::fprintf(out, "Serve Qwen3.8-27B over an OpenAI-compatible HTTP API.\n\nOptions:\n");
+  for (const HelpFlag& f : flags) {
+    const std::vector<std::string> lines = wrap_text(f.desc, width - desc_col);
+    std::fprintf(out, "  %-*s  %s\n", spec_w, f.spec, lines.front().c_str());
+    for (size_t i = 1; i < lines.size(); ++i) std::fprintf(out, "%*s%s\n", desc_col, "", lines[i].c_str());
+  }
+}
+
+// An argument error: the complaint, then the usage, to stderr, exit 2.
 [[noreturn]] void usage(const char* complaint) {
-  std::fprintf(stderr,
-               "%s\nusage: qwen38_server [--repacked DIR] [--model-dir DIR] [--host H] [--port P] [--model-name NAME]\n"
-               "                     [--reasoning off|low|medium|xhigh]\n"
-               "                     [--max-context N] [--kv-window N] [--kv-sparse-budget N] [--prefill-batch N]\n"
-               "                     [--use-disk-kv-checkpoints [--disk-kv-checkpoint-size SIZE] [--disk-kv-checkpoint-dir DIR]]\n"
-               "                     SIZE is bytes with an optional K, M, G or T suffix (powers of 1024), default 32G\n",
-               complaint);
+  std::fprintf(stderr, "%s\n", complaint);
+  print_usage(stderr);
   std::exit(2);
 }
 
@@ -131,7 +193,10 @@ int main(int argc, char** argv) {
       if (ec != std::errc() || end != v.data() + v.size()) usage(std::string("bad number for ").append(arg).append(": ").append(v).c_str());
       return out;
     };
-    if (arg == "--repacked")
+    if (arg == "--help") {
+      print_usage(stdout);
+      std::exit(0);
+    } else if (arg == "--repacked")
       repacked = value();
     else if (arg == "--model-dir")
       model_dir = value();
