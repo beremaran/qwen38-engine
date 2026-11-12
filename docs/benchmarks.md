@@ -23,7 +23,7 @@ The machine was idle during the runs: no VM, no other GPU program.
 | Does the engine compute the same model? | Mostly, on English text (wikitext-2 is the only text used). The engine (Q4_K) agrees with BF16 on the top token 92.0% of the time (KL 0.029). llama.cpp Q4_K_M agrees 93.9% (KL 0.019). See [Known gaps](#known-gaps). |
 | Does quality hold at long context? | Mostly. Top-1 agreement stays at about 92% and KL at about 0.02 from 8k to 258k (KL 0.0200 at 8k, 0.0207 at 32k, 0.0244 at 128k, 0.0221 at 258k). The rise from 8k to 128k also happens with exact attention (0.0242 at 128k), so sparse attention does not cause it; at 258k sparse and exact attention are equal within the noise (0.0221 and 0.0216). Each depth scores different text, so part of the trend can be a text effect. This test is weak for long-range retrieval: the scored 2,048 tokens continue the same text, so nearby tokens decide most of them. Only the needle test checks distant tokens: it finds 15 of 15 needles up to 240k tokens (one sample per cell). |
 | Is the server stable? | 989 mixed requests (698 client records) in 60 minutes with 0 errors, no VRAM growth, and correct 400 answers for bad input. RSS grew 43 MiB in the first 36 minutes and then stayed flat. |
-| Does MTP speculation change the output? | No measurable change: a chi-square test of 3000 samples per mode gives p = 0.20 to 0.44. Limit: the power of this test is not measured (no run with a deliberately wrong verifier), so a small change could pass. See [MTP](#mtp-speculative-sampling). |
+| Does MTP speculation change the output? | No measurable change: a chi-square test of 3000 samples per mode (one prompt, tokens 1 to 3) gives p = 0.20 to 0.44, and greedy output with MTP on is equal to MTP off for 7 prompts and 2,100 tokens each, with 813 rejected drafts. Limit: the power of this test is not measured (no run with a deliberately wrong verifier), so a small change could pass. See [MTP](#mtp-speculative-sampling). |
 | How fast is it? | Decode at 4k context: 35.4 tok/s. llama.cpp Q4_K_M on the same machine and context: 5.6 tok/s (12.9 with a 40k context). At 245k: 19.1 against 2.2 tok/s. Two cautions: the engine uses MTP speculation and llama.cpp does not (see [Speed](#speed)); and the engine is less accurate than llama.cpp Q4_K_M, so the pair is not at equal quality. The client scripts are not in the repository, so the speed runs cannot be run again; the per-run data is in [`docs/data/`](data/). |
 
 ## Fidelity against BF16
@@ -168,7 +168,8 @@ The engine drafts 3 tokens with the model's MTP head and verifies them with spec
 | Check | What it does | Result |
 |---|---|---|
 | `tests/test_sampler.cpp` | 400,000 draws through `verify_draft` with a proposal that has a token outside the target and lacks one of the target's | Each output frequency is within 0.005 of the target; the acceptance rate is the expected 0.4 |
-| `tools/check_mtp_sampling` | 3000 full generations per mode (MTP on, MTP off), model-card sampling, first 3 tokens. Run: `./bin/check_mtp_sampling 3000` (52 min) | Two-sample chi-square p-values below |
+| `tools/check_mtp_sampling` | One fixed prompt ("My favourite animal is the", 5 tokens), 3000 full generations per mode (MTP on, MTP off), model-card sampling, the first 3 generated tokens only. Token 1 comes from the prefill logits; tokens 2 and 3 come from the first speculative step. Run: `./bin/check_mtp_sampling 3000` (52 min) | Two-sample chi-square p-values below |
+| `tests/test_engine_no_mtp.cpp` | Greedy (temperature 0) decoding, MTP on against MTP off, 7 prompts (prose, code, numbers, a repeated pattern, German, arithmetic). For each prompt: 150 tokens, then a continuation of 150 more tokens after `prepare` of the prompt plus the first 150. 2,100 tokens per mode. Run: `./bin/test_engine_no_mtp` (3.3 min) | The token sequences are equal in 7 of 7 prompts (see below) |
 
 | Tokens compared | Degrees of freedom | p |
 |---|---|---|
@@ -177,7 +178,21 @@ The engine drafts 3 tokens with the model's MTP head and verifies them with spec
 | token 3 | 50 | 0.444 |
 | tokens 1–3 together | 129 | 0.326 |
 
-Each test compares the counts of the two modes in a 2 × k table. Token values (or triples) with fewer than 10 samples in both modes together are merged into one "other" cell, so every expected count is at least 5. That is why the joint test has 129 degrees of freedom and not thousands. 51.6% of the drafts were accepted in the MTP run, so drafts decided many of tokens 2 and 3. Limit: no run with a deliberately wrong verifier was made, so the power of this test is not measured.
+Each test compares the counts of the two modes in a 2 × k table. Token values (or triples) with fewer than 10 samples in both modes together are merged into one "other" cell, so every expected count is at least 5. That is why the joint test has 129 degrees of freedom and not thousands. 51.6% of the drafts were accepted in the MTP run, so drafts decided many of tokens 2 and 3. This is the share for that one prompt; the speed runs show 32% to 59% for each request. Limits: the check covers one prompt and tokens 1 to 3 only. State left after a rejected draft (for example the DeltaNet state) affects token 4 and later, which this check cannot see. The fidelity runs are teacher-forced (every draft slot holds a true token), so they never reject a draft. No run with a deliberately wrong verifier was made, so the power of this test is not measured.
+
+The greedy test covers what the chi-square check cannot. Result of the run at commit `2e9b5bd` (engine source as at `9a0fa24`; data in `eval-data/mtp-greedy/run1/`): the greedy output with MTP on is equal, token for token, to the output with MTP off, for 7 prompts and 2,100 tokens per mode, including 2 decoding stretches per prompt that continue after hundreds of rejected drafts. The test also checks that every prompt had at least one rejected draft, that MTP off proposes none and commits one token per step, and that MTP on proposes 3 drafts per step. The draft acceptance for each prompt (greedy, the engine's own counts for the 300 tokens of each prompt):
+
+| Prompt | Steps with MTP | Drafts proposed | Accepted | Share accepted |
+|---|---|---|---|---|
+| "The capital of France is" | 100 | 300 | 202 | 67.3% |
+| Python function head | 82 | 246 | 220 | 89.4% |
+| "1, 2, 3, 5, 8, 13, …" | 109 | 327 | 195 | 59.6% |
+| "Once upon a time, …" | 119 | 357 | 185 | 51.8% |
+| "abc abc abc …" | 119 | 357 | 184 | 51.5% |
+| German sentence | 106 | 318 | 196 | 61.6% |
+| "Q: What is 17 times 23? …" | 98 | 294 | 204 | 69.4% |
+
+In total 2,199 drafts were proposed and 1,386 accepted (63.0%), so 813 drafts were rejected, and decoding went on after each of them. The earlier version of this test covered 13 tokens of one prompt ("The capital of France is"). Limits: this is greedy decoding, so it tests the state handling and the exactness of the batch path, and not the sampling rule (the sampler test and the chi-square check do that). The test passed at the first run; no fault was injected to show that it fails when the state restore is wrong, so its power against a specific fault is not measured. Prompts are short and the contexts are below 4,096 tokens (`max_context` of the test), so long-context paths (cold KV, sparse attention) are not covered.
 
 ## Speed
 
