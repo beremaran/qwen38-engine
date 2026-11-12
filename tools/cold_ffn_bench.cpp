@@ -69,7 +69,8 @@ struct SpinBarrier {
 // `fraction` is the share of each packet the pass reads (the up row or down column is half).
 void report(const char* name, const std::vector<double>& ms, double fraction = 1.0) {
   const double med = median(ms);
-  std::printf("%-8s median %.3f ms/layer  (%5.1f GB/s, x64 layers = %5.1f ms/step)\n", name, med, cold_ffn_core_gbps(fraction, med), med * 64);
+  std::printf("%-8s median %.3f ms/layer  (%5.1f GB/s, x64 layers = %5.1f ms/step)\n", name, med, cold_ffn_core_gbps(fraction, med),
+              med * 64);
 }
 
 }  // namespace

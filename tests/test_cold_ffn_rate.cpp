@@ -12,8 +12,7 @@ int main() {
   CHECK(cold_ffn_core_bytes(1.0) == 14745600.0);
   // The old count (all 4,608 cold neurons) must not come back.
   CHECK(cold_ffn_core_bytes(1.0) != double(D_FFN_CPU_SLICE) * sizeof(NeuronPacket));
-  CHECK(cold_ffn_core_bytes(1.0) + double(D_FFN_STREAM_SLICE) * sizeof(NeuronPacket) ==
-        double(D_FFN_CPU_SLICE) * sizeof(NeuronPacket));
+  CHECK(cold_ffn_core_bytes(1.0) + double(D_FFN_STREAM_SLICE) * sizeof(NeuronPacket) == double(D_FFN_CPU_SLICE) * sizeof(NeuronPacket));
   // Half a packet is half the bytes; 0 reads nothing.
   CHECK(cold_ffn_core_bytes(0.5) * 2 == cold_ffn_core_bytes(1.0));
   CHECK(cold_ffn_core_bytes(0.0) == 0.0);
