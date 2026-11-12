@@ -76,3 +76,17 @@ Check that the file now shows `answer is[\s*]*\(?([ABCDEFGHIJ])\)?`. This edit i
 ## Other tasks
 
 The IFEval, GSM8K and MMLU-Pro commands are in [benchmarks.md](benchmarks.md#task-evals). GSM8K data goes to `eval-data/gsm8k/<run>/`.
+
+## Run the long-context needle test
+
+The client `tools/longctx_client.py` needs only Python and the wikitext-2 files in `eval-data/wikitext-2-raw/`. Data goes to `eval-data/longctx/<run>/`. The client refuses an output folder that exists. The run takes about 52 minutes (21 requests, 32k, 128k and 250k tokens).
+
+```sh
+mkdir -p eval-data/longctx/run2
+./bin/qwen38_server --port 8338 --reasoning low 2> eval-data/longctx/run2/server.log &
+python3 -I tools/longctx_client.py http://127.0.0.1:8338 eval-data/longctx/run2/client \
+  eval-data/wikitext-2-raw/wiki.test.raw eval-data/wikitext-2-raw/wiki.valid.raw | tee eval-data/longctx/run2/client.out
+pkill -x qwen38_server
+```
+
+Options: `--lengths`, `--depths`, `--seed`. The exit code is 0 when all cases pass, 1 when a case fails or has a server error, 2 for bad arguments or no server. Do not use `pgrep -f` or `pkill -f` with the client name while you wait for it: the pattern also matches your own shell. Method and result: [benchmarks.md](benchmarks.md#long-context-quality-needle-test-with-the-committed-client).

@@ -1,6 +1,6 @@
 # Benchmarks
 
-This page gives the evidence for the claims in the README: how close the engine is to the BF16 model, how fast it is, and what it costs. Every engine number has its commit and sample size. The fidelity, MTP and task-eval sections give the exact commands (IFEval, GSM8K and MMLU-Pro). The speed and retrieval sections describe the method; their clients were one-off scripts and are not in the repository, so these runs cannot be run again from this repository. The robustness client is in the repository (`tools/soak_client.py`, see [Robustness](#robustness)). The per-run results of the speed, retrieval and robustness runs are in [`docs/data/`](data/), one line for each request. The large fidelity files (for example the 53 MB BF16 reference of the short-context run) are not in the repository.
+This page gives the evidence for the claims in the README: how close the engine is to the BF16 model, how fast it is, and what it costs. Every engine number has its commit and sample size. The fidelity, MTP and task-eval sections give the exact commands (IFEval, GSM8K and MMLU-Pro). The speed and retrieval sections describe the method; their clients were one-off scripts and are not in the repository, so these runs cannot be run again from this repository. The robustness client (`tools/soak_client.py`, see [Robustness](#robustness)) and the long-context quality client (`tools/longctx_client.py`, see [Long-context quality](#long-context-quality-needle-test-with-the-committed-client)) are in the repository. The per-run results of the speed, retrieval and robustness runs are in [`docs/data/`](data/), one line for each request. The large fidelity files (for example the 53 MB BF16 reference of the short-context run) are not in the repository.
 
 All results are from one machine:
 
@@ -21,7 +21,7 @@ The machine was idle during the runs: no VM, no other GPU program.
 | Question | Answer |
 |---|---|
 | Does the engine compute the same model? | Mostly, on English text (wikitext-2 is the only text used). The engine (Q4_K) agrees with BF16 on the top token 92.0% of the time (KL 0.029). llama.cpp Q4_K_M agrees 93.9% (KL 0.019). See [Known gaps](#known-gaps). |
-| Does quality hold at long context? | Mostly. Top-1 agreement stays at about 92% and KL at about 0.02 from 8k to 258k (KL 0.0200 at 8k, 0.0207 at 32k, 0.0244 at 128k, 0.0221 at 258k). The rise from 8k to 128k also happens with exact attention (0.0242 at 128k), so sparse attention does not cause it; at 258k sparse and exact attention are equal within the noise (0.0221 and 0.0216). Each depth scores different text, so part of the trend can be a text effect. This test is weak for long-range retrieval: the scored 2,048 tokens continue the same text, so nearby tokens decide most of them. Only the needle test checks distant tokens: it finds 15 of 15 needles up to 240k tokens (one sample per cell). |
+| Does quality hold at long context? | Mostly. Top-1 agreement stays at about 92% and KL at about 0.02 from 8k to 258k (KL 0.0200 at 8k, 0.0207 at 32k, 0.0244 at 128k, 0.0221 at 258k). The rise from 8k to 128k also happens with exact attention (0.0242 at 128k), so sparse attention does not cause it; at 258k sparse and exact attention are equal within the noise (0.0221 and 0.0216). Each depth scores different text, so part of the trend can be a text effect. This test is weak for long-range retrieval: the scored 2,048 tokens continue the same text, so nearby tokens decide most of them. Only the needle tests check distant tokens: the first finds 15 of 15 needles up to 240k tokens, and the second (random codes, a distractor and a multi-needle case, committed client) passes 21 of 21 cases at about 30k, 128k and 250k tokens (one sample per cell). |
 | Is the server stable? | 989 mixed requests (698 client records) in 60 minutes with 0 errors, no VRAM growth, and correct 400 answers for bad input. RSS grew 43 MiB in the first 36 minutes and then stayed flat. |
 | Does MTP speculation change the output? | No measurable change: a chi-square test of 3000 samples per mode (one prompt, tokens 1 to 3) gives p = 0.17 to 0.75 (Q4_K build), and greedy output with MTP on is equal to MTP off for 7 prompts and 2,100 tokens each, with 813 rejected drafts. Limit: the power of this test is not measured (no run with a deliberately wrong verifier), so a small change could pass. See [MTP](#mtp-speculative-sampling). |
 | How fast is it? | Decode at 4k context: 35.4 tok/s. llama.cpp Q4_K_M on the same machine and context: 5.6 tok/s (12.9 with a 40k context). At 245k: 19.1 against 2.2 tok/s. Two cautions: the engine uses MTP speculation and llama.cpp does not (see [Speed](#speed)); and the engine is less accurate than llama.cpp Q4_K_M, so the pair is not at equal quality. The client scripts are not in the repository, so the speed runs cannot be run again; the per-run data is in [`docs/data/`](data/). |
@@ -132,6 +132,50 @@ So the full context works: the engine prefilled 262,141 tokens and found the nee
 - This is one request of each kind, so no spread is given. The prefill speed is equal to the 801 tok/s at 244.6k above, within 5%; the prefill speed averages over the whole prompt, and the cost per token grows with depth.
 
 An earlier attempt at the same prompt reused a cached prefix of 186,368 tokens, because cancelled probe requests had left their state. Its time to first token (148 s) is not a prefill time and is not used. The tag was changed for the runs above; the first request of each shows `cache MISS`.
+
+### Long-context quality (needle test with the committed client)
+
+Date: 2026-11-12. Engine source at `e466ff2` (the last commit that changed `src/`, `include/` or `CMakeLists.txt`); repo at `8eb371c` plus the client in this change. Q4_K build, server defaults (`--kv-window 65536`, `--kv-sparse-budget 2048`), started with `--reasoning low`; the client sends `enable_thinking: false`, so no request used thinking. Sampling is the model card instruct mode, sent by the client in each request: temperature 0.7, top_p 0.8, top_k 20, presence_penalty 1.5, seed 1. The GPU was idle before the run.
+
+The earlier retrieval check above (15 requests) and the full-context run measure the same thing, but their clients are not in the repository. This run uses `tools/longctx_client.py`, which is. Its tests run without a GPU (`ctest -R test_longctx_client`).
+
+Method:
+
+- Filler: the real text of `wiki.test.raw` and `wiki.valid.raw` (wikitext-2). A random window for each case. No network.
+- Needle: one line, "The access code for the KEY is XXXX-XXXX-XXXX." The key is two words (adjective and noun). The code is 12 random characters from an alphabet with no `0`, `1`, `I`, `L`, `O`. The code is not in the filler (checked), so the model cannot guess it.
+- The question is at the end of the prompt: "What is the access code for the KEY? Answer with the code only." Each prompt starts with a different id line, so the server never reuses a cached prefix (the server log shows `cached 0` for all 21 requests).
+- Score: the answer, after removal of white space, quotes, backticks, bold marks and periods, must be equal to the code. An answer with extra words is a fail. A code of another needle in the answer is a fail.
+- Cases for each length: 5 depths (0, 25, 50, 75, 100% of the text), 1 distractor case, 1 multi-needle case.
+  - Distractor: three needles with the same first key word (at 25, 50 and 75%). The question asks for the middle one. The other two codes are distractors.
+  - Multi: three needles with other keys at 25, 50 and 75%. One question asks for all three. All three codes must be right.
+- The client measures the characters for each token from the previous answer, so the real prompt length is near the target but not equal to it.
+
+Result: **21 of 21 cases passed.** No server error, no `length` stop. The server log has 21 `done stop` lines and no error or warning line.
+
+| Target | Prompt tokens (real) | Depth 0 | 25 | 50 | 75 | 100 | Distractor (50) | Multi (3 codes) | Time per request |
+|---|---|---|---|---|---|---|---|---|---|
+| 32k | 29,716 to 32,836 | pass | pass | pass | pass | pass | pass | pass | 15 to 17 s |
+| 128k | 124,716 to 132,175 | pass | pass | pass | pass | pass | pass | pass | 104 to 113 s |
+| 250k | 249,365 to 253,710 | pass | pass | pass | pass | pass | pass | pass | 317 to 325 s |
+| Total | | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 | |
+
+Wall-clock: 51.6 minutes for the 21 requests (20:12 to 21:03 on 2026-11-12). The server start time was not measured. At 250k tokens the server log shows prefill at 790 to 792 tok/s, as in the speed runs above (801 tok/s at 244.6k). The answers were short (9 to 48 output tokens).
+
+What this result says and does not say:
+
+- It says: with the shipped defaults, the Q4_K engine reads a 12-character random code from any of 5 depths in prompts of about 30k, 128k and 250k tokens, with thinking off and model-card sampling, and it does not take the code of a similar key. The 32k prompts fit in the 65,536-token VRAM window. The 128k and 250k prompts use the CPU cold attention with the sparse budget of 2,048 positions, so this run covers the sparse path at depth. It is the quality counterpart of the speed numbers in this page: the speed runs show that the long prompts run, and this run shows that the answer is right.
+- It does not say: that the model reasons well at depth. One needle among unrelated text is the easy case for retrieval. The earlier variable-tracking test (5-step chain, about 112k tokens) failed with exact attention and with the sparse budget alike, and this run does not repeat it. The filler is one kind of text (English encyclopedia articles). There is one sample for each cell, so 7 of 7 for a length has a lower 95% bound (Wilson) of about 65%, and 21 of 21 of about 84%. A deliberate fault was not injected to show that the check fails on a broken engine; the unit tests show only that the scorer rejects wrong answers.
+- The sampling is not greedy (temperature 0.7 and presence penalty 1.5 from the card). The penalty could in theory hurt the copy of a code. It did not in these 21 cases.
+
+Raw data (git ignores it): `eval-data/longctx/run1/` has `client/results.jsonl` (one record per case with the prompt SHA-256, the seed, the wanted and distractor codes, the answer, the token count and the time), `client.out`, `server.log` and `start.txt`. The prompts are not saved; the same command with the same text files and seed builds the same prompt up to the measured characters-per-token ratio, which depends on the previous answer.
+
+```sh
+make server
+./bin/qwen38_server --port 8338 --reasoning low 2> eval-data/longctx/run1/server.log &
+python3 -I tools/longctx_client.py http://127.0.0.1:8338 eval-data/longctx/run1/client \
+  eval-data/wikitext-2-raw/wiki.test.raw eval-data/wikitext-2-raw/wiki.valid.raw
+pkill -x qwen38_server
+```
 
 ### Commands
 

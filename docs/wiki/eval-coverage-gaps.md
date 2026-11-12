@@ -37,6 +37,10 @@ This decision reverses the earlier answer "not right now" for the GPQA pilot (`d
 
 Open dependency, checked 2026-11-12: the GPQA dataset (`Idavidrein/gpqa`) is not in the local Hugging Face cache. The pilot needs access to the dataset.
 
+## 4. Status update (2026-11-12, later the same day)
+
+Plan step 1 is done: see [longctx-quality.md](longctx-quality.md). This page keeps the original opinion and plan as written.
+
 ## Sources
 
 - `docs/wiki/model-card-evals.md`
