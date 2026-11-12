@@ -39,18 +39,17 @@ static inline void avx512_up_qw_5120(const NeuronPacket& pkt, const NeuronPacket
   }
 
   for (int b = 0; b < BLOCKS_PER_COL; ++b) {
-    const block_qw& blk = pkt.w_up_row[b];
+    const block_q4_K& blk = pkt.w_up_row[b];
     if (ahead) {
       const char* next = (const char*)&ahead->w_up_row[b];
       _mm_prefetch(next, _MM_HINT_T0);
       _mm_prefetch(next + 64, _MM_HINT_T0);
       _mm_prefetch(next + 128, _MM_HINT_T0);
-      _mm_prefetch(next + sizeof(block_qw) - 1, _MM_HINT_T0);
+      _mm_prefetch(next + sizeof(block_q4_K) - 1, _MM_HINT_T0);
     }
     const float d_w = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(blk.d)));
     const float min_w = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(blk.dmin)));
     const uint8_t* ql = blk.qs;
-    __m256i qh_vec = load_qh(blk);
     alignas(8) uint8_t mins[8];
     __m512 blk_acc[N_SPEC_DRAFT];
     for (int t = 0; t < N_SPEC_DRAFT; ++t) blk_acc[t] = _mm512_setzero_ps();
@@ -60,10 +59,9 @@ static inline void avx512_up_qw_5120(const NeuronPacket& pkt, const NeuronPacket
       get_scale_min_k4(2 * c + 0, blk.scales, &sc1, &mins[2 * c + 0]);
       get_scale_min_k4(2 * c + 1, blk.scales, &sc2, &mins[2 * c + 1]);
 
-      __m256i q5_lo, q5_hi;
-      unpack_64<block_qw>(_mm256_loadu_si256((const __m256i*)ql), qh_vec, q5_lo, q5_hi);
-      qh_vec = _mm256_srli_epi16(qh_vec, 2);
-      const __m512i u8_64 = _mm512_inserti64x4(_mm512_castsi256_si512(q5_lo), q5_hi, 1);
+      __m256i q_lo, q_hi;
+      unpack_64(_mm256_loadu_si256((const __m256i*)ql), q_lo, q_hi);
+      const __m512i u8_64 = _mm512_inserti64x4(_mm512_castsi256_si512(q_lo), q_hi, 1);
       const __m512 sc_vec = _mm512_mask_blend_ps(0xFF00, _mm512_set1_ps(float(sc1)), _mm512_set1_ps(float(sc2)));
 
       for (int t = 0; t < N_SPEC_DRAFT; ++t) {
@@ -101,7 +99,7 @@ static inline void avx512_down_tile_qw_5120(const NeuronPacket* __restrict__ pac
     __m256 min_sum[N_SPEC_DRAFT];
     for (int t = 0; t < N_SPEC_DRAFT; ++t) min_sum[t] = _mm256_setzero_ps();
     for (int k = 0; k < n_live; ++k) {
-      const block_qw& blk = packets[live[k]].w_down_col[b];
+      const block_q4_K& blk = packets[live[k]].w_down_col[b];
       if (b + 2 < BLOCKS_PER_COL) {
         const char* next = (const char*)&packets[live[k]].w_down_col[b + 2];
         _mm_prefetch(next, _MM_HINT_T0);
@@ -128,13 +126,13 @@ static inline void avx512_down_tile_qw_5120(const NeuronPacket* __restrict__ pac
       for (int t = 0; t < N_SPEC_DRAFT; ++t)
         for (int v = 0; v < 4; ++v) acc[t][v] = _mm512_setzero_ps();
       for (int k = 0; k < n_live; ++k) {
-        const block_qw& blk = packets[live[k]].w_down_col[b];
-        __m256i q5_lo, q5_hi;
-        unpack_64<block_qw>(_mm256_loadu_si256((const __m256i*)(blk.qs + 32 * c)), _mm256_srli_epi16(load_qh(blk), 2 * c), q5_lo, q5_hi);
-        const __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_castsi256_si128(q5_lo)));
-        const __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_extracti128_si256(q5_lo, 1)));
-        const __m512 w2 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_castsi256_si128(q5_hi)));
-        const __m512 w3 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_extracti128_si256(q5_hi, 1)));
+        const block_q4_K& blk = packets[live[k]].w_down_col[b];
+        __m256i q_lo, q_hi;
+        unpack_64(_mm256_loadu_si256((const __m256i*)(blk.qs + 32 * c)), q_lo, q_hi);
+        const __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_castsi256_si128(q_lo)));
+        const __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_extracti128_si256(q_lo, 1)));
+        const __m512 w2 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_castsi256_si128(q_hi)));
+        const __m512 w3 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_extracti128_si256(q_hi, 1)));
         for (int t = 0; t < N_SPEC_DRAFT; ++t) {
           if (m[k][t] == 0.0f) continue;
           const __m512 v1 = _mm512_set1_ps(coef[k][t][2 * c + 0]);

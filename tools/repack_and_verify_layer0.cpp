@@ -44,7 +44,7 @@ int main() {
 
   // 2. Repack all 17,408 neurons in Hot-Sorted Order (0..6143 = GPU 100% Dense, 6144..17407 = CPU Sparse)
   NeuronPacket* all_packets = (NeuronPacket*)aligned_alloc(64, (size_t)D_FFN * sizeof(NeuronPacket));
-  block_qw* all_w_gate_qw = (block_qw*)aligned_alloc(64, (size_t)D_FFN * BLOCKS_PER_COL * sizeof(block_qw));
+  block_q4_K* all_w_gate_qw = (block_q4_K*)aligned_alloc(64, (size_t)D_FFN * BLOCKS_PER_COL * sizeof(block_q4_K));
 
 #pragma omp parallel for schedule(static)
   for (int sorted_idx = 0; sorted_idx < D_FFN; ++sorted_idx) {

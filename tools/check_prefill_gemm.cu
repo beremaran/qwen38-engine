@@ -1,5 +1,5 @@
-// Numeric check for the prefill GEMM (src/prefill/gemm_q8.cuh: int8 activations, Q4_K/Q5_K weights)
-// against a CPU matmul over dequantized weights, for Q4_K and Q5_K whatever the build quant. Sizes are deliberately not multiples of the
+// Numeric check for the prefill GEMM (src/prefill/gemm_q8.cuh: int8 activations, Q4_K weights)
+// against a CPU matmul over dequantized weights. Sizes are deliberately not multiples of the
 // 128-token and 128-row (64 for gate+up) tiles so the edge handling runs. Needs no model files.
 #include <cmath>
 #include <cstdio>
@@ -33,16 +33,14 @@ static uint16_t to_bf16(float f) {
   return (uint16_t)((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
 }
 
-template <class B>
 struct Mat {
-  std::vector<B> q;
+  std::vector<block_q4_K> q;
   std::vector<float> dq;  // [rows][cols]
   int rows, cols;
 };
 
-template <class B>
-static Mat<B> make_mat(int rows, int cols, uint32_t seed) {
-  Mat<B> m;
+static Mat make_mat(int rows, int cols, uint32_t seed) {
+  Mat m;
   m.rows = rows;
   m.cols = cols;
   std::vector<uint16_t> bf((size_t)rows * cols);
@@ -62,8 +60,6 @@ static T* to_device(const std::vector<T>& v) {
   return d;
 }
 
-static const char* g_quant = "";
-
 // Passes when every element is within tol_rms of the reference rms plus tol_rel of its own size.
 static bool compare(const char* name, const std::vector<float>& got, const std::vector<double>& ref, double tol_rms, double tol_rel) {
   double worst = 0, rms = 0;
@@ -75,16 +71,14 @@ static bool compare(const char* name, const std::vector<float>& got, const std::
     worst = std::max(worst, err);
     if (err > tol_rms * rms + tol_rel * std::fabs(ref[i])) ok = false;
   }
-  printf("%s %-34s max abs err %.3e, ref rms %.3e  %s\n", g_quant, name, worst, rms, ok ? "ok" : "FAIL");
+  printf("%-34s max abs err %.3e, ref rms %.3e  %s\n", name, worst, rms, ok ? "ok" : "FAIL");
   return ok;
 }
 
 // Int8 path: x is quantized on the GPU (as prefill does), and the reference uses the dequantized
 // int8 values, so only fp32 rounding separates the two.
-template <class B>
-static bool run_q8_checks(const char* quant) {
-  g_quant = quant;
-  using QM = QwMatrixOf<B>;
+static bool run_q8_checks() {
+  using QM = QwMatrix;
   bool ok = true;
   for (const int K : {256, 512}) {
     constexpr int T = 150, N = 200;  // partial token tile (128) and row tiles (128, or 64 for silu*mul)
@@ -138,11 +132,11 @@ static bool run_q8_checks(const char* quant) {
         }
       }
     if (hd[(size_t)5 * (K / QK_K)] != 0.0f) qok = false;
-    printf("%s q8 K=%-4d quantizer (max err %.3e)            %s\n", quant, K, quant_err, qok ? "ok" : "FAIL");
+    printf("q8 K=%-4d quantizer (max err %.3e)            %s\n", K, quant_err, qok ? "ok" : "FAIL");
     ok &= qok;
 
-    Mat<B> w = make_mat<B>(N, K, 11);
-    B* d_w = to_device(w.q);
+    Mat w = make_mat(N, K, 11);
+    block_q4_K* d_w = to_device(w.q);
     QM mw{d_w, K / QK_K};
     std::vector<double> ref((size_t)T * N);
     for (int t = 0; t < T; ++t)
@@ -172,8 +166,8 @@ static bool run_q8_checks(const char* quant) {
     // Two matrices in one launch: rows >= 72 (not a tile edge) come from the second one.
     {
       constexpr int kSplit = 72;
-      Mat<B> w2 = make_mat<B>(N - kSplit, K, 15);
-      B* d_w2 = to_device(w2.q);
+      Mat w2 = make_mat(N - kSplit, K, 15);
+      block_q4_K* d_w2 = to_device(w2.q);
       std::vector<double> refs((size_t)T * N);
       for (int t = 0; t < T; ++t)
         for (int n = 0; n < N; ++n) {
@@ -189,8 +183,8 @@ static bool run_q8_checks(const char* quant) {
       ok &= compare(name, got, refs, 2e-5, 1e-5);
       // Split along K: superblock 0 from w, the rest from a second matrix (N rows, K - 256 columns).
       if (K > QK_K) {
-        Mat<B> wk = make_mat<B>(N, K - QK_K, 16);
-        B* d_wk = to_device(wk.q);
+        Mat wk = make_mat(N, K - QK_K, 16);
+        block_q4_K* d_wk = to_device(wk.q);
         for (int t = 0; t < T; ++t)
           for (int n = 0; n < N; ++n) {
             double a = 0;
@@ -209,15 +203,15 @@ static bool run_q8_checks(const char* quant) {
     }
 
     // Dual silu*mul from interleaved rows (the cold FFN packets' up rows have a stride).
-    Mat<B> wa = make_mat<B>(N, K, 12), wb = make_mat<B>(N, K, 13);
+    Mat wa = make_mat(N, K, 12), wb = make_mat(N, K, 13);
     const int bpr = K / QK_K;
-    std::vector<B> inter((size_t)N * 2 * bpr);
+    std::vector<block_q4_K> inter((size_t)N * 2 * bpr);
     for (int n = 0; n < N; ++n)
       for (int b = 0; b < bpr; ++b) {
         inter[((size_t)n * 2) * bpr + b] = wa.q[(size_t)n * bpr + b];
         inter[((size_t)n * 2 + 1) * bpr + b] = wb.q[(size_t)n * bpr + b];
       }
-    B* d_inter = to_device(inter);
+    block_q4_K* d_inter = to_device(inter);
     __half* d_mid;
     CUDA_CHECK(cudaMalloc(&d_mid, (size_t)T * N * sizeof(__half)));
     launch_gemm_q8<GemmEpilogue::SiluMulF16>(0, xq, K, T, QM{d_inter, 2 * bpr}, QM{d_inter + bpr, 2 * bpr}, N, d_mid, N);
@@ -251,10 +245,10 @@ static bool run_q8_checks(const char* quant) {
   // Throughput at the DeltaNet in_proj_qkv shape (informational, not a pass criterion).
   {
     constexpr int BT = 2048, BK = 5120, BN = 10240;
-    Mat<B> w = make_mat<B>(256, BK, 14);
-    std::vector<B> big((size_t)BN * (BK / QK_K));
+    Mat w = make_mat(256, BK, 14);
+    std::vector<block_q4_K> big((size_t)BN * (BK / QK_K));
     for (size_t i = 0; i < big.size(); ++i) big[i] = w.q[i % w.q.size()];
-    B* d_big = to_device(big);
+    block_q4_K* d_big = to_device(big);
     std::vector<__half> xb((size_t)BT * BK);
     for (size_t i = 0; i < xb.size(); ++i) xb[i] = __float2half(rnd(i));
     __half* d_xb = to_device(xb);
@@ -278,8 +272,7 @@ static bool run_q8_checks(const char* quant) {
     float ms;
     cudaEventElapsedTime(&ms, e0, e1);
     CUDA_CHECK(cudaGetLastError());
-    printf("%s q8 throughput %dx%dx%d: %.2f ms per GEMM, %.1f TOPs\n", quant, BT, BN, BK, ms / 5,
-           2.0 * BT * BN * BK / (ms / 5 * 1e-3) / 1e12);
+    printf("q8 throughput %dx%dx%d: %.2f ms per GEMM, %.1f TOPs\n", BT, BN, BK, ms / 5, 2.0 * BT * BN * BK / (ms / 5 * 1e-3) / 1e12);
     // The FFN gate + up shape: two weights, half as many outputs per block.
     __half* d_mid;
     CUDA_CHECK(cudaMalloc(&d_mid, (size_t)BT * (BN / 2) * sizeof(__half)));
@@ -290,8 +283,7 @@ static bool run_q8_checks(const char* quant) {
     cudaEventRecord(e1);
     cudaEventSynchronize(e1);
     cudaEventElapsedTime(&ms, e0, e1);
-    printf("%s q8 gate+up throughput %dx2x%dx%d: %.2f ms, %.1f TOPs\n", quant, BT, BN / 2, BK, ms / 5,
-           2.0 * BT * BN * BK / (ms / 5 * 1e-3) / 1e12);
+    printf("q8 gate+up throughput %dx2x%dx%d: %.2f ms, %.1f TOPs\n", BT, BN / 2, BK, ms / 5, 2.0 * BT * BN * BK / (ms / 5 * 1e-3) / 1e12);
     cudaFree(d_mid);
     for (void* p : {(void*)d_big, (void*)d_xb, (void*)xq.q, (void*)xq.d, (void*)xq.f, (void*)d_ob}) cudaFree(p);
   }
@@ -299,7 +291,7 @@ static bool run_q8_checks(const char* quant) {
 }
 
 int main() {
-  const bool ok = run_q8_checks<block_q4_K>("Q4_K") & run_q8_checks<block_q5_K>("Q5_K");
+  const bool ok = run_q8_checks();
   printf("%s\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
 }

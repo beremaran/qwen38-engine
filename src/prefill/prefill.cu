@@ -25,8 +25,8 @@ namespace {
 
 // One layer's cold weights as prefill streams them: the up rows (out of the neuron packets) and the
 // down_proj quantized along the cold neurons.
-constexpr size_t kColdUpBytes = (size_t)D_FFN_CPU_SLICE * BLOCKS_PER_COL * sizeof(block_qw);
-constexpr size_t kColdDownBytes = (size_t)D_MODEL * BLOCKS_CPU_SLICE * sizeof(block_qw);
+constexpr size_t kColdUpBytes = (size_t)D_FFN_CPU_SLICE * BLOCKS_PER_COL * sizeof(block_q4_K);
+constexpr size_t kColdDownBytes = (size_t)D_MODEL * BLOCKS_CPU_SLICE * sizeof(block_q4_K);
 constexpr int kAttnChunkPositions = 4096;
 
 template <typename T>
@@ -44,7 +44,7 @@ size_t conv_bounds_floats(int max_batch) {
   return (size_t)((max_batch + kConvChunk - 1) / kConvChunk) * DELTANET_QKV_DIM * (CONV_KERNEL - 1);
 }
 
-QwMatrix standard(const block_qw* rows, int k) {
+QwMatrix standard(const block_q4_K* rows, int k) {
   return {rows, k / QK_K};
 }
 
@@ -69,10 +69,10 @@ struct Prefiller::Buffers {
   float* conv_bounds;
   int* tokens;  // the batch's token ids  // DeltaNet conv history at each chunk start [chunks][DELTANET_QKV_DIM][3]
   // The MTP fill runs after the last layer, when qkv is free: both live inside it.
-  float* cur;              // MTP fc output [B][D_MODEL]
-  float* hshift;           // hidden states shifted by one position [B][D_MODEL]
-  block_qw* cold_up[2];    // [D_FFN_CPU_SLICE][BLOCKS_PER_COL]
-  block_qw* cold_down[2];  // [D_MODEL][BLOCKS_CPU_SLICE]
+  float* cur;                // MTP fc output [B][D_MODEL]
+  float* hshift;             // hidden states shifted by one position [B][D_MODEL]
+  block_q4_K* cold_up[2];    // [D_FFN_CPU_SLICE][BLOCKS_PER_COL]
+  block_q4_K* cold_down[2];  // [D_MODEL][BLOCKS_CPU_SLICE]
   cudaStream_t copy_stream;
   cudaEvent_t cold_ready[2];
   cudaEvent_t cold_free[2];
@@ -100,8 +100,8 @@ struct Prefiller::Buffers {
     xn_f = reinterpret_cast<float*>(mid);
     kv = xn_f + B * D_MODEL;
     for (int i = 0; i < 2; ++i) {
-      cold_up[i] = device_alloc<block_qw>(kColdUpBytes / sizeof(block_qw));
-      cold_down[i] = device_alloc<block_qw>(kColdDownBytes / sizeof(block_qw));
+      cold_up[i] = device_alloc<block_q4_K>(kColdUpBytes / sizeof(block_q4_K));
+      cold_down[i] = device_alloc<block_q4_K>(kColdDownBytes / sizeof(block_q4_K));
       PF_CUDA_CHECK(cudaEventCreateWithFlags(&cold_ready[i], cudaEventDisableTiming));
       PF_CUDA_CHECK(cudaEventCreateWithFlags(&cold_free[i], cudaEventDisableTiming));
     }
@@ -147,7 +147,7 @@ void Prefiller::prefetch_cold(int l) {
   if (l >= N_LAYERS) return;
   const int buf = l % 2;
   PF_CUDA_CHECK(cudaStreamWaitEvent(b_->copy_stream, b_->cold_free[buf]));
-  constexpr size_t kUpRowBytes = BLOCKS_PER_COL * sizeof(block_qw);
+  constexpr size_t kUpRowBytes = BLOCKS_PER_COL * sizeof(block_q4_K);
   PF_CUDA_CHECK(cudaMemcpy2DAsync(b_->cold_up[buf], kUpRowBytes, model_.host_packets[(size_t)l * D_FFN_CPU_SLICE].w_up_row,
                                   sizeof(NeuronPacket), kUpRowBytes, D_FFN_CPU_SLICE, cudaMemcpyHostToDevice, b_->copy_stream));
   PF_CUDA_CHECK(cudaMemcpyAsync(b_->cold_down[buf], model_.host_cold_down + (size_t)l * D_MODEL * BLOCKS_CPU_SLICE, kColdDownBytes,

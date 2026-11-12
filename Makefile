@@ -1,12 +1,10 @@
-# Thin wrapper over CMake. The weight quant is chosen at build time:
-#   QUANT=Q4_K make model repack server
-# Each quant has its own build/, bin/ and repacked/ directory.
+# Thin wrapper over CMake:
+#   make model repack server
 JOBS ?= $(shell nproc)
 PORT ?= 8338
-QUANT ?= Q5_K
-BUILD_DIR = build/$(QUANT)
-BIN_DIR = bin/$(QUANT)
-CMAKE_CONFIGURE = cmake -S . -B $(BUILD_DIR) -DQUANT=$(QUANT) $(if $(LLAMA_CPP_DIR),-DLLAMA_CPP_DIR=$(LLAMA_CPP_DIR))
+BUILD_DIR = build
+BIN_DIR = bin
+CMAKE_CONFIGURE = cmake -S . -B $(BUILD_DIR) $(if $(LLAMA_CPP_DIR),-DLLAMA_CPP_DIR=$(LLAMA_CPP_DIR))
 
 .PHONY: all server test run clean format format-check lint model repack
 
@@ -24,10 +22,10 @@ test: all
 run: server
 	./$(BIN_DIR)/qwen38_server --port $(PORT) $(ARGS)
 
-# --- weights: HF download -> repack (the repackers quantize BF16 to $(QUANT) inline) ---
+# --- weights: HF download -> repack (the repackers quantize BF16 to Q4_K inline) ---
 HF_REPO ?= Qwen/Qwen3.8-27B
 MODEL_DIR = model
-REPACKED_DIR = repacked/$(QUANT)
+REPACKED_DIR = repacked
 MODEL_STAMP = $(MODEL_DIR)/model-00018-of-00018.safetensors
 
 model: $(MODEL_STAMP)
@@ -36,7 +34,7 @@ model: $(MODEL_STAMP)
 $(MODEL_STAMP):
 	hf download $(HF_REPO) --local-dir $(MODEL_DIR)
 
-# The repackers read ./model and write repacked/<quant> (kRepackedDir in include/qwen38_quant.hpp).
+# The repackers read ./model and write repacked/ (kRepackedDir in include/qwen38_quant.hpp).
 repack: $(REPACKED_DIR)/qwen38_gpu_weights.bin $(REPACKED_DIR)/qwen38_cold_down.bin $(REPACKED_DIR)/qwen38_mtp_head.bin
 
 # One run writes the VRAM blob, the CPU neuron packets and prefill's copy of the cold down_proj.

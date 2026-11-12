@@ -18,7 +18,7 @@ struct PrefillModel {
   GPUFFNWeights* const* ffn;            // [N_LAYERS]
   const MTPHeadWeights* mtp;            // device
   const NeuronPacket* host_packets;     // [N_LAYERS][D_FFN_CPU_SLICE], page-locked by the engine (up rows used)
-  const block_qw* host_cold_down;       // [N_LAYERS][D_MODEL][BLOCKS_CPU_SLICE], page-locked by the engine
+  const block_q4_K* host_cold_down;     // [N_LAYERS][D_MODEL][BLOCKS_CPU_SLICE], page-locked by the engine
   const uint16_t* host_embed;           // [VOCAB_SIZE][D_MODEL] bf16, page-locked and mapped by the engine
   float* deltanet_states;               // device, advanced in place
   float* deltanet_conv_history;         // device, advanced in place

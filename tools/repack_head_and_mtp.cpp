@@ -14,7 +14,7 @@ namespace qwen38 {
 // precision. Deliberately skips Q8_K activation quantization so this
 // isolates repacking error from the (already-characterized elsewhere)
 // activation-quantization error.
-void verify_qw_matrix(const char* name, const uint16_t* bf16_src, int rows, int n_blocks, const block_qw* packed, const float* x) {
+void verify_qw_matrix(const char* name, const uint16_t* bf16_src, int rows, int n_blocks, const block_q4_K* packed, const float* x) {
   const int cols = n_blocks * QK_K;
   double dot = 0.0, norm_ref = 0.0, norm_test = 0.0, diff_sq = 0.0;
 
@@ -24,7 +24,7 @@ void verify_qw_matrix(const char* name, const uint16_t* bf16_src, int rows, int 
     double ref = 0.0;
     for (int i = 0; i < cols; ++i) ref += (double)bf16_to_fp32(row[i]) * x[i];
 
-    const block_qw* row_qw = packed + (size_t)r * n_blocks;
+    const block_q4_K* row_qw = packed + (size_t)r * n_blocks;
     double test = 0.0;
     float dequant[QK_K];
     for (int b = 0; b < n_blocks; ++b) {
@@ -62,7 +62,7 @@ int main() {
 
   // --- lm_head: [VOCAB_SIZE, D_MODEL] quantized, same shape of work as a cold FFN neuron row ---
   const uint16_t* bf16_lm_head = loader.must_get("lm_head.weight");
-  std::vector<block_qw> lm_head_qw((size_t)VOCAB_SIZE * BLOCKS_PER_COL);
+  std::vector<block_q4_K> lm_head_qw((size_t)VOCAB_SIZE * BLOCKS_PER_COL);
   quantize_matrix_bf16_to_qw(bf16_lm_head, VOCAB_SIZE, D_MODEL, lm_head_qw.data());
 
   FILE* f_lm_head = fopen((out_dir + "/qwen38_lm_head.bin").c_str(), "wb");
@@ -70,10 +70,10 @@ int main() {
     fprintf(stderr, "Failed to open qwen38_lm_head.bin\n");
     return 1;
   }
-  fwrite(lm_head_qw.data(), sizeof(block_qw), lm_head_qw.size(), f_lm_head);
+  fwrite(lm_head_qw.data(), sizeof(block_q4_K), lm_head_qw.size(), f_lm_head);
   fclose(f_lm_head);
-  printf("[2/4] Packed lm_head: %d x %d -> %.2f GiB %s.\n", VOCAB_SIZE, D_MODEL,
-         lm_head_qw.size() * sizeof(block_qw) / (1024.0 * 1024.0 * 1024.0), QWEN38_QUANT_NAME);
+  printf("[2/4] Packed lm_head: %d x %d -> %.2f GiB Q4_K.\n", VOCAB_SIZE, D_MODEL,
+         lm_head_qw.size() * sizeof(block_q4_K) / (1024.0 * 1024.0 * 1024.0));
 
   // --- embed_tokens: raw BF16 passthrough, it's only ever a per-token row gather ---
   const uint16_t* bf16_embed = loader.must_get("model.language_model.embed_tokens.weight");

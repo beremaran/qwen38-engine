@@ -188,7 +188,7 @@ FilePtr open_file(const std::string& path, size_t expected_bytes) {
   struct stat st;
   if (fstat(fileno(f.get()), &st) != 0 || (size_t)st.st_size != expected_bytes)
     throw std::runtime_error(path + " has " + std::to_string(st.st_size) + " bytes, expected " + std::to_string(expected_bytes) +
-                             "; repack the model for this build (make repack QUANT=" QWEN38_QUANT_NAME ")");
+                             "; repack the model (make repack)");
   return f;
 }
 
@@ -212,14 +212,14 @@ struct Engine::Impl {
 
   // Host weights
   NeuronPacket* ram_cpu_neurons = nullptr;
-  block_qw* ram_cold_down = nullptr;  // prefill's copy of the cold down_proj, quantized along K
+  block_q4_K* ram_cold_down = nullptr;  // prefill's copy of the cold down_proj, quantized along K
   std::vector<uint16_t> embed_tokens_bf16;
 
   // Device weights
   std::vector<GPUDeltaNetWeights*> d_deltanet_layers = std::vector<GPUDeltaNetWeights*>(N_LAYERS, nullptr);
   std::vector<GPUFullAttnWeights*> d_fullattn_layers = std::vector<GPUFullAttnWeights*>(N_LAYERS, nullptr);
   std::vector<GPUFFNWeights*> d_ffn_layers = std::vector<GPUFFNWeights*>(N_LAYERS, nullptr);
-  block_qw* d_lm_head_qw = nullptr;
+  block_q4_K* d_lm_head_qw = nullptr;
   float* d_final_norm_1pw = nullptr;
   float* d_mtp_norm_1pw = nullptr;
   MTPHeadWeights* d_mtp = nullptr;
@@ -342,12 +342,12 @@ void Engine::Impl::load_weights(const std::string& dir) {
   {
     const std::string path = dir + "/qwen38_cold_down.bin";
     const size_t count = (size_t)N_LAYERS * D_MODEL * BLOCKS_CPU_SLICE;
-    FilePtr f = open_file(path, count * sizeof(block_qw));
-    ram_cold_down = (block_qw*)aligned_alloc(2 * 1024 * 1024, count * sizeof(block_qw));
+    FilePtr f = open_file(path, count * sizeof(block_q4_K));
+    ram_cold_down = (block_q4_K*)aligned_alloc(2 * 1024 * 1024, count * sizeof(block_q4_K));
     if (!ram_cold_down) throw std::runtime_error("cannot allocate the cold down_proj memory");
-    madvise(ram_cold_down, count * sizeof(block_qw), MADV_HUGEPAGE);
-    read_exact(f.get(), ram_cold_down, sizeof(block_qw), count, path);
-    CUDA_CHECK(cudaHostRegister(ram_cold_down, count * sizeof(block_qw), cudaHostRegisterDefault));  // prefill copies it per layer
+    madvise(ram_cold_down, count * sizeof(block_q4_K), MADV_HUGEPAGE);
+    read_exact(f.get(), ram_cold_down, sizeof(block_q4_K), count, path);
+    CUDA_CHECK(cudaHostRegister(ram_cold_down, count * sizeof(block_q4_K), cudaHostRegisterDefault));  // prefill copies it per layer
   }
   const auto t_ram1 = std::chrono::high_resolution_clock::now();
   fprintf(stderr, "[engine 1/3] CPU neurons into DDR5 hugepages: %.2f s\n", std::chrono::duration<double>(t_ram1 - t_ram0).count());
@@ -380,11 +380,11 @@ void Engine::Impl::load_weights(const std::string& dir) {
 
   {
     const std::string path = dir + "/qwen38_lm_head.bin";
-    FilePtr f = open_file(path, (size_t)VOCAB_SIZE * BLOCKS_PER_COL * sizeof(block_qw));
-    std::vector<block_qw> lm_head((size_t)VOCAB_SIZE * BLOCKS_PER_COL);
-    read_exact(f.get(), lm_head.data(), sizeof(block_qw), lm_head.size(), path);
-    CUDA_CHECK(cudaMalloc(&d_lm_head_qw, lm_head.size() * sizeof(block_qw)));
-    CUDA_CHECK(cudaMemcpy(d_lm_head_qw, lm_head.data(), lm_head.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
+    FilePtr f = open_file(path, (size_t)VOCAB_SIZE * BLOCKS_PER_COL * sizeof(block_q4_K));
+    std::vector<block_q4_K> lm_head((size_t)VOCAB_SIZE * BLOCKS_PER_COL);
+    read_exact(f.get(), lm_head.data(), sizeof(block_q4_K), lm_head.size(), path);
+    CUDA_CHECK(cudaMalloc(&d_lm_head_qw, lm_head.size() * sizeof(block_q4_K)));
+    CUDA_CHECK(cudaMemcpy(d_lm_head_qw, lm_head.data(), lm_head.size() * sizeof(block_q4_K), cudaMemcpyHostToDevice));
   }
   {
     const std::string path = dir + "/qwen38_embed_tokens.bin";

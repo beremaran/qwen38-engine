@@ -16,14 +16,7 @@ constexpr int N_LAYERS = 64;
 constexpr int D_MODEL = 5120;  // 20 blocks of 256
 constexpr int D_FFN = 17408;   // 68 blocks of 256
 
-// A smaller quant frees VRAM, so it keeps more hot neurons on the GPU and the CPU
-// reads fewer bytes per layer. Q4_K: the largest step of 512 that leaves more VRAM free than
-// the Q5_K layout does (with --kv-window 65536 --prefill-batch 2048).
-#if defined(QWEN38_QUANT_Q5_K)
-constexpr int D_FFN_GPU_SLICE = 5632;
-#else
 constexpr int D_FFN_GPU_SLICE = 12800;
-#endif
 
 // Hot neurons live in VRAM and run on the GPU. Cold neurons (the "CPU slice") live in host RAM
 // as NeuronPackets. In decode, 8 CPU cores compute the first 8 * NEURONS_PER_CORE of them from
@@ -31,11 +24,7 @@ constexpr int D_FFN_GPU_SLICE = 12800;
 // pinned RAM over PCIe. The GPU's DMA reads do not pass the CPU's Infinity Fabric link (about
 // 53 GB/s), so together they read the slice faster than the cores alone.
 constexpr int D_FFN_CPU_SLICE = D_FFN - D_FFN_GPU_SLICE;
-#if defined(QWEN38_QUANT_Q5_K)
-constexpr int D_FFN_STREAM_SLICE = 4096;
-#else
 constexpr int D_FFN_STREAM_SLICE = 2048;
-#endif
 constexpr int NEURONS_PER_CORE = (D_FFN_CPU_SLICE - D_FFN_STREAM_SLICE) / 8;
 static_assert(NEURONS_PER_CORE * 8 + D_FFN_STREAM_SLICE == D_FFN_CPU_SLICE, "the cores split their part evenly");
 
@@ -74,10 +63,8 @@ constexpr float ROPE_THETA = 10000000.0f;
 constexpr int N_SPEC_DRAFT = 4;
 
 #pragma pack(push, 1)
-// Q4_K and Q5_K share the super-block: fp16 d and dmin, 8 sub-blocks of 32 with 6-bit
-// scales and mins. Byte qs[32c + l] holds element 64c + l (low nibble) and
-// 64c + 32 + l (high nibble). Q5_K adds the 5th bit of element 64c + l (bit 2c of
-// qh[l]) and of element 64c + 32 + l (bit 2c + 1).
+// Q4_K super-block: fp16 d and dmin, 8 sub-blocks of 32 with 6-bit scales and mins.
+// Byte qs[32c + l] holds element 64c + l (low nibble) and 64c + 32 + l (high nibble).
 struct block_q4_K {
   uint16_t d;
   uint16_t dmin;
@@ -86,24 +73,6 @@ struct block_q4_K {
 };
 static_assert(sizeof(block_q4_K) == 144, "block_q4_K must be 144 bytes");
 
-struct block_q5_K {
-  uint16_t d;
-  uint16_t dmin;
-  uint8_t scales[12];
-  uint8_t qh[QK_K / 8];
-  uint8_t qs[QK_K / 2];
-};
-static_assert(sizeof(block_q5_K) == 176, "block_q5_K must be 176 bytes");
-
-template <class B>
-constexpr bool kHasHighBit = std::is_same_v<B, block_q5_K>;
-
-#if defined(QWEN38_QUANT_Q5_K)
-using block_qw = block_q5_K;  // the weight block of this build
-#else
-using block_qw = block_q4_K;
-#endif
-
 struct block_q8_K {
   float d;
   int8_t qs[QK_K];
@@ -111,47 +80,45 @@ struct block_q8_K {
 };
 
 // One cold neuron: its up row and its down_proj column (transposed), read together.
-template <class B>
-struct alignas(64) NeuronPacketOf {
-  B w_up_row[BLOCKS_PER_COL];
-  B w_down_col[BLOCKS_PER_COL];
+struct alignas(64) NeuronPacket {
+  block_q4_K w_up_row[BLOCKS_PER_COL];
+  block_q4_K w_down_col[BLOCKS_PER_COL];
 };
-static_assert(sizeof(NeuronPacketOf<block_q5_K>) == 7040 && sizeof(NeuronPacketOf<block_q4_K>) == 5760, "no padding in a packet");
-using NeuronPacket = NeuronPacketOf<block_qw>;
+static_assert(sizeof(NeuronPacket) == 5760, "no padding in a packet");
 
 // Exact VRAM layout for a Gated DeltaNet Layer (Layers 0,1,2, 4,5,6, ...)
 struct GPUDeltaNetWeights {
-  float input_layernorm[D_MODEL];                           // [5120] FP32
-  float post_attn_layernorm[D_MODEL];                       // [5120] FP32
-  block_qw in_proj_qkv[DELTANET_QKV_DIM * BLOCKS_PER_COL];  // [10240, 5120]
-  block_qw in_proj_z[DELTANET_Z_DIM * BLOCKS_PER_COL];      // [6144, 5120]
-  block_qw out_proj[D_MODEL * (DELTANET_Z_DIM / QK_K)];     // [5120, 6144]
-  uint16_t in_proj_a[DELTANET_V_HEADS * D_MODEL];           // [48, 5120]    BF16
-  uint16_t in_proj_b[DELTANET_V_HEADS * D_MODEL];           // [48, 5120]    BF16
-  float conv1d_weight[DELTANET_QKV_DIM * CONV_KERNEL];      // [10240, 4]    FP32
-  float A_log[DELTANET_V_HEADS];                            // [48]          FP32
-  float dt_bias[DELTANET_V_HEADS];                          // [48]          FP32
-  float norm_weight[DELTANET_HEAD_DIM];                     // [128]         FP32
+  float input_layernorm[D_MODEL];                             // [5120] FP32
+  float post_attn_layernorm[D_MODEL];                         // [5120] FP32
+  block_q4_K in_proj_qkv[DELTANET_QKV_DIM * BLOCKS_PER_COL];  // [10240, 5120]
+  block_q4_K in_proj_z[DELTANET_Z_DIM * BLOCKS_PER_COL];      // [6144, 5120]
+  block_q4_K out_proj[D_MODEL * (DELTANET_Z_DIM / QK_K)];     // [5120, 6144]
+  uint16_t in_proj_a[DELTANET_V_HEADS * D_MODEL];             // [48, 5120]    BF16
+  uint16_t in_proj_b[DELTANET_V_HEADS * D_MODEL];             // [48, 5120]    BF16
+  float conv1d_weight[DELTANET_QKV_DIM * CONV_KERNEL];        // [10240, 4]    FP32
+  float A_log[DELTANET_V_HEADS];                              // [48]          FP32
+  float dt_bias[DELTANET_V_HEADS];                            // [48]          FP32
+  float norm_weight[DELTANET_HEAD_DIM];                       // [128]         FP32
 };
 
 // Exact VRAM layout for a Full Gated Attention Layer (Layers 3, 7, 11, ..., 63)
 struct GPUFullAttnWeights {
-  float input_layernorm[D_MODEL];                  // [5120] FP32
-  float post_attn_layernorm[D_MODEL];              // [5120] FP32
-  block_qw q_proj[ATTN_QZ_DIM * BLOCKS_PER_COL];   // [12288, 5120] (Q + Gate Z)
-  block_qw k_proj[ATTN_KV_DIM * BLOCKS_PER_COL];   // [1024, 5120]
-  block_qw v_proj[ATTN_KV_DIM * BLOCKS_PER_COL];   // [1024, 5120]
-  block_qw o_proj[D_MODEL * (ATTN_Q_DIM / QK_K)];  // [5120, 6144]
-  float q_norm[ATTN_HEAD_DIM];                     // [256]         FP32
-  float k_norm[ATTN_HEAD_DIM];                     // [256]         FP32
+  float input_layernorm[D_MODEL];                    // [5120] FP32
+  float post_attn_layernorm[D_MODEL];                // [5120] FP32
+  block_q4_K q_proj[ATTN_QZ_DIM * BLOCKS_PER_COL];   // [12288, 5120] (Q + Gate Z)
+  block_q4_K k_proj[ATTN_KV_DIM * BLOCKS_PER_COL];   // [1024, 5120]
+  block_q4_K v_proj[ATTN_KV_DIM * BLOCKS_PER_COL];   // [1024, 5120]
+  block_q4_K o_proj[D_MODEL * (ATTN_Q_DIM / QK_K)];  // [5120, 6144]
+  float q_norm[ATTN_HEAD_DIM];                       // [256]         FP32
+  float k_norm[ATTN_HEAD_DIM];                       // [256]         FP32
 };
 
 // Exact VRAM layout for each Layer's GPU FFN + Gate Weights
 struct GPUFFNWeights {
-  block_qw w_gate_cpu[D_FFN_CPU_SLICE * BLOCKS_PER_COL];  // [D_FFN_CPU_SLICE, D_MODEL] gate rows of the cold neurons
-  block_qw w_gate_gpu[D_FFN_GPU_SLICE * BLOCKS_PER_COL];  // [D_FFN_GPU_SLICE, D_MODEL] hot neurons
-  block_qw w_up_gpu[D_FFN_GPU_SLICE * BLOCKS_PER_COL];    // [D_FFN_GPU_SLICE, D_MODEL] hot neurons
-  block_qw w_down_gpu[D_MODEL * BLOCKS_GPU_SLICE];        // [D_MODEL, D_FFN_GPU_SLICE] row-major
+  block_q4_K w_gate_cpu[D_FFN_CPU_SLICE * BLOCKS_PER_COL];  // [D_FFN_CPU_SLICE, D_MODEL] gate rows of the cold neurons
+  block_q4_K w_gate_gpu[D_FFN_GPU_SLICE * BLOCKS_PER_COL];  // [D_FFN_GPU_SLICE, D_MODEL] hot neurons
+  block_q4_K w_up_gpu[D_FFN_GPU_SLICE * BLOCKS_PER_COL];    // [D_FFN_GPU_SLICE, D_MODEL] hot neurons
+  block_q4_K w_down_gpu[D_MODEL * BLOCKS_GPU_SLICE];        // [D_MODEL, D_FFN_GPU_SLICE] row-major
 };
 
 // lm_head and the native multi-token-prediction (MTP) draft head. Both are
@@ -167,21 +134,21 @@ constexpr int BLOCKS_MTP_FC_IN = MTP_FC_IN_DIM / QK_K;  // 40 blocks
 // like the main model's GPUFFNWeights): it only ever runs on a few draft
 // tokens per step, so the split's complexity buys nothing here.
 struct MTPDenseFFNWeights {
-  block_qw gate_proj[D_FFN * BLOCKS_PER_COL];    // [17408, 5120]
-  block_qw up_proj[D_FFN * BLOCKS_PER_COL];      // [17408, 5120]
-  block_qw down_proj[D_MODEL * (D_FFN / QK_K)];  // [5120, 17408]
+  block_q4_K gate_proj[D_FFN * BLOCKS_PER_COL];    // [17408, 5120]
+  block_q4_K up_proj[D_FFN * BLOCKS_PER_COL];      // [17408, 5120]
+  block_q4_K down_proj[D_MODEL * (D_FFN / QK_K)];  // [5120, 17408]
 };
 
 // mtp.layers.0's self-attention sub-block is dimensionally identical to a
 // main-model full-attention layer (same ATTN_QZ_DIM/ATTN_KV_DIM/ATTN_Q_DIM),
 // so it reuses GPUFullAttnWeights directly instead of a near-duplicate type.
 struct MTPHeadWeights {
-  float norm_weight[D_MODEL];                      // mtp.norm.weight
-  float pre_fc_norm_embedding[D_MODEL];            // mtp.pre_fc_norm_embedding.weight
-  float pre_fc_norm_hidden[D_MODEL];               // mtp.pre_fc_norm_hidden.weight
-  block_qw fc_weight[D_MODEL * BLOCKS_MTP_FC_IN];  // mtp.fc.weight [5120, 10240]
-  GPUFullAttnWeights attn;                         // mtp.layers.0.{input_layernorm,self_attn.*,post_attention_layernorm}
-  MTPDenseFFNWeights ffn;                          // mtp.layers.0.mlp.*
+  float norm_weight[D_MODEL];                        // mtp.norm.weight
+  float pre_fc_norm_embedding[D_MODEL];              // mtp.pre_fc_norm_embedding.weight
+  float pre_fc_norm_hidden[D_MODEL];                 // mtp.pre_fc_norm_hidden.weight
+  block_q4_K fc_weight[D_MODEL * BLOCKS_MTP_FC_IN];  // mtp.fc.weight [5120, 10240]
+  GPUFullAttnWeights attn;                           // mtp.layers.0.{input_layernorm,self_attn.*,post_attention_layernorm}
+  MTPDenseFFNWeights ffn;                            // mtp.layers.0.mlp.*
 };
 #pragma pack(pop)
 

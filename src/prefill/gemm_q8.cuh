@@ -8,7 +8,7 @@
 #include "include/qwen38_common.hpp"
 #include "include/qwen38_kquant.cuh"
 
-// Int8 prefill GEMM over Q4_K/Q5_K weights, with the activations quantized like decode's Q8_K
+// Int8 prefill GEMM over Q4_K weights, with the activations quantized like decode's Q8_K
 // (one scale per 256 values, round to nearest, |q| <= 127). It computes the decode dot product
 // per 256-value superblock, xd * (d * sum_s sc_s * dot_s - dmin * sum_s m_s * xsum_s), for a
 // whole batch of tokens:
@@ -29,12 +29,10 @@ enum class GemmEpilogue {
 };
 
 // Where the quantized rows live: row n holds the K values of output n, quantized along K.
-template <class B>
-struct QwMatrixOf {
-  const B* rows;
+struct QwMatrix {
+  const block_q4_K* rows;
   int row_stride_blocks;  // blocks between consecutive rows
 };
-using QwMatrix = QwMatrixOf<block_qw>;
 
 // Activations for the int8 GEMM: q[t][k], d[t][k / 256] (scale), and per superblock b the 8
 // sub-block min factors f_s = d * (sum of q over sub-block s) as fp16 pairs: f[t][16 b + s] = hi,
@@ -58,17 +56,11 @@ constexpr int kMT = kWarpTokens / 16;
 constexpr int kNT = 4;
 
 // Raw weight rows in shared memory, one per staged row and step: the block header (16 bytes),
-// for Q5_K the 32 qh bytes, then the step's 64 qs bytes (chunks 2h, 2h+1 of the superblock).
-// The pitch (80 or 112 bytes) keeps the B-fragment reads of 8 rows on distinct banks.
-template <class B>
-constexpr int kRowQh = 16;
-template <class B>
-constexpr int kRowQs = kHasHighBit<B> ? 48 : 16;
-template <class B>
-constexpr int kRowBytes = kRowQs<B> + 64;
-// Q4_K fits 3 stages in shared memory, Q5_K (wider rows) 2.
-template <class B>
-constexpr int kStages = kHasHighBit<B> ? 2 : 3;
+// then the step's 64 qs bytes (chunks 2h, 2h+1 of the superblock).
+// The pitch (80 bytes) keeps the B-fragment reads of 8 rows on distinct banks.
+constexpr int kRowHead = 16;
+constexpr int kRowBytes = kRowHead + 64;
+constexpr int kStages = 3;
 
 // One ring stage, in bytes: what cp.async brings for a step. The int8 X tile has 128-byte rows
 // with the 16-byte chunks XOR-swizzled by row % 8, so ldmatrix is conflict-free. xf covers the
@@ -77,8 +69,7 @@ constexpr int kOffXq = 0;
 constexpr int kOffXf = kOffXq + kBT * kBK;  // [kBT][16] half: the superblock's f (hi, lo)
 constexpr int kOffXd = kOffXf + kBT * 32;   // [kBT] float
 constexpr int kOffWr = kOffXd + kBT * 4;    // [kBW][kRowBytes] raw weight rows
-template <class B>
-constexpr int kStageBytes = kOffWr + kBW * kRowBytes<B>;
+constexpr int kStageBytes = kOffWr + kBW * kRowBytes;
 
 // Scales decoded from the raw headers, double buffered (step kk uses buffer kk % 2).
 constexpr int kOffSc = 0;                    // [kBW][kSub] uint8: the step's 4 sub-block scales
@@ -87,10 +78,9 @@ constexpr int kOffWd = kOffMi + kBW * 8;     // [kBW] float: d
 constexpr int kOffWdm = kOffWd + kBW * 4;    // [kBW] float: dmin
 constexpr int kDecBytes = kOffWdm + kBW * 4;
 
-template <class B>
-constexpr int kSmemBytes = kStages<B> * kStageBytes<B> + 2 * kDecBytes;
-static_assert(kSmemBytes<block_q4_K> <= 101376 && kSmemBytes<block_q5_K> <= 101376, "fits the 99 KiB opt-in shared memory");
-static_assert(kStageBytes<block_q4_K> % 16 == 0 && kStageBytes<block_q5_K> % 16 == 0 && kDecBytes % 16 == 0, "16-byte aligned");
+constexpr int kSmemBytes = kStages * kStageBytes + 2 * kDecBytes;
+static_assert(kSmemBytes <= 101376, "fits the 99 KiB opt-in shared memory");
+static_assert(kStageBytes % 16 == 0 && kDecBytes % 16 == 0, "16-byte aligned");
 
 __device__ __forceinline__ int swz(int row, int byte) {
   return row * kBK + ((((byte >> 4) ^ row) & 7) << 4) + (byte & 15);
@@ -109,9 +99,9 @@ __device__ __forceinline__ void cp_async4(void* dst, const void* src, bool valid
 // Issues step kk's loads into a ring stage and commits them as one group. Zero-filled past the
 // last token and the last row. DUAL: staged rows [0, 64) are w (gate), [64, 128) the same
 // outputs of w2 (up).
-template <bool DUAL, class B>
-__device__ __forceinline__ void issue_step(const XQ& x, const QwMatrixOf<B>& w, const QwMatrixOf<B>& w2, int t0, int n0, int kk,
-                                           int n_tokens, int n_rows, int split, int k_split, uint8_t* stage) {
+template <bool DUAL>
+__device__ __forceinline__ void issue_step(const XQ& x, const QwMatrix& w, const QwMatrix& w2, int t0, int n0, int kk, int n_tokens,
+                                           int n_rows, int split, int k_split, uint8_t* stage) {
   const int tid = threadIdx.x;
 #pragma unroll
   for (int it = 0; it < kBT * (kBK / 16) / kThreads; ++it) {
@@ -129,7 +119,7 @@ __device__ __forceinline__ void issue_step(const XQ& x, const QwMatrixOf<B>& w, 
     const bool valid = t0 + tid < n_tokens;
     cp_async4(stage + kOffXd + tid * 4, valid ? x.d + (size_t)(t0 + tid) * (x.ld / QK_K) + kk / 2 : x.d, valid);
   }
-  constexpr int kChunks = kRowBytes<B> / 16;  // header (+ 2 qh) + 4 qs
+  constexpr int kChunks = kRowBytes / 16;  // header + 4 qs
 #pragma unroll 1
   for (int i = tid; i < kBW * kChunks; i += kThreads) {
     const int r = i / kChunks, c = i % kChunks;
@@ -138,24 +128,23 @@ __device__ __forceinline__ void issue_step(const XQ& x, const QwMatrixOf<B>& w, 
     // >= k_split along K, are w2's.
     const bool k_second = !DUAL && kk / 2 >= k_split;
     const bool second = DUAL ? r >= kBW / 2 : (out_row >= split || k_second);
-    const QwMatrixOf<B>& m = second ? w2 : w;
+    const QwMatrix& m = second ? w2 : w;
     const int row = DUAL || out_row < split ? out_row : out_row - split;
     const int sb = k_second ? kk / 2 - k_split : kk / 2;
     const bool valid = out_row < n_rows;
     const uint8_t* blk = reinterpret_cast<const uint8_t*>(valid ? &m.rows[(size_t)row * m.row_stride_blocks + sb] : m.rows);
-    // Byte offset in the block: the header and qh as they are, then this step's half of qs.
-    const int off = c * 16 < kRowQs<B> ? c * 16 : (int)offsetof(B, qs) + (kk % 2) * 64 + (c * 16 - kRowQs<B>);
-    cp_async16(stage + kOffWr + r * kRowBytes<B> + c * 16, blk + off, valid);
+    // Byte offset in the block: the header as it is, then this step's half of qs.
+    const int off = c * 16 < kRowHead ? c * 16 : (int)offsetof(block_q4_K, qs) + (kk % 2) * 64 + (c * 16 - kRowHead);
+    cp_async16(stage + kOffWr + r * kRowBytes + c * 16, blk + off, valid);
   }
   asm volatile("cp.async.commit_group;\n" ::);
 }
 
 // Decodes step kk's scales (and on even steps the superblock's mins) from the raw headers.
 // Thread -> staged row tid / 2, chunk 2 * (kk % 2) + tid % 2.
-template <class B>
 __device__ __forceinline__ void decode_step(const uint8_t* stage, int kk, uint8_t* dec) {
   const int r = threadIdx.x / 2, part = threadIdx.x % 2;
-  const uint4 head = *reinterpret_cast<const uint4*>(stage + kOffWr + r * kRowBytes<B>);
+  const uint4 head = *reinterpret_cast<const uint4*>(stage + kOffWr + r * kRowBytes);
   uint32_t sc1, m1, sc2, m2;
   chunk_scale_ints(head, 2 * (kk % 2) + part, sc1, m1, sc2, m2);
   *reinterpret_cast<uint16_t*>(dec + kOffSc + r * kSub + 2 * part) = (uint16_t)(sc1 | (sc2 << 8));
@@ -331,16 +320,16 @@ inline void launch_quantize_f16(cudaStream_t s, const __half* src, int lds, int 
 
 // out[t][n] (see GemmEpilogue) = sum over k < K of x[t][k] * w[n][k]. K must be a multiple
 // of 256 and x.ld >= K; n_rows and ldo even. Launch through launch_gemm_q8.
-template <GemmEpilogue EPI, class B>
-__global__ void __launch_bounds__(q8_detail::kThreads, 1) cuda_gemm_q8_kernel(XQ x, int K, int n_tokens, QwMatrixOf<B> w, QwMatrixOf<B> w2,
-                                                                              int n_rows, int split, int k_split, void* out, int ldo) {
+template <GemmEpilogue EPI>
+__global__ void __launch_bounds__(q8_detail::kThreads, 1)
+    cuda_gemm_q8_kernel(XQ x, int K, int n_tokens, QwMatrix w, QwMatrix w2, int n_rows, int split, int k_split, void* out, int ldo) {
   using namespace q8_detail;
   constexpr bool DUAL = EPI == GemmEpilogue::SiluMulF16;
   constexpr int kBN = DUAL ? kBW / 2 : kBW;
-  constexpr int S = kStages<B>;
+  constexpr int S = kStages;
   extern __shared__ __align__(128) uint8_t smem_q8[];
-  uint8_t* const dec0 = smem_q8 + S * kStageBytes<B>;
-  const auto ring = [&](int kk) { return smem_q8 + (kk % S) * kStageBytes<B>; };
+  uint8_t* const dec0 = smem_q8 + S * kStageBytes;
+  const auto ring = [&](int kk) { return smem_q8 + (kk % S) * kStageBytes; };
   const auto dec = [&](int kk) { return dec0 + (kk % 2) * kDecBytes; };
 
   const int t0 = blockIdx.x * kBT;
@@ -378,7 +367,7 @@ __global__ void __launch_bounds__(q8_detail::kThreads, 1) cuda_gemm_q8_kernel(XQ
   }
   asm volatile("cp.async.wait_group %0;\n" ::"n"(S - 2));
   __syncthreads();
-  decode_step<B>(ring(0), 0, dec(0));
+  decode_step(ring(0), 0, dec(0));
   __syncthreads();
 
   for (int kk = 0; kk < k_steps; ++kk) {
@@ -388,7 +377,6 @@ __global__ void __launch_bounds__(q8_detail::kThreads, 1) cuda_gemm_q8_kernel(XQ
       asm volatile("cp.async.commit_group;\n" ::);
     const uint8_t* stage = ring(kk);
     const uint8_t* d = dec(kk);
-    const int jj0 = 2 * (kk % 2);  // the step's first 64-value chunk of the superblock
 
     uint32_t sc[kNT][2];  // 4 sub-block scales (bytes) of each of the thread's rows
 #pragma unroll
@@ -407,20 +395,11 @@ __global__ void __launch_bounds__(q8_detail::kThreads, 1) cuda_gemm_q8_kernel(XQ
 #pragma unroll
       for (int j = 0; j < kNT; ++j) {
         // B fragment: row lane/4 of the n-tile, k = 4*(lane%4) .. +3 and 16 + that, from the raw qs.
-        const uint8_t* wrow = stage + kOffWr + (tile_row(j) + lane / 4) * kRowBytes<B>;
-        const uint32_t q0 = *reinterpret_cast<const uint32_t*>(wrow + kRowQs<B> + c * 32 + 4 * (lane % 4));
-        const uint32_t q1 = *reinterpret_cast<const uint32_t*>(wrow + kRowQs<B> + c * 32 + 16 + 4 * (lane % 4));
+        const uint8_t* wrow = stage + kOffWr + (tile_row(j) + lane / 4) * kRowBytes;
+        const uint32_t q0 = *reinterpret_cast<const uint32_t*>(wrow + kRowHead + c * 32 + 4 * (lane % 4));
+        const uint32_t q1 = *reinterpret_cast<const uint32_t*>(wrow + kRowHead + c * 32 + 16 + 4 * (lane % 4));
         uint32_t blo[2] = {q0 & 0x0F0F0F0Fu, q1 & 0x0F0F0F0Fu};
         uint32_t bhi[2] = {(q0 >> 4) & 0x0F0F0F0Fu, (q1 >> 4) & 0x0F0F0F0Fu};
-        if constexpr (kHasHighBit<B>) {
-          const int jj = jj0 + c;
-          const uint32_t e0 = *reinterpret_cast<const uint32_t*>(wrow + kRowQh<B> + 4 * (lane % 4));
-          const uint32_t e1 = *reinterpret_cast<const uint32_t*>(wrow + kRowQh<B> + 16 + 4 * (lane % 4));
-          blo[0] |= ((e0 >> (2 * jj)) & 0x01010101u) << 4;
-          blo[1] |= ((e1 >> (2 * jj)) & 0x01010101u) << 4;
-          bhi[0] |= ((e0 >> (2 * jj + 1)) & 0x01010101u) << 4;
-          bhi[1] |= ((e1 >> (2 * jj + 1)) & 0x01010101u) << 4;
-        }
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           const int s = 2 * c + h;
@@ -487,7 +466,7 @@ __global__ void __launch_bounds__(q8_detail::kThreads, 1) cuda_gemm_q8_kernel(XQ
 
     asm volatile("cp.async.wait_group %0;\n" ::"n"(S - 2));
     __syncthreads();  // step kk + 1 has arrived; everyone is done with step kk's stage and scales
-    if (kk + 1 < k_steps) decode_step<B>(ring(kk + 1), kk + 1, dec(kk + 1));
+    if (kk + 1 < k_steps) decode_step(ring(kk + 1), kk + 1, dec(kk + 1));
     __syncthreads();
   }
 
@@ -522,19 +501,19 @@ __global__ void __launch_bounds__(q8_detail::kThreads, 1) cuda_gemm_q8_kernel(XQ
 // out[t][n] (see GemmEpilogue). SiluMulF16: w gate, w2 up. Otherwise rows n >= split come from w2
 // (row n - split): two matrices with the same input in one launch; or, with k_split (in
 // superblocks), w covers K up to k_split and w2 the rest: two matrices summed into one output.
-template <GemmEpilogue EPI, class B = block_qw>
-void launch_gemm_q8(cudaStream_t stream, const XQ& x, int K, int n_tokens, const QwMatrixOf<B>& w, const QwMatrixOf<B>& w2, int n_rows,
-                    void* out, int ldo, int split = -1, int k_split = -1) {
+template <GemmEpilogue EPI>
+void launch_gemm_q8(cudaStream_t stream, const XQ& x, int K, int n_tokens, const QwMatrix& w, const QwMatrix& w2, int n_rows, void* out,
+                    int ldo, int split = -1, int k_split = -1) {
   constexpr int kBN = EPI == GemmEpilogue::SiluMulF16 ? q8_detail::kBW / 2 : q8_detail::kBW;
-  constexpr int kSmem = q8_detail::kSmemBytes<B>;
+  constexpr int kSmem = q8_detail::kSmemBytes;
   static bool configured = false;
   if (!configured) {
-    cudaFuncSetAttribute(cuda_gemm_q8_kernel<EPI, B>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+    cudaFuncSetAttribute(cuda_gemm_q8_kernel<EPI>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
     configured = true;
   }
   const dim3 grid((n_tokens + q8_detail::kBT - 1) / q8_detail::kBT, (n_rows + kBN - 1) / kBN);
-  cuda_gemm_q8_kernel<EPI, B><<<grid, q8_detail::kThreads, kSmem, stream>>>(x, K, n_tokens, w, w2, n_rows, split < 0 ? n_rows : split,
-                                                                            k_split < 0 ? K / QK_K : k_split, out, ldo);
+  cuda_gemm_q8_kernel<EPI><<<grid, q8_detail::kThreads, kSmem, stream>>>(x, K, n_tokens, w, w2, n_rows, split < 0 ? n_rows : split,
+                                                                         k_split < 0 ? K / QK_K : k_split, out, ldo);
 }
 
 }  // namespace qwen38

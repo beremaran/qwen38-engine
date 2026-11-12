@@ -10,7 +10,7 @@ int main(int argc, char** argv) {
   using namespace qwen38;
   int max_layers = (argc > 1) ? std::atoi(argv[1]) : N_LAYERS;
   const std::string out_dir = (argc > 2) ? argv[2] : kRepackedDir;
-  printf("=== Qwen 3.8 27B Multi-Shard Offline Repacker (%s, %d / %d Layers) ===\n", QWEN38_QUANT_NAME, max_layers, N_LAYERS);
+  printf("=== Qwen 3.8 27B Multi-Shard Offline Repacker (Q4_K, %d / %d Layers) ===\n", max_layers, N_LAYERS);
 
   make_dirs(out_dir);
 
@@ -165,7 +165,7 @@ int main(int argc, char** argv) {
 
     // 3. The cold down_proj again, row = output, quantized along the cold neurons in slice order:
     // prefill's int8 GEMM needs scales that run along K.
-    std::vector<block_qw> cold_down((size_t)D_MODEL * BLOCKS_CPU_SLICE);
+    std::vector<block_q4_K> cold_down((size_t)D_MODEL * BLOCKS_CPU_SLICE);
 #pragma omp parallel for schedule(static)
     for (int r = 0; r < D_MODEL; ++r) {
       float buf[QK_K];
@@ -178,7 +178,7 @@ int main(int argc, char** argv) {
 
     fwrite(layer_gpu_ffn, sizeof(GPUFFNWeights), 1, f_gpu);
     fwrite(layer_cpu_packets.data(), sizeof(NeuronPacket), D_FFN_CPU_SLICE, f_cpu);
-    fwrite(cold_down.data(), sizeof(block_qw), cold_down.size(), f_down);
+    fwrite(cold_down.data(), sizeof(block_q4_K), cold_down.size(), f_down);
     total_gpu_bytes += sizeof(GPUFFNWeights);
     total_cpu_bytes += D_FFN_CPU_SLICE * sizeof(NeuronPacket);
 

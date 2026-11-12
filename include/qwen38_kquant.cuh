@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-// Device helpers for the Q4_K / Q5_K block header (d, dmin, 12 packed 6-bit scale and min bytes),
+// Device helpers for the Q4_K block header (d, dmin, 12 packed 6-bit scale and min bytes),
 // shared by the prefill GEMMs and the decode kernels that read whole uint4 headers.
 
 namespace qwen38 {

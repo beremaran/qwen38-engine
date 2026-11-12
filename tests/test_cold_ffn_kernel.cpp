@@ -1,5 +1,5 @@
 // CPU test of the cold FFN, against a scalar dequantize-then-multiply reference on
-// random packets of the build's weight quant (Q4_K or Q5_K).
+// random packets of the build's weight quant (Q4_K).
 //
 // Kernel cases call zen4_cold_ffn_up on a prefix and zen4_cold_ffn_down for the rest,
 // for every way a token can enter them: gate zero, product under the 1e-4 filter,
@@ -40,8 +40,7 @@ float from_half(uint16_t h) {
 }
 
 // The reference decoder follows the block layout, not the kernel's code paths.
-template <class B>
-void dequantize(const B& blk, float* out) {
+void dequantize(const block_q4_K& blk, float* out) {
   const float d = from_half(blk.d), dmin = from_half(blk.dmin);
   for (int chunk = 0; chunk < 4; ++chunk) {
     for (int half = 0; half < 2; ++half) {
@@ -50,22 +49,17 @@ void dequantize(const B& blk, float* out) {
       get_scale_min_k4(is, blk.scales, &sc, &m);
       for (int i = 0; i < 32; ++i) {
         const int nib = half == 0 ? (blk.qs[chunk * 32 + i] & 0xF) : (blk.qs[chunk * 32 + i] >> 4);
-        int hi = 0;
-        if constexpr (kHasHighBit<B>) hi = (blk.qh[i] >> is) & 1;
-        out[chunk * 64 + half * 32 + i] = d * sc * float(nib | (hi << 4)) - dmin * m;
+        out[chunk * 64 + half * 32 + i] = d * sc * float(nib) - dmin * m;
       }
     }
   }
 }
 
-template <class B>
-void random_block(std::mt19937& rng, B& blk, float scale) {
+void random_block(std::mt19937& rng, block_q4_K& blk, float scale) {
   std::uniform_real_distribution<float> u(0.5f, 1.0f);
   blk.d = to_half(scale * u(rng) / 31.0f / 63.0f);
   blk.dmin = to_half(scale * u(rng) / 63.0f);
   for (auto& b : blk.scales) b = uint8_t(rng());
-  if constexpr (kHasHighBit<B>)
-    for (auto& b : blk.qh) b = uint8_t(rng());
   for (auto& b : blk.qs) b = uint8_t(rng());
 }
 

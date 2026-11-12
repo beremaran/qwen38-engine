@@ -1,5 +1,5 @@
 # Run with `make lint`. Disabled checks and why:
-# - bugprone-signed-bitwise: Q5_K/Q8_K bit unpacking works on signed ints by design.
+# - bugprone-signed-bitwise: Q4_K/Q8_K bit unpacking works on signed ints by design.
 # - bugprone-implicit-widening-of-multiplication-result: index products here are bounded far below 2^31.
 # - performance-enum-size: enum width has no effect on this code.
 # - bugprone-random-generator-seed: tests seed on purpose so failures reproduce.

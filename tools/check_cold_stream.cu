@@ -30,7 +30,7 @@ namespace {
 
 constexpr int NT = N_SPEC_DRAFT;
 
-void random_block(std::mt19937& rng, block_qw& b) {
+void random_block(std::mt19937& rng, block_q4_K& b) {
   uint8_t* raw = reinterpret_cast<uint8_t*>(&b);
   for (size_t i = 0; i < sizeof(b); ++i) raw[i] = uint8_t(rng());
   b.d = fp32_to_fp16(0.002f + 0.001f * float(rng() % 7));
@@ -50,7 +50,7 @@ void make_x(std::mt19937& rng, block_q8_K* x, int kind) {
   }
 }
 
-int run(const NeuronPacket* d_layer, const SlotPtrs<block_q8_K>& d_x, const block_qw* d_gate, float* d_part, float* d_zero_cpu,
+int run(const NeuronPacket* d_layer, const SlotPtrs<block_q8_K>& d_x, const block_q4_K* d_gate, float* d_part, float* d_zero_cpu,
         const SlotPtrs<float>& d_y, std::vector<float> (&got)[NT]) {
   for (int t = 0; t < NT; ++t) CUDA_OK(cudaMemset(d_y.p[t], 0, D_MODEL * sizeof(float)));
   launch_cold_stream_ffn(0, d_layer, d_gate, d_x, d_part);
@@ -83,7 +83,7 @@ int main() {
 
   std::vector<block_q8_K> x(NT * BLOCKS_PER_COL);
   for (int t = 0; t < NT; ++t) make_x(rng, &x[t * BLOCKS_PER_COL], t == 1 ? 1 : t == 2 ? 2 : 0);
-  std::vector<block_qw> gate((size_t)D_FFN_CPU_SLICE * BLOCKS_PER_COL);
+  std::vector<block_q4_K> gate((size_t)D_FFN_CPU_SLICE * BLOCKS_PER_COL);
   for (auto& b : gate) random_block(rng, b);
 
   SlotPtrs<block_q8_K> d_x;
@@ -93,10 +93,10 @@ int main() {
     CUDA_OK(cudaMemcpy(d_x.p[t], &x[t * BLOCKS_PER_COL], BLOCKS_PER_COL * sizeof(block_q8_K), cudaMemcpyHostToDevice));
     CUDA_OK(cudaMalloc(&d_y.p[t], D_MODEL * sizeof(float)));
   }
-  block_qw* d_gate;
+  block_q4_K* d_gate;
   float *d_part, *d_zero_cpu;
-  CUDA_OK(cudaMalloc(&d_gate, gate.size() * sizeof(block_qw)));
-  CUDA_OK(cudaMemcpy(d_gate, gate.data(), gate.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
+  CUDA_OK(cudaMalloc(&d_gate, gate.size() * sizeof(block_q4_K)));
+  CUDA_OK(cudaMemcpy(d_gate, gate.data(), gate.size() * sizeof(block_q4_K), cudaMemcpyHostToDevice));
   CUDA_OK(cudaMalloc(&d_part, (size_t)kColdStreamGroups * NT * D_MODEL * sizeof(float)));
   CUDA_OK(cudaMalloc(&d_zero_cpu, 8 * NT * D_MODEL * sizeof(float)));
   CUDA_OK(cudaMemset(d_zero_cpu, 0, 8 * NT * D_MODEL * sizeof(float)));

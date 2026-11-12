@@ -40,7 +40,7 @@ static float rnd(int i) {
 // Fills a [rows, cols] row-major matrix with synthetic values, quantizes
 // each row to the weight quant, and fills `dequant` with the exact values the GPU's
 // warp-dot will see (so the CPU reference reads the same lossy data).
-static void make_qw_matrix(int rows, int cols, int seed, std::vector<block_qw>& qw, std::vector<float>& dequant) {
+static void make_qw_matrix(int rows, int cols, int seed, std::vector<block_q4_K>& qw, std::vector<float>& dequant) {
   const int blocks_per_row = cols / QK_K;
   qw.resize((size_t)rows * blocks_per_row);
   dequant.resize((size_t)rows * cols);
@@ -49,7 +49,7 @@ static void make_qw_matrix(int rows, int cols, int seed, std::vector<block_qw>& 
     std::vector<float> row(cols);
     for (int c = 0; c < cols; ++c) row[c] = rnd(seed + r * cols + c) * 0.3f;
     for (int b = 0; b < blocks_per_row; ++b) {
-      block_qw blk;
+      block_q4_K blk;
       quantize_block(row.data() + b * QK_K, &blk);
       qw[(size_t)r * blocks_per_row + b] = blk;
       dequantize_block(&blk, dequant.data() + (size_t)r * cols + b * QK_K);
@@ -86,7 +86,7 @@ static void cpu_matvec_qw(const float* dequant, int rows, int cols, const float*
 
 int main() {
   // --- synthesize MTPHeadWeights-equivalent tensors ---
-  std::vector<block_qw> fc_qw, qp_qw, kp_qw, vp_qw, op_qw, gate_qw, up_qw, down_qw;
+  std::vector<block_q4_K> fc_qw, qp_qw, kp_qw, vp_qw, op_qw, gate_qw, up_qw, down_qw;
   std::vector<float> fc_dq, qp_dq, kp_dq, vp_dq, op_dq, gate_dq, up_dq, down_dq;
   make_qw_matrix(D_MODEL, MTP_FC_IN_DIM, 1, fc_qw, fc_dq);
   make_qw_matrix(ATTN_QZ_DIM, D_MODEL, 2, qp_qw, qp_dq);
@@ -122,18 +122,18 @@ int main() {
   CUDA_CHECK(cudaMalloc(&w, sizeof(MTPHeadWeights)));
   CUDA_CHECK(cudaMemcpy(&w->pre_fc_norm_hidden, pre_fc_norm_hidden.data(), D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(&w->pre_fc_norm_embedding, pre_fc_norm_embedding.data(), D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(w->fc_weight, fc_qw.data(), fc_qw.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w->fc_weight, fc_qw.data(), fc_qw.size() * sizeof(block_q4_K), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(&w->attn.input_layernorm, input_layernorm.data(), D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(&w->attn.post_attn_layernorm, post_attn_layernorm.data(), D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(w->attn.q_proj, qp_qw.data(), qp_qw.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(w->attn.k_proj, kp_qw.data(), kp_qw.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(w->attn.v_proj, vp_qw.data(), vp_qw.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(w->attn.o_proj, op_qw.data(), op_qw.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w->attn.q_proj, qp_qw.data(), qp_qw.size() * sizeof(block_q4_K), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w->attn.k_proj, kp_qw.data(), kp_qw.size() * sizeof(block_q4_K), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w->attn.v_proj, vp_qw.data(), vp_qw.size() * sizeof(block_q4_K), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w->attn.o_proj, op_qw.data(), op_qw.size() * sizeof(block_q4_K), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(&w->attn.q_norm, q_norm.data(), ATTN_HEAD_DIM * sizeof(float), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(&w->attn.k_norm, k_norm.data(), ATTN_HEAD_DIM * sizeof(float), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(w->ffn.gate_proj, gate_qw.data(), gate_qw.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(w->ffn.up_proj, up_qw.data(), up_qw.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(w->ffn.down_proj, down_qw.data(), down_qw.size() * sizeof(block_qw), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w->ffn.gate_proj, gate_qw.data(), gate_qw.size() * sizeof(block_q4_K), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w->ffn.up_proj, up_qw.data(), up_qw.size() * sizeof(block_q4_K), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(w->ffn.down_proj, down_qw.data(), down_qw.size() * sizeof(block_q4_K), cudaMemcpyHostToDevice));
 
   float *d_hidden_in, *d_embed_in, *d_concat_buf, *d_cur, *d_cur_norm, *d_qz_buf, *d_kv_buf;
   float *d_attn_out, *d_mid_buf, *d_out;
