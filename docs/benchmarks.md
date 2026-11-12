@@ -182,7 +182,7 @@ All values are GiB (1 GiB = 1,024 MiB). The GPU has 16,026 MiB (15.65 GiB) in to
 
 ### Why decode is this fast, and what limits it
 
-Each decode step reads all weights once. The attention, DeltaNet and the hot half of each FFN are in VRAM. The cold FFN neurons are in host RAM; 8 CPU cores compute part of them, and the GPU streams another part over PCIe. The CPU part is limited by DRAM bandwidth. The engine keeps 12,800 of 17,408 FFN neurons per layer on the GPU, so the CPU cores and the PCIe stream read the other 4,608 neurons per layer. MTP verifies 3 drafts in the same weight pass, which gives about 2.2 tokens per step on these prompts.
+Each decode step reads all weights once. The attention, DeltaNet and the hot half of each FFN are in VRAM. The cold FFN neurons are in host RAM; 8 CPU cores compute part of them, and the GPU streams another part over PCIe. The CPU part is limited by DRAM bandwidth. The engine keeps 12,800 of 17,408 FFN neurons per layer on the GPU, so the CPU cores and the PCIe stream read the other 4,608 neurons per layer. MTP verifies 3 drafts in the same weight pass, which gives about 2.3 tokens per step on these prompts (median 2.28).
 
 ## Task evals
 
