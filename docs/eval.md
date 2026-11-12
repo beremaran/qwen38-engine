@@ -1,0 +1,68 @@
+# Run the task evals
+
+This guide shows how to run the task evals in [benchmarks.md](benchmarks.md) and where to keep their data.
+
+## Keep all data in `eval-data/`
+
+`eval-data/` is in the repository root and Git ignores it. Put every eval run there: the lm-evaluation-harness output, the server log, and any replay of single questions. A result in `benchmarks.md` must have its raw samples and server log in this folder.
+
+```
+eval-data/
+  venv/                       lm-evaluation-harness install
+  <task>/<run>/               one folder for each run
+    results_*.json            scores from lm_eval
+    samples_*.jsonl           one line for each question (needs --log_samples)
+    server.log                stderr of qwen38_server for the run
+    replay-*.jsonl            single questions that were run again
+```
+
+The MMLU-Pro runs in `benchmarks.md` are in `eval-data/mmlu-pro/`: `run1-4096` is the first run (4,096 tokens, default regex) and `run2-16384` is the final run.
+
+## Set up
+
+```sh
+python3 -m venv eval-data/venv
+eval-data/venv/bin/pip install "lm-eval[api]==0.4.13"
+```
+
+## MMLU-Pro answer regex
+
+The default regex of the `mmlu_pro` task does not read "The answer is **(D)**." because of the bold marks. Change it in the installed task file before you run:
+
+```sh
+sed -i "s/regex_pattern: 'answer is .*/regex_pattern: 'answer is[\\\\s*]*\\\\(?([ABCDEFGHIJ])\\\\)?'/" \
+  eval-data/venv/lib/python3*/site-packages/lm_eval/tasks/mmlu_pro/_default_template_yaml
+```
+
+Check that the file now shows `answer is[\s*]*\(?([ABCDEFGHIJ])\)?`. This edit is lost when you reinstall the package.
+
+## Run MMLU-Pro
+
+1. Start the server with the same quant as the row in `benchmarks.md`, and write its log to the run folder:
+
+   ```sh
+   mkdir -p eval-data/mmlu-pro/run3
+   QUANT=Q4_K make server
+   ./bin/Q4_K/qwen38_server --port 8338 --reasoning low 2> eval-data/mmlu-pro/run3/server.log
+   ```
+
+2. Run the harness (20 questions for each of the 14 subjects, 280 in total):
+
+   ```sh
+   eval-data/venv/bin/lm_eval --model local-chat-completions \
+     --model_args base_url=http://127.0.0.1:8338/v1/chat/completions,model=qwen3.8-27b,num_concurrent=1,tokenized_requests=False \
+     --apply_chat_template --fewshot_as_multiturn \
+     --tasks mmlu_pro --num_fewshot 5 --limit 20 --log_samples \
+     --output_path eval-data/mmlu-pro/run3 \
+     --gen_kwargs temperature=1.0,top_p=0.95,top_k=20,max_gen_toks=16384,seed=1
+   ```
+
+   The run takes about 1.5 hours at 16,384 tokens (one request at a time, about 20 s for each).
+
+3. Check the server log. Count lines with `done      length`. A `length` line means an answer reached the token limit.
+
+4. Find the answers with no letter: a line of a `samples_*.jsonl` file with `filtered_resps` equal to `["[invalid]"]`. Read each one before you write about it in `benchmarks.md`.
+
+## Other tasks
+
+The IFEval command is in [benchmarks.md](benchmarks.md#task-evals). GSM8K uses the same `--model` and `--model_args`, with `--tasks gsm8k_cot_llama`, `--num_fewshot 8` and `--limit 250`.

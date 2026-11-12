@@ -177,6 +177,8 @@ Each decode step reads all weights once. The attention, DeltaNet and the hot hal
 
 ## Task evals
 
+To run these evals again, and for the place of the raw samples and logs (`eval-data/`), see [eval.md](eval.md).
+
 These show that the whole server path (chat template, reasoning parser, sampler, stop sequences) gives a working model. They are not a comparison with the model card: the card uses long thinking, and these runs use thinking off or reasoning low, to fit the time budget.
 
 Engine Q4_K, commit `3b5e608`, lm-evaluation-harness 0.4.13 (`local-chat-completions`, `--apply_chat_template`) against the server, one request at a time.

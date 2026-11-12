@@ -5,3 +5,4 @@ repacked.*/
 bin/
 build/
 **/*repomix*
+eval-data/
