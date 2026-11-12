@@ -204,6 +204,8 @@ All 22 answers were examined in the saved per-sample logs. The 16 answers with e
 
 So the harness regex did miss 6 answers, and 4 of them were right. The claim "not a parser fault" holds only for the 16 empty answers: for those, the replay shows a token limit (10) or the model ending its turn inside thinking (6). If the 6 regex misses were read correctly, the score would be 215 of 280 (76.8%). If the 4 right letters in thinking were also counted, it would be 219 of 280 (78.2%). The result stays 211 of 280.
 
+**Replay of the 10 truncated answers with a 32,768-token limit.** Same prompt, same sampling, seed 1, engine Q4_K. All 10 ended by themselves, after 4,879 to 9,756 tokens, so a 16,384-token limit gives the same result. The letter was read by hand from the last "The answer is" line. 6 of 10 are right (business 16, chemistry 16, chemistry 19, computer science 6, engineering 5, engineering 6) and 4 are wrong. With these 6, the score would be 217 of 280 (77.5%). One of the 6 ends "**(A)**", which the harness regex also does not read. The 4,096-token limit therefore cost up to 6 questions (2.1 points). This was a replay of 10 questions, not a full run at the larger limit, so the table above is not changed.
+
 ```sh
 lm_eval --model local-chat-completions \
   --model_args base_url=http://127.0.0.1:8338/v1/chat/completions,model=qwen3.8-27b,num_concurrent=1,tokenized_requests=False \
