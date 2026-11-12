@@ -117,7 +117,7 @@ The server keeps the reasoning of finished turns. It puts the reasoning back whe
 | Limit | Value |
 |---|---|
 | Context | 262144 tokens (`--max-context`) |
-| Prefill speed | about 900 tokens per second at short context, falling as the context grows (see "Long context") |
+| Prefill speed | about 2,000 to 2,400 tokens per second for prompts of 5k to 30k tokens (measured 2026-11-10, see the table under "Weight quant"), falling as the context grows: 803 tokens per second at 245k tokens ([benchmarks.md](benchmarks.md#prefill-tokens-per-second-time-to-first-token)) |
 | Decode speed | about 15 to 16 tokens per second at short context (dense, MTP on) |
 
 ## KV cache and prefill
