@@ -185,9 +185,24 @@ Engine Q4_K, commit `3b5e608`, lm-evaluation-harness 0.4.13 (`local-chat-complet
 |---|---|---|
 | IFEval, all 541 prompts | Thinking off; T 0.7, top-p 0.8, top-k 20, presence penalty 1.5; seed 1 | Prompt strict 81.5% ± 1.7, prompt loose 85.0% ± 1.5; instruction strict 87.1%, loose 89.9% |
 | GSM8K (`gsm8k_cot_llama`, first 250, 8-shot) | Thinking off; same sampling; seeds 1, 2, 3 | 94.4%, 95.6%, 95.2% (each ± 1.4) |
-| MMLU-Pro (first 20 per subject, 280, 5-shot as turns) | Reasoning low; T 1.0, top-p 0.95, top-k 20; at most 4,096 tokens; seed 1 | 75.4% ± 2.5 |
+| MMLU-Pro (first 20 per subject, 280, 5-shot as turns) | Reasoning low; T 1.0, top-p 0.95, top-k 20; at most 4,096 tokens; seed 1 | 75.4% ± 2.5 on all 280; 81.8% on the 258 readable answers (see below) |
 
-MMLU-Pro: 22 of 280 answers have no letter that the harness can read and count as wrong. 10 reached the 4,096-token limit while thinking, 6 ended with no answer text, and 6 had text the harness regex did not read. A replay of one of the 6 empty answers, with the same seed and no stop sequence, gives the same result: the model writes "So the answer is F." inside its thinking and then ends the turn. So this is model behavior at reasoning low, not a parser fault.
+MMLU-Pro: 22 of 280 answers have no letter that the harness can read. They count as wrong. The table shows the score both ways.
+
+| Score | Correct | Total | Share |
+|---|---|---|---|
+| All answers (the number in the table above) | 211 | 280 | 75.4% |
+| Readable answers only | 211 | 258 | 81.8% |
+
+All 22 answers were examined in the saved per-sample logs. The 16 answers with empty text were run again with the same prompt, seed 1 and 4,096 tokens, to learn why they are empty.
+
+| Class | Count | What it is | Letter in the text or thinking |
+|---|---|---|---|
+| Truncation | 10 | Thinking reached the 4,096-token limit. No answer text. | None. The final answer is not known. |
+| Turn ended inside thinking | 6 | The model ends its turn with no answer text. The server returns the thinking as reasoning. | 4 right, 1 wrong, 1 none |
+| Parser miss | 6 | The text ends "The answer is **(D)**." The bold marks stop the harness regex. | 4 right, 2 wrong |
+
+So the harness regex did miss 6 answers, and 4 of them were right. The claim "not a parser fault" holds only for the 16 empty answers: for those, the replay shows a token limit (10) or the model ending its turn inside thinking (6). If the 6 regex misses were read correctly, the score would be 215 of 280 (76.8%). If the 4 right letters in thinking were also counted, it would be 219 of 280 (78.2%). The result stays 211 of 280.
 
 ```sh
 lm_eval --model local-chat-completions \
