@@ -1,6 +1,6 @@
 # Benchmarks
 
-This page gives the evidence for the claims in the README: how close the engine is to the BF16 model, how fast it is, and what it costs. Every number has its commit and sample size. The fidelity, MTP and task-eval sections give the exact commands. The speed, retrieval and robustness sections describe the method; their clients were one-off scripts and are not in the repository. The raw result files are not in the repository either (they are large).
+This page gives the evidence for the claims in the README: how close the engine is to the BF16 model, how fast it is, and what it costs. Every engine number has its commit and sample size. The fidelity, MTP and task-eval sections give the exact commands. The speed, retrieval and robustness sections describe the method; their clients were one-off scripts and are not in the repository, so these runs cannot be run again from this repository. The per-run results of the speed, retrieval and robustness runs are in [`docs/data/`](data/), one line for each request. The large fidelity files (for example the 53 MB BF16 reference of the short-context run) are not in the repository.
 
 All results are from one machine:
 
@@ -24,7 +24,7 @@ The machine was idle during the runs: no VM, no other GPU program.
 | Does quality hold at long context? | Mostly. Top-1 agreement stays at about 92% and KL at about 0.02 from 8k to 258k (KL 0.0200 at 8k, 0.0207 at 32k, 0.0244 at 128k, 0.0221 at 258k). The rise from 8k to 128k also happens with exact attention (0.0242 at 128k), so sparse attention does not cause it; at 258k sparse and exact attention are equal within the noise (0.0221 and 0.0216). Each depth scores different text, so part of the trend can be a text effect. This test is weak for long-range retrieval: the scored 2,048 tokens continue the same text, so nearby tokens decide most of them. Only the needle test checks distant tokens: it finds 15 of 15 needles up to 240k tokens (one sample per cell). |
 | Is the server stable? | 989 mixed requests (698 client records) in 60 minutes with 0 errors, no VRAM growth, and correct 400 answers for bad input. RSS grew 43 MiB in the first 36 minutes and then stayed flat. |
 | Does MTP speculation change the output? | No measurable change: a chi-square test of 3000 samples per mode gives p = 0.20 to 0.44. Limit: the power of this test is not measured (no run with a deliberately wrong verifier), so a small change could pass. See [MTP](#mtp-speculative-sampling). |
-| How fast is it? | Decode at 4k context: 35.4 tok/s. llama.cpp Q4_K_M on the same machine and context: 5.6 tok/s (12.9 with a 40k context). At 245k: 19.1 against 2.2 tok/s. Two cautions: the engine uses MTP speculation and llama.cpp does not (see [Speed](#speed)); and the engine is less accurate than llama.cpp Q4_K_M, so the pair is not at equal quality. |
+| How fast is it? | Decode at 4k context: 35.4 tok/s. llama.cpp Q4_K_M on the same machine and context: 5.6 tok/s (12.9 with a 40k context). At 245k: 19.1 against 2.2 tok/s. Two cautions: the engine uses MTP speculation and llama.cpp does not (see [Speed](#speed)); and the engine is less accurate than llama.cpp Q4_K_M, so the pair is not at equal quality. The client scripts are not in the repository, so the speed runs cannot be run again; the per-run data is in [`docs/data/`](data/). |
 
 ## Fidelity against BF16
 
@@ -93,7 +93,7 @@ A check in the style of RULER `niah_multikey`: 4 sentences "The special magic nu
 | 130,731 | 5 | 0 | 111 s |
 | 239,648 | 5 | 0 | 295 s |
 
-This is a small check (15 requests), not a full RULER run.
+This is a small check (15 requests), not a full RULER run. Per-request data: [needle.jsonl](data/needle.jsonl).
 
 ### Commands
 
@@ -152,7 +152,9 @@ The client sends streaming OpenAI chat requests to the server: thinking off, tem
 | Decode | (output tokens − 1) / time from the first to the last streamed token |
 | Prefill | prompt tokens / time to the first token (TTFT) |
 
-Runs: 10 per depth up to 33k, 5 at 131k, 3 at 245k. The tables give the median; the decode range is min–max.
+Runs: 10 per depth up to 33k, 5 at 131k, 3 at 245k, for the engine and for each llama.cpp setting (the 40k setting stops at 33k). The tables give the median; the decode range is min–max. Per-run data: [engine_q4k.jsonl](data/engine_q4k.jsonl), [llama_q4km.jsonl](data/llama_q4km.jsonl), [llama40k_q4km.jsonl](data/llama40k_q4km.jsonl). Each line has the prompt tokens, `output_tokens`, TTFT and the decode and prefill speed of one request.
+
+The output token count is the server's own count (`output N` in the engine's server log, `eval time … / N tokens` in llama-server's log), not a count of streamed chunks. The client's `output_tokens` is equal to it in 38 of 38 engine runs, 38 of 38 llama.cpp runs (262k context) and 30 of 30 llama.cpp runs (40k context). So MTP bursts do not change the decode figure.
 
 llama.cpp runs `llama-server` with `-c 262144 -fa on -ctk q8_0 -ctv q8_0 --fit on --fit-target 1024 -b 2048 -ub 2048 --jinja -np 1`. `--fit` chooses how many layers go to the GPU; the number of layers is not in the server logs. The thread count is 8 (`n_threads = 8` in every server log). `--mmap` is not set, so the llama.cpp default applies. The KV cache is 8-bit, as in the engine. llama.cpp also ran with `-c 40960`: a smaller KV cache leaves VRAM for more layers, which is a better case for short prompts. Only `-c` changed between the two runs. No `-ngl`, `-t` or `-ot` sweep was made, so neither run is a tuned baseline. llama.cpp loads the MTP tensors but does not use them, so it has no speculative decoding.
 
@@ -160,15 +162,15 @@ llama.cpp runs `llama-server` with `-c 262144 -fa on -ctk q8_0 -ctv q8_0 --fit o
 
 | Prompt tokens | engine Q4_K | llama.cpp Q4_K_M (262k ctx) | llama.cpp Q4_K_M (40k ctx) |
 |---|---|---|---|
-| 107 | 37.3 (33.9–41.2) | 5.72 | 13.2 |
-| 4,054 | 35.4 (34.2–37.2) | 5.55 | 12.9 |
-| 33,478 | 29.7 (28.3–33.3) | 4.64 | 11.4 |
-| 130,661 | 24.6 (21.2–28.5) | 3.04 | – |
-| 244,581 | 19.1 (18.7–19.6) | 2.17 | – |
+| 107 | 37.3 (33.9–41.2) | 5.72 (5.69–5.76) | 13.2 (12.7–13.2) |
+| 4,054 | 35.4 (34.2–37.2) | 5.55 (5.50–5.55) | 12.9 (12.7–12.9) |
+| 33,478 | 29.7 (28.3–33.3) | 4.64 (4.62–4.66) | 11.4 (11.3–11.4) |
+| 130,661 | 24.6 (21.2–28.5) | 3.04 (3.03–3.04) | – |
+| 244,581 | 19.1 (18.7–19.6) | 2.17 (2.17–2.17) | – |
 
 The engine's spread comes from MTP: the share of accepted drafts depends on the text and on the sampling settings (32% to 59% of drafts per request here, at temperature 1.0; a lower temperature or more predictable text gives more). llama.cpp's speed varied little between runs at a fixed depth.
 
-MTP is part of the engine and cannot be turned off in the server, so the speed without MTP is not measured. The median was 2.28 tokens per step.
+MTP is part of the engine and cannot be turned off in the server, so the speed without MTP is not measured. The median was 2.29 tokens per step (38 requests, from the `tokens/step` value of each request in the server log).
 
 ### Prefill, tokens per second (time to first token)
 
@@ -190,7 +192,7 @@ All values are GiB (1 GiB = 1,024 MiB). The GPU has 16,026 MiB (15.65 GiB) in to
 
 ### Why decode is this fast, and what limits it
 
-Each decode step reads all weights once. The attention, DeltaNet and the hot half of each FFN are in VRAM. The cold FFN neurons are in host RAM; 8 CPU cores compute part of them, and the GPU streams another part over PCIe. The CPU part is limited by DRAM bandwidth. The engine keeps 12,800 of 17,408 FFN neurons per layer on the GPU, so the CPU cores and the PCIe stream read the other 4,608 neurons per layer. MTP verifies 3 drafts in the same weight pass, which gives about 2.3 tokens per step on these prompts (median 2.28).
+Each decode step reads all weights once. The attention, DeltaNet and the hot half of each FFN are in VRAM. The cold FFN neurons are in host RAM; 8 CPU cores compute part of them, and the GPU streams another part over PCIe. The CPU part is limited by DRAM bandwidth. The engine keeps 12,800 of 17,408 FFN neurons per layer on the GPU, so the CPU cores and the PCIe stream read the other 4,608 neurons per layer. MTP verifies 3 drafts in the same weight pass, which gives about 2.3 tokens per step on these prompts (median 2.29).
 
 ## Task evals
 
@@ -198,7 +200,7 @@ To run these evals again, and for the place of the raw samples and logs (`eval-d
 
 These show that the whole server path (chat template, reasoning parser, sampler, stop sequences) gives a working model. They are not a comparison with the model card: the card uses long thinking, and these runs use thinking off or reasoning low, to fit the time budget.
 
-In the table, the ± is a 95% interval, as for top-1 agreement above: 1.96 times the standard error that lm-evaluation-harness prints for the run (normal approximation). The earlier version of this table printed the standard error itself (1.7, 1.5, 1.4 and 2.4), which is half as wide. Instruction-level scores have no interval.
+In the table, the ± is a 95% interval, as for top-1 agreement above: 1.96 times the standard error that lm-evaluation-harness prints for the run (normal approximation). The earlier version of this table printed the standard error itself (1.7, 1.5, 1.4 and 2.4), which is half as wide. Instruction-level scores (834 instructions in the 541 prompts): strict 87.1% ± 2.3 (726 of 834), loose 89.9% ± 2.0 (750 of 834). Their ± treats the instructions as independent; instructions in one prompt are correlated, so the true interval is somewhat wider.
 
 Commit `3b5e608`, lm-evaluation-harness 0.4.13 (`local-chat-completions`, `--apply_chat_template`) against the server, one request at a time.
 
@@ -245,7 +247,7 @@ Server defaults, commit `3b5e608`.
 | Client leaves during decode | Decode stops; the next request is answered in 0.3 s |
 | 60 minutes of mixed traffic: 698 client records, 989 HTTP requests | 0 errors in the 698 records; every tool request gave a tool call; VRAM 15,890 MiB in every record; server RSS 15,519 MiB at start, 15,562 MiB at end |
 
-The 60-minute run (3,599 s) has five kinds of record. The kinds do not overlap. A "group" of 4 concurrent requests is one record.
+The 60-minute run (3,599 s) has five kinds of record. Per-record data and the validation checks: [soak.jsonl](data/soak.jsonl). The kinds do not overlap. A "group" of 4 concurrent requests is one record.
 
 | Kind | Records | HTTP requests | Output limit per request | Note |
 |---|---|---|---|---|
