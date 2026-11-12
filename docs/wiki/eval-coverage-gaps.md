@@ -1,0 +1,45 @@
+# Eval coverage gaps
+
+Date of this page: 2026-11-12. Repo commit for code claims: `d17f1f1`.
+This page is a historical record. It records an opinion (the chief-of-staff assessment of 2026-11-12) and a plan (the user decision of 2026-11-12). The opinion is not a measured result.
+
+Limit of the assessment: the chief of staff did not read again the fidelity data in `eval-data/fidelity` for it. The "existing evidence" list below comes from earlier reports, not from a new check of that data.
+
+## 1. Existing evidence (as reported on 2026-11-12)
+
+| Evidence | Result as reported | Source |
+|---|---|---|
+| NLL and logprob fidelity tools | Exist. Data in `eval-data/fidelity`. Not re-read on 2026-11-12. | `docs/benchmarks.md`, `eval-data/fidelity` |
+| MTP chi-square test | p from 0.17 to 0.75 | `docs/benchmarks.md` (commit `31af0d3`) |
+| Soak test | 60 minutes | `docs/benchmarks.md` (commit `e466ff2`) |
+| ctx262k run | Measures speed only | `docs/benchmarks.md` |
+| IFEval, GSM8K, MMLU-Pro | Thinking off, or reasoning low | `docs/benchmarks.md`, `docs/wiki/model-card-evals.md` |
+
+## 2. Gaps by priority (opinion, 2026-11-12)
+
+| Priority | Gap | Reason |
+|---|---|---|
+| 1 | The default `xhigh` mode has no task eval. The thinking length at `xhigh` is not measured. | All task evals use thinking off or reasoning low. The card default is `xhigh` (`docs/wiki/model-card-evals.md`, section 1). |
+| 2 | Long-context quality is not tested. | The ctx262k run measures speed only. The memory notes record that fp16 attention lost quality at depth. A speed run cannot find a quality loss. |
+| 3 | Tool calling is not tested. | No eval or test of tool-call output exists in the evidence list. |
+| 4 | Sample size is small. | 280 items give about plus or minus 5 points at 95% confidence. The MMLU-Pro move of 3.5 points (4096 to 16384 token budget) is inside this noise. |
+| 5 | No unquantized baseline from the same harness. | A score from the Q4_K build has no reference score from the same harness. A gap to the card cannot be assigned to quantization or to the harness. |
+
+## 3. Plan (user decision, 2026-11-12)
+
+| Step | Work |
+|---|---|
+| 1 | Long-context quality check. |
+| 2 | Tool-call test. |
+| 3 | GPQA Diamond `xhigh` pilot, 10 to 20 items. |
+
+This decision reverses the earlier answer "not right now" for the GPQA pilot (`docs/wiki/model-card-evals.md`, section 5).
+
+Open dependency, checked 2026-11-12: the GPQA dataset (`Idavidrein/gpqa`) is not in the local Hugging Face cache. The pilot needs access to the dataset.
+
+## Sources
+
+- `docs/wiki/model-card-evals.md`
+- `docs/benchmarks.md`
+- `eval-data/` (git ignores it)
+- Project memory notes (Q4_K speed work)
