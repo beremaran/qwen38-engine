@@ -30,7 +30,7 @@ The machine was idle during the runs: no VM, no other GPU program.
 
 ### Method
 
-The reference is llama.cpp running the BF16 GGUF (CPU, with 8 to 12 layers on the GPU), through `tools/ref_logprobs.cpp`. It scores every token of a public text teacher-forced and writes its top 32 tokens with their log-probabilities. `eval_nll --reference` then runs the engine's real decode path (`Engine::score`: the same kernels, CPU split and MTP batch as generation) on the same tokens and reads the engine's log-probabilities at the reference's top 32 ids.
+The reference is llama.cpp running the BF16 GGUF (CPU, with 8 layers on the GPU, and 12 at depth 258,048), through `tools/ref_logprobs.cpp`. It scores every token of a public text teacher-forced and writes its top 32 tokens with their log-probabilities. `eval_nll --reference` then runs the engine's real decode path (`Engine::score`: the same kernels, CPU split and MTP batch as generation) on the same tokens and reads the engine's log-probabilities at the reference's top 32 ids.
 
 | Metric | Meaning |
 |---|---|
@@ -109,7 +109,7 @@ LLAMA_CPP_DIR=/path/to/llama.cpp make all
 ./bin/ref_logprobs qwen38-27b-bf16.gguf bf16_131072.tsv wiki.test.raw --prefill 131072 --max-tokens 133120 --gpu-layers 8
 ./bin/eval_nll q4k_131072.tsv wiki.test.raw --prefill 131072 --max-tokens 133120 --reference bf16_131072.tsv
 # D = 258048
-./bin/ref_logprobs qwen38-27b-bf16.gguf bf16_258048.tsv wiki.test.raw --prefill 258048 --max-tokens 260096 --gpu-layers 8
+./bin/ref_logprobs qwen38-27b-bf16.gguf bf16_258048.tsv wiki.test.raw --prefill 258048 --max-tokens 260096 --gpu-layers 12
 ./bin/eval_nll q4k_258048.tsv wiki.test.raw --prefill 258048 --max-tokens 260096 --reference bf16_258048.tsv
 ```
 
