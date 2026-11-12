@@ -231,7 +231,7 @@ Server defaults, commit `3b5e608`.
 |---|---|
 | Malformed JSON, a JSON array body, an empty body, raw invalid UTF-8 bytes | 400, server stays healthy |
 | Wrong types (`messages` a string, `temperature` a string), negative or huge `max_tokens`, unknown role | 400 with the field named |
-| `seed` above 2^64 | The run here gave 200: the server cast a double that was out of range to an integer, which is undefined behavior in C++. Fixed after this run: a seed must be an integer in [0, 2^64), else 400 (see [Failures](#failures-found-during-development)) |
+| `seed` above 2^64 | The run here gave 200: the server cast a double that was out of range to an integer, which is undefined behavior in C++. Fixed in `d5fecfa`, after this run (commit `3b5e608`): a seed must be an integer in [0, 2^64), else 400 (see [Failures](#failures-found-during-development)). The fix is verified by unit tests only (`tests/test_server_http.cpp`, lines 539 to 543); the robustness check was not run again |
 | Prompt of about 600k tokens, plain and streaming | 400 `context_length_exceeded` before any prefill |
 | Client leaves during a 100k-token prefill | Prefill stops; the next request is answered in 0.6 s |
 | Client leaves during decode | Decode stops; the next request is answered in 0.3 s |
