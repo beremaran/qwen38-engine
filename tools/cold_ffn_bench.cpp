@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 
+#include "include/cold_ffn_rate.hpp"
 #include "include/qwen38_common.hpp"
 
 using namespace qwen38;
@@ -31,7 +32,7 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
-constexpr int kWorkers = 8;
+constexpr int kWorkers = int(kCoreWorkers);
 constexpr auto kGpuPhase = std::chrono::microseconds(700);
 constexpr int NT = N_SPEC_DRAFT;
 
@@ -64,11 +65,11 @@ struct SpinBarrier {
   }
 };
 
+// Rates count the bytes of the 8 cores' neurons only (the GPU streams the rest of the slice).
 // `fraction` is the share of each packet the pass reads (the up row or down column is half).
 void report(const char* name, const std::vector<double>& ms, double fraction = 1.0) {
-  const double bytes = fraction * double(D_FFN_CPU_SLICE) * sizeof(NeuronPacket);
   const double med = median(ms);
-  std::printf("%-8s median %.3f ms/layer  (%5.1f GB/s, x64 layers = %5.1f ms/step)\n", name, med, bytes / med / 1e6, med * 64);
+  std::printf("%-8s median %.3f ms/layer  (%5.1f GB/s, x64 layers = %5.1f ms/step)\n", name, med, cold_ffn_core_gbps(fraction, med), med * 64);
 }
 
 }  // namespace

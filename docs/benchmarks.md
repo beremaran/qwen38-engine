@@ -295,7 +295,7 @@ Each value is the median per layer. The bench uses random activations and dense 
 | Decode step time at 4k depth | 62.2 ms (median of 5 requests: 62.20, 61.85, 62.89, 62.97, 61.88) | Computed: tokens per step / decode tok/s from `eval-data/speed-head/run1/server.log`, requests 3 to 7 |
 | Share of the step for the CPU cold read | 37% (23.2 / 62.2); 42% with the run 1 time (26.4 / 62.2) | Computed |
 
-The GB/s that the tool prints are too high by a factor 4,608 / 2,560 (1.8). The tool divides the bytes of all 4,608 cold neurons by the time, but the 8 cores read only 2,560 of them (the GPU streams the other 2,048). For example, run 2 prints 100.3 GB/s for `stream`; the true value is 100.3 x 2,560 / 4,608 = 55.7 GB/s. This page uses the corrected values. The 55.6 GB/s ceiling agrees with the "about 53 GB/s" Infinity Fabric figure in `include/qwen38_common.hpp`. This measurement does not change the tool.
+The raw files `run1.txt` to `run3.txt` were made with a tool version that printed GB/s too high by a factor 4,608 / 2,560 (1.8). That version divided the bytes of all 4,608 cold neurons by the time, but the 8 cores read only 2,560 of them (the GPU streams the other 2,048). For example, run 2 printed 100.3 GB/s for `stream`; the true value is 100.3 x 2,560 / 4,608 = 55.7 GB/s. This page uses the corrected values. The tool now counts only the 2,560 neurons of the cores (issue #41). A new run of the fixed tool is in `eval-data/cold-ffn/run2/run1.txt`: `stream` 0.265 ms and 55.7 GB/s, `worker` 0.364 ms and 40.5 GB/s, as this page states. The 55.6 GB/s ceiling agrees with the "about 53 GB/s" Infinity Fabric figure in `include/qwen38_common.hpp`.
 
 What the numbers show:
 
