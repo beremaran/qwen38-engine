@@ -22,7 +22,7 @@ The machine was idle during the runs: no VM, no other GPU program.
 |---|---|
 | Does the engine compute the same model? | Mostly. The engine (Q4_K) agrees with BF16 on the top token 92.0% of the time (KL 0.029). llama.cpp Q4_K_M agrees 93.9% (KL 0.019). See [Known gaps](#known-gaps). |
 | Does quality hold at long context? | Yes. Top-1 agreement stays at about 92% and KL at about 0.02 from 8k to 258k (KL 0.0200 at 8k, 0.0221 at 258k with the default sparse attention; 0.0216 at 258k with exact attention). A 4-key needle test finds 15 of 15 needles up to 240k tokens. |
-| Is the server stable? | 698 mixed requests in 60 minutes with 0 errors, no VRAM growth, and correct 400 answers for bad input. |
+| Is the server stable? | 989 mixed requests (698 client records) in 60 minutes with 0 errors, no VRAM growth, and correct 400 answers for bad input. RSS grew 43 MiB in the first 36 minutes and then stayed flat. |
 | Does MTP speculation change the output? | No measurable change: a chi-square test of 3000 samples per mode gives p = 0.20 to 0.44. |
 | How fast is it? | Decode at 4k context: 35.4 tok/s. llama.cpp Q4_K_M on the same machine and context: 5.6 tok/s (12.9 with a 40k context). At 245k: 19.1 against 2.2 tok/s. Two cautions: the engine uses MTP speculation and llama.cpp does not (see [Speed](#speed)); and the engine is less accurate than llama.cpp Q4_K_M, so the pair is not at equal quality. |
 
@@ -219,7 +219,22 @@ Server defaults, commit `3b5e608`.
 | Prompt of about 600k tokens, plain and streaming | 400 `context_length_exceeded` before any prefill |
 | Client leaves during a 100k-token prefill | Prefill stops; the next request is answered in 0.6 s |
 | Client leaves during decode | Decode stops; the next request is answered in 0.3 s |
-| 60 minutes of mixed traffic: 698 requests (241 short, 134 with 33k-token prompts, 129 tool calls, 97 streams the client leaves early, 97 groups of 4 concurrent requests) | 0 errors; every tool request gave a tool call; VRAM 15,890 MiB at start and end; server RSS 15,519 → 15,562 MiB |
+| 60 minutes of mixed traffic: 698 client records, 989 HTTP requests | 0 errors in the 698 records; every tool request gave a tool call; VRAM 15,890 MiB in every record; server RSS 15,519 MiB at start, 15,562 MiB at end |
+
+The 60-minute run (3,599 s) has five kinds of record. The kinds do not overlap. A "group" of 4 concurrent requests is one record.
+
+| Kind | Records | HTTP requests | Output limit per request | Note |
+|---|---|---|---|---|
+| short prompt | 241 | 241 | 200 | |
+| long prompt | 134 | 134 | 100 | 30,532 to 34,000 prompt tokens; no prefix-cache hit (`cached 0` in every log line); 16.4 to 20.2 s each; 2,467 s of the run |
+| tool call | 129 | 129 | 300 | |
+| client leaves early | 97 | 97 | 500 | Server log: `cancelled client left during decode` |
+| concurrent group | 97 | 388 | 64 | 4 requests at once; the server queues them |
+| Total | 698 | 989 | | |
+
+The server log shows 1,017 requests received. The 28 extra requests come from the 15 checks above (11 were rejected with 400, 17 ran). Of the 15 checks, 14 gave the wanted status. The check "invalid UTF-8 in content" gave 400, and the test script wanted 200. The 400 is correct: a JSON body must be valid UTF-8, and the server rejects the body as `invalid_json`. The test expectation was wrong. The earlier row "raw invalid UTF-8 bytes: 400" is the right result.
+
+RSS grew from 15,519 to 15,562 MiB (+43 MiB) in the first 36 minutes (client records, one per request). It was 15,545 MiB at minute 6, 15,556 MiB at minute 11.5 and 15,561 MiB at minute 15.7. After minute 36.5 it did not change (15,562 MiB). VRAM did not change.
 
 ## Failures found during development
 
