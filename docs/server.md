@@ -122,6 +122,17 @@ How a value becomes an argument, by the type in the tool schema:
 
 A value must fit one of the schema types. If it does not (for example `maybe` for a boolean, `soon` for an integer, `None` for a boolean without `null`), the whole call is malformed. The server does not make a string of it. It sends the call text as content, the same as for any other malformed call.
 
+Where a value ends (decision for issue #43): a `</parameter>` ends a value only when blanks (spaces, tabs, new lines) and then `<parameter=` or `</function>` follow it. Any other `</parameter>` is text of the value, so a value can hold the literal tag at the start, the middle or the end, and can hold it many times. The same rule makes a literal `</function>` safe in a value. The parser reads the call from left to right, one parameter at a time.
+
+| Case | Result |
+|---|---|
+| `a </parameter> b` then the real end tag | The value is `a </parameter> b`. |
+| `a </parameter>`, new line, the real end tag | The value is `a </parameter>`. |
+| An end tag with no real follower (`abc </parameter> more` then `</function>`) | The call is malformed. The server sends the call text as content. It does not cut the value. |
+| A value that holds `</parameter>`, blanks, then `<parameter=` | Not safe. The parser reads the literal text as the end of the value and the start of a new parameter. This text cannot be told apart from a real call. |
+
+The rule also needs the call to be well formed: after the blanks that follow `<function=NAME>` and each end tag, the next text must be `<parameter=` or `</function>`. Other text between parameters makes the call malformed.
+
 ## Reasoning memory
 
 Most chat clients do not send `reasoning_content` back. Then the history differs from what the model wrote, and the engine must read the whole prompt again.

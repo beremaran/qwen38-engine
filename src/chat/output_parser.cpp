@@ -82,6 +82,11 @@ std::optional<Json> convert_value(const std::string& raw, const std::vector<std:
   return parsed;
 }
 
+size_t skip_space(const std::string& text, size_t pos) {
+  while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos])) != 0) ++pos;
+  return pos;
+}
+
 }  // namespace
 
 std::optional<ParsedToolCall> parse_tool_call_body(const std::string& body, const ToolSchemas& schemas) {
@@ -99,19 +104,22 @@ std::optional<ParsedToolCall> parse_tool_call_body(const std::string& body, cons
   call.name = body.substr(fn + kFunction.size(), name_end - fn - kFunction.size());
   if (call.name.empty()) return std::nullopt;
 
-  size_t pos = name_end + 1;
-  const size_t fn_end = body.find(kFunctionEnd, pos);
-  if (fn_end == std::string::npos) return std::nullopt;
+  size_t pos = skip_space(body, name_end + 1);
+  while (body.compare(pos, kParameter.size(), kParameter) == 0) {
+    const size_t key_end = body.find('>', pos + kParameter.size());
+    if (key_end == std::string::npos) return std::nullopt;
+    const std::string key = body.substr(pos + kParameter.size(), key_end - pos - kParameter.size());
 
-  while (true) {
-    const size_t p = body.find(kParameter, pos);
-    if (p == std::string::npos || p >= fn_end) break;
-    const size_t key_end = body.find('>', p + kParameter.size());
-    if (key_end == std::string::npos || key_end >= fn_end) return std::nullopt;
-    const std::string key = body.substr(p + kParameter.size(), key_end - p - kParameter.size());
+    // An end tag counts only when blanks and then the next <parameter= or </function> follow it.
+    // Any other </parameter> is part of the value. See "Tool-call parsing" in docs/server.md.
+    size_t value_end = key_end;
+    size_t next = std::string::npos;
+    do {
+      value_end = body.find(kParameterEnd, value_end + 1);
+      if (value_end == std::string::npos) return std::nullopt;
+      next = skip_space(body, value_end + kParameterEnd.size());
+    } while (body.compare(next, kParameter.size(), kParameter) != 0 && body.compare(next, kFunctionEnd.size(), kFunctionEnd) != 0);
 
-    const size_t value_end = body.find(kParameterEnd, key_end + 1);
-    if (value_end == std::string::npos || value_end > fn_end) return std::nullopt;
     std::string value = body.substr(key_end + 1, value_end - key_end - 1);
     if (!value.empty() && value.front() == '\n') value.erase(0, 1);
     if (!value.empty() && value.back() == '\n') value.pop_back();
@@ -119,8 +127,9 @@ std::optional<ParsedToolCall> parse_tool_call_body(const std::string& body, cons
     std::optional<Json> converted = convert_value(value, schemas.parameter_types(call.name, key));
     if (!converted) return std::nullopt;
     call.arguments[key] = std::move(*converted);
-    pos = value_end + kParameterEnd.size();
+    pos = next;
   }
+  if (body.compare(pos, kFunctionEnd.size(), kFunctionEnd) != 0) return std::nullopt;
   return call;
 }
 

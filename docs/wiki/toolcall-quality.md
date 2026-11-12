@@ -50,7 +50,15 @@ Details, evidence and the regression-test idea for the first cause are in `docs/
 - The cause of the `False` failure comes from the parser code and the output type. The raw model text was not logged.
 - The client and the test cases were written in one session by one author; the expected values are the author's reading of each prompt.
 
-## Sources
+## 5. Fixes (2026-11-12, after run1)
+
+History note: the two parser failures of section 3 were fixed after run1. The text of sections 1 to 4 describes run1 and is not changed. The run was not repeated after the fixes; the unit tests in `tests/test_output_parser.cpp` cover both cases.
+
+| Failure | Fix | Commit |
+|---|---|---|
+| Python `False` kept as a string (#42) | Booleans take `true`/`false` and null takes `null`/`none` in any case. A value that fits no schema type fails the call. | `582397b` |
+| Literal `</parameter>` cuts a value (#43) | An end tag counts only before `<parameter=` or `</function>`. The rule is in `docs/server.md`, "Tool-call parsing". | #43 commit, see `git log` |
+
 
 - `docs/benchmarks.md`, `docs/eval.md`, `docs/server.md`
 - `docs/wiki/eval-coverage-gaps.md`

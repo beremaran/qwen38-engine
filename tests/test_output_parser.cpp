@@ -151,6 +151,77 @@ int main() {
     const Parsed none_str = run_text(*tok, Reasoning::Off, tools, one_call("mode", "None"));
     CHECK(none_str.calls.size() == 1 && none_str.calls[0].arguments["mode"] == "None");
   }
+  // A literal </parameter> in a string value survives (#43). An end tag counts only when
+  // whitespace and then <parameter=...> or </function> follow it.
+  {
+    const std::vector<std::string> values = {
+        "</parameter> tail",                        // at the start
+        "head </parameter> tail",                   // in the middle
+        "head </parameter>",                        // at the end
+        "</parameter>",                             // the whole value
+        "a </parameter> b </parameter> c",          // two tags
+        "a </parameter></parameter> b",             // two tags side by side
+        "a </parameter>\n</parameter>",             // a tag on the last line, then the real end tag
+        "line one\n</parameter>\nline three",       // a tag alone on a line
+        "a </function> b",                          // a literal call end tag
+        "<parameter=x> </parameter> <function=y>",  // whole literal call markup
+        "a </parameter> <parameter",                // a start tag that is not complete
+        "multi\nline\n\nvalue </parameter>  \t x",  // blanks after the tag, then text
+    };
+    for (const std::string& value : values) {
+      const Parsed p = run_text(*tok, Reasoning::Off, tools, one_call("cmd", value));
+      CHECK_MSG(p.calls.size() == 1, "no call for: " << value << " | content: " << p.content);
+      CHECK_MSG(p.calls.size() != 1 || p.calls[0].arguments["cmd"] == value,
+                "value changed: " << value << " -> " << (p.calls.empty() ? "" : p.calls[0].arguments.dump()));
+    }
+    // A literal tag followed by a real next parameter, and a real call end.
+    const Parsed two = run_text(*tok, Reasoning::Off, tools,
+                                "<tool_call>\n<function=bash>\n<parameter=cmd>\nx </parameter> y\n</parameter>\n"
+                                "<parameter=timeout>\n30\n</parameter>\n</function>\n</tool_call>");
+    CHECK(two.calls.size() == 1 && two.calls[0].arguments["cmd"] == "x </parameter> y" && two.calls[0].arguments["timeout"] == 30);
+    const Parsed last = run_text(*tok, Reasoning::Off, tools,
+                                 "<tool_call>\n<function=bash>\n<parameter=timeout>\n30\n</parameter>\n"
+                                 "<parameter=cmd>\nend </parameter>\n</parameter>\n</function>\n</tool_call>");
+    CHECK(last.calls.size() == 1 && last.calls[0].arguments["cmd"] == "end </parameter>" && last.calls[0].arguments["timeout"] == 30);
+    // An end tag that never gets a real follower: the call is malformed. It is not cut.
+    const Parsed open = run_text(*tok, Reasoning::Off, tools,
+                                 "<tool_call>\n<function=bash>\n<parameter=cmd>\nabc </parameter> more\n</function>\n</tool_call>");
+    CHECK(open.calls.empty());
+    CHECK(open.content.find("abc </parameter> more") != std::string::npos);
+    // A literal </function> inside a value does not end the call early.
+    const Parsed fn = run_text(*tok, Reasoning::Off, tools,
+                               "<tool_call>\n<function=bash>\n<parameter=cmd>\na </function> b\n</parameter>\n"
+                               "<parameter=timeout>\n5\n</parameter>\n</function>\n</tool_call>");
+    CHECK(fn.calls.size() == 1 && fn.calls[0].arguments["cmd"] == "a </function> b" && fn.calls[0].arguments["timeout"] == 5);
+  }
+  // Streaming: one byte for each token, so a literal tag straddles every chunk boundary.
+  // The call arrives once, whole, when </tool_call> arrives.
+  {
+    std::vector<int> byte_token(256, -1);
+    for (int id = 0; id < 248077; ++id) {
+      const std::string& bytes = tok->token_bytes(id);
+      if (bytes.size() == 1 && byte_token[static_cast<unsigned char>(bytes[0])] < 0) byte_token[static_cast<unsigned char>(bytes[0])] = id;
+    }
+    const std::string body =
+        "\n<function=bash>\n<parameter=cmd>\na </parameter> b </parameter>\n</parameter>\n"
+        "<parameter=timeout>\n7\n</parameter>\n</function>\n";
+    std::vector<int> ids = {tok->added_token_id("<tool_call>")};
+    for (unsigned char byte : body) {
+      CHECK(byte_token[byte] >= 0);
+      ids.push_back(byte_token[byte]);
+    }
+    ids.push_back(tok->added_token_id("</tool_call>"));
+    OutputParser parser(*tok, Reasoning::Off, tools);
+    std::vector<OutputEvent> events;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      parser.feed(ids[i], events);
+      CHECK_MSG(events.empty() || i + 1 == ids.size(), "event before the call end at token " << i);
+    }
+    parser.finish(events);
+    CHECK(events.size() == 1 && events[0].kind == OutputEvent::Kind::ToolCall);
+    CHECK(events.size() == 1 && events[0].call.arguments["cmd"] == "a </parameter> b </parameter>");
+    CHECK(events.size() == 1 && events[0].call.arguments["timeout"] == 7);
+  }
   // Malformed and unterminated calls surface as content instead of vanishing.
   {
     const Parsed bad = run_text(*tok, Reasoning::Off, tools, "x <tool_call>\nnot a call\n</tool_call>");
