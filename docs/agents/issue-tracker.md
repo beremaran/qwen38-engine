@@ -16,14 +16,18 @@ clone; `fj` infers the repo from the local `origin` remote.
   `-m <milestones>`, `--all` for every page.
 - **Comment on an issue**: `fj issue comment <number> "<text>"`. The body is
   the second argument; there is no `--body-file`.
-- **Apply / remove labels**: `fj issue edit <number> labels --add "<label>"`
-  and `--rm "<label>"`. The label must already exist; `--add` does not create
-  it and fails with `'<label>' doesn't exist`. See the note below.
-- **Create a label** (no `fj` command for this): POST to the Forgejo API. The
-  repo token is in `~/.fj-key-for-issues`:
-  `curl -X POST https://git.kwilabs.net/api/v1/repos/beremaran/qwen38-engine/labels -H "Authorization: token $(cat ~/.fj-key-for-issues)" -H "Content-Type: application/json" -d '{"name":"<name>","color":"#<hex>"}'`
-- **Set a milestone**: `fj issue edit <number> milestone <name>`,
-  or `--unset` to clear it.
+- **Apply / remove labels**: this `fj` has no command for it.
+  `fj issue edit <number>` only has `title`, `body` and `comment`. Use the
+  Forgejo API: `POST` or `DELETE` on
+  `https://git.kwilabs.net/api/v1/repos/beremaran/qwen38-engine/issues/<number>/labels`
+  (see the token note below).
+- **Create a label** (no `fj` command for this): `POST` to
+  `https://git.kwilabs.net/api/v1/repos/beremaran/qwen38-engine/labels` with
+  `{"name":"<name>","color":"#<hex>"}`.
+- **API token**: the file `~/.fj-key-for-issues` is not on every machine. If
+  it is missing, ask the user where the token is. Send it as
+  `-H "Authorization: token <token>"`.
+- **Set a milestone**: this `fj` has no command for it. Use the API or the web UI.
 - **Assign**: `fj issue assign <number> <user>` and
   `fj issue unassign <number> <user>`.
 - **Close**: `fj issue close <number>`. This takes no message, so post the

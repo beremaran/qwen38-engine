@@ -12,18 +12,23 @@ roles to the actual label strings used in this repo's Forgejo tracker.
 | `wontfix`             | `wontfix`            | Will not be actioned                     |
 
 When a skill mentions a role (for example "apply the AFK-ready triage label"),
-use the matching label string from this table, then apply it with
-`fj issue edit <number> labels --add "<label>"`.
+use the matching label string from this table, then apply it through the
+Forgejo API (see below). This `fj` has no label command.
 
-Labels must exist before they can be applied. `fj` has no label-creation
-command, and `fj issue edit <n> labels --add` does NOT create a missing label:
-it fails with `'<label>' doesn't exist`. Create a label first through the
-Forgejo API, then apply it. The repo token is in `~/.fj-key-for-issues`:
+Labels must exist before they can be applied. `fj` has no command to create
+or apply labels. Use the Forgejo API with the repo token. The token file
+`~/.fj-key-for-issues` is not on every machine. If it is missing, ask the user.
 
-    curl -X POST https://git.kwilabs.net/api/v1/repos/beremaran/qwen38-engine/labels \
-      -H "Authorization: token $(cat ~/.fj-key-for-issues)" \
+    B=https://git.kwilabs.net/api/v1/repos/beremaran/qwen38-engine
+    # create a label
+    curl -X POST $B/labels -H "Authorization: token $TOKEN" \
       -H "Content-Type: application/json" \
       -d '{"name":"ready-for-agent","color":"#2da44e","description":"Fully specified, ready for an AFK agent"}'
+    # apply labels to an issue (label IDs come from GET $B/labels)
+    curl -X POST $B/issues/<n>/labels -H "Authorization: token $TOKEN" \
+      -H "Content-Type: application/json" -d '{"labels":[<id>]}'
+    # remove a label from an issue
+    curl -X DELETE $B/issues/<n>/labels/<id> -H "Authorization: token $TOKEN"
 
 All seven labels (the five states plus `bug` and `enhancement`) already exist
 on the repo as of the first triage pass.
