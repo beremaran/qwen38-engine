@@ -173,10 +173,12 @@ MTP is part of the engine and cannot be turned off in the server, so the speed w
 
 ### Memory
 
-| | engine Q4_K | llama.cpp Q4_K_M (262k ctx) |
+| Peak over the speed run | engine Q4_K | llama.cpp Q4_K_M (262k ctx) |
 |---|---|---|
-| Peak VRAM (whole GPU) | 15.9 GB | 14.7 GB |
-| Peak RAM (server process) | 15.2 GB | 23.3 GB |
+| VRAM, whole GPU (GiB) | 15.5 (15,890 MiB) | 14.3 (14,690 MiB) |
+| RAM, resident set of the server process (GiB) | 15.2 (15,896,616 KiB) | 23.3 (24,444,444 KiB) |
+
+All values are GiB (1 GiB = 1,024 MiB). The GPU has 16,026 MiB (15.65 GiB) in total. Each value is the maximum of one sample every 2 s during the speed run (columns: time, VRAM in MiB, RSS in KiB; file `eval-data/runs/speed/*.mem`): 908 samples for the engine, 1,483 for llama.cpp. They are peak values. The engine's VRAM is between 15,888 and 15,890 MiB from the first sample. In the 60-minute robustness run the engine's VRAM stayed at 15,890 MiB and its RSS grew from 15,519 MiB (15.16 GiB) to 15,562 MiB (15.20 GiB); see [Robustness](#robustness).
 
 ### Why decode is this fast, and what limits it
 
