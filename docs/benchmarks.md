@@ -51,7 +51,15 @@ Each article is one document, scored from position 2 to the end of the article, 
 | engine Q4_K | Q4_K on every matrix | 92.01% ± 0.16 | 0.0289 ± 0.0005 | 0.283 | +0.0283 ± 0.0010 |
 | llama.cpp Q4_K_M | Q4_K, 42 tensors Q6_K (4.92 bpw) | 93.92% ± 0.14 | 0.0186 ± 0.0004 | 0.186 | +0.0120 ± 0.0007 |
 
-A few positions have a very large KL (13 to 18 nats). They are the same positions for the engine and for llama.cpp, so they come from the quantization, not from the engine.
+A few positions have a very large KL. Counted from `eval-data/runs/short_q4k.tsv` and `short_llq4km.tsv` against `short_bf16.tsv` (110,160 positions):
+
+| Set of positions | Engine | llama.cpp | In both |
+|---|---|---|---|
+| KL at least 13 nats | 4 | 4 | 3 |
+| KL at least 10 nats | 8 | 6 | 4 |
+| The 100 largest KL | 100 | 100 | 44 |
+
+The largest KL is 17.4 nats for the engine and 15.4 for llama.cpp. Most of the largest positions are in both runs, so they come from the quantization. Some are in one run only (for example, 4 of the 8 engine positions above 10 nats), and this check does not say why.
 
 ### Long context: 2,048 tokens after a long prefix
 
