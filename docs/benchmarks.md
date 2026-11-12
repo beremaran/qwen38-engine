@@ -23,7 +23,7 @@ The machine was idle during the runs: no VM, no other GPU program.
 | Does the engine compute the same model? | Mostly. The engine (Q4_K) agrees with BF16 on the top token 92.0% of the time (KL 0.029). llama.cpp Q4_K_M agrees 93.9% (KL 0.019). See [Known gaps](#known-gaps). |
 | Does quality hold at long context? | Yes. Top-1 agreement stays at about 92% and KL at about 0.02 from 8k to 258k (KL 0.0200 at 8k, 0.0221 at 258k with the default sparse attention; 0.0216 at 258k with exact attention). A 4-key needle test finds 15 of 15 needles up to 240k tokens. |
 | Is the server stable? | 989 mixed requests (698 client records) in 60 minutes with 0 errors, no VRAM growth, and correct 400 answers for bad input. RSS grew 43 MiB in the first 36 minutes and then stayed flat. |
-| Does MTP speculation change the output? | No measurable change: a chi-square test of 3000 samples per mode gives p = 0.20 to 0.44. |
+| Does MTP speculation change the output? | No measurable change: a chi-square test of 3000 samples per mode gives p = 0.20 to 0.44. Limit: the power of this test is not measured (no run with a deliberately wrong verifier), so a small change could pass. See [MTP](#mtp-speculative-sampling). |
 | How fast is it? | Decode at 4k context: 35.4 tok/s. llama.cpp Q4_K_M on the same machine and context: 5.6 tok/s (12.9 with a 40k context). At 245k: 19.1 against 2.2 tok/s. Two cautions: the engine uses MTP speculation and llama.cpp does not (see [Speed](#speed)); and the engine is less accurate than llama.cpp Q4_K_M, so the pair is not at equal quality. |
 
 ## Fidelity against BF16
