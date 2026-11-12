@@ -8,7 +8,7 @@ All results are from one machine:
 |---|---|
 | GPU | RTX 4070 Ti SUPER, 16 GB, driver 615.71.10, CUDA 13.4 |
 | CPU | Ryzen 7 7800X3D (8 cores, AVX-512) |
-| RAM | 64 GB DDR5 |
+| RAM | 64 GB DDR5 (DIMM speed and channel count not recorded) |
 | OS | Linux 7.0.0-42, g++ 15.2 |
 | Engine | commit `17cde21` (fidelity), `cafd485` (speed, MTP), `3b5e608` (task evals, retrieval, robustness) |
 | llama.cpp | commit `372dc5ca1`, CUDA build |
@@ -146,7 +146,7 @@ The client sends streaming OpenAI chat requests to the server: thinking off, tem
 
 Runs: 10 per depth up to 33k, 5 at 131k, 3 at 245k. The tables give the median; the decode range is min–max.
 
-llama.cpp runs `llama-server` with `-c 262144 -fa on -ctk q8_0 -ctv q8_0 --fit on --fit-target 1024 -b 2048 -ub 2048 --jinja -np 1`. `--fit` chooses how many layers go to the GPU. The KV cache is 8-bit, as in the engine. llama.cpp also ran with `-c 40960`: a smaller KV cache leaves VRAM for more layers, which is its best case for short prompts. llama.cpp loads the MTP tensors but does not use them, so it has no speculative decoding.
+llama.cpp runs `llama-server` with `-c 262144 -fa on -ctk q8_0 -ctv q8_0 --fit on --fit-target 1024 -b 2048 -ub 2048 --jinja -np 1`. `--fit` chooses how many layers go to the GPU; the number of layers is not in the server logs. The thread count is 8 (`n_threads = 8` in every server log). `--mmap` is not set, so the llama.cpp default applies. The KV cache is 8-bit, as in the engine. llama.cpp also ran with `-c 40960`: a smaller KV cache leaves VRAM for more layers, which is a better case for short prompts. Only `-c` changed between the two runs. No `-ngl`, `-t` or `-ot` sweep was made, so neither run is a tuned baseline. llama.cpp loads the MTP tensors but does not use them, so it has no speculative decoding.
 
 ### Decode, tokens per second
 
