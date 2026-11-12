@@ -1,6 +1,6 @@
 # Benchmarks
 
-This page gives the evidence for the claims in the README: how close the engine is to the BF16 model, how fast it is, and what it costs. Every engine number has its commit and sample size. The fidelity, MTP and task-eval sections give the exact commands. The speed, retrieval and robustness sections describe the method; their clients were one-off scripts and are not in the repository, so these runs cannot be run again from this repository. The per-run results of the speed, retrieval and robustness runs are in [`docs/data/`](data/), one line for each request. The large fidelity files (for example the 53 MB BF16 reference of the short-context run) are not in the repository.
+This page gives the evidence for the claims in the README: how close the engine is to the BF16 model, how fast it is, and what it costs. Every engine number has its commit and sample size. The fidelity, MTP and task-eval sections give the exact commands (IFEval, GSM8K and MMLU-Pro). The speed, retrieval and robustness sections describe the method; their clients were one-off scripts and are not in the repository, so these runs cannot be run again from this repository. The per-run results of the speed, retrieval and robustness runs are in [`docs/data/`](data/), one line for each request. The large fidelity files (for example the 53 MB BF16 reference of the short-context run) are not in the repository.
 
 All results are from one machine:
 
@@ -226,12 +226,37 @@ The 6 empty answers are the same 6 questions as in the first run (below). A repl
 
 The 10 truncated questions, run again with a 32,768-token limit, all ended by themselves after 4,879 to 9,756 tokens, and 6 of 10 were right. In the final run, which uses a 16,384-token limit, no answer reached the limit. So the 4,096-token limit and the bold-mark regex together cost 10 right answers (211 to 221 of 280).
 
+All three tasks use the same `--model` and `--model_args`. The server flag `--reasoning` sets the thinking level. The harness version is 0.4.13. Before the MMLU-Pro run, change its answer regex as shown in [eval.md](eval.md#mmlu-pro-answer-regex).
+
 ```sh
-lm_eval --model local-chat-completions \
-  --model_args base_url=http://127.0.0.1:8338/v1/chat/completions,model=qwen3.8-27b,num_concurrent=1,tokenized_requests=False \
-  --apply_chat_template --tasks ifeval \
+M="--model local-chat-completions --model_args base_url=http://127.0.0.1:8338/v1/chat/completions,model=qwen3.8-27b,num_concurrent=1,tokenized_requests=False"
+
+# IFEval: server with --reasoning off
+./bin/qwen38_server --port 8338 --reasoning off
+lm_eval $M --apply_chat_template --tasks ifeval \
   --gen_kwargs temperature=0.7,top_p=0.8,top_k=20,presence_penalty=1.5,max_gen_toks=1280,seed=1
+
+# GSM8K, seeds 1, 2 and 3: server with --reasoning off
+lm_eval $M --apply_chat_template --tasks gsm8k_cot_llama --num_fewshot 8 --limit 250 \
+  --gen_kwargs temperature=0.7,top_p=0.8,top_k=20,presence_penalty=1.5,max_gen_toks=1024,seed=1
+
+# MMLU-Pro: server with --reasoning low
+./bin/qwen38_server --port 8338 --reasoning low
+lm_eval $M --apply_chat_template --fewshot_as_multiturn \
+  --tasks mmlu_pro --num_fewshot 5 --limit 20 \
+  --gen_kwargs temperature=1.0,top_p=0.95,top_k=20,max_gen_toks=16384,seed=1
 ```
+
+`--limit 250` takes the first 250 test questions of GSM8K. `--limit 20` takes the first 20 test questions of each of the 14 MMLU-Pro subjects (280 in total). The 5 examples of each MMLU-Pro prompt come from the validation split. No other subset selection is used. The `--limit` flag is for tests in the harness, so these are subset scores and not full-benchmark scores. The settings in the result files (`config.gen_kwargs`, `limit`, `n-shot`) match these commands. `--log_samples` and `--output_path` are also set, as in [eval.md](eval.md). Smoke check of these commands at commit `9a0fa24` with `--limit 3`: see [Smoke runs of the task commands](#smoke-runs-of-the-task-commands).
+
+### Smoke runs of the task commands
+
+The GSM8K and MMLU-Pro commands above were run with `--limit 3` at commit `9a0fa24` (the engine, Q4_K, server defaults except `--reasoning`) to check that they work. These runs are not scores: 3 GSM8K questions and 3 questions for each of the 14 MMLU-Pro subjects (42 in total). The data is in `eval-data/gsm8k/smoke/` and `eval-data/mmlu-pro/smoke/`, with the server logs.
+
+| Task | Server | Result | Time |
+|---|---|---|---|
+| GSM8K, `--limit 3`, 8-shot, seed 1 | `--reasoning off` | flexible-extract 3 of 3; strict-match 2 of 3 (one answer lacks the strict pattern) | 16 s |
+| MMLU-Pro, `--limit 3` (42 questions), 5-shot, seed 1 | `--reasoning low` | 36 of 42 right (85.7%); 0 answers with no letter; 0 answers at the token limit (`done      length`) | 9.4 min |
 
 ## Robustness
 

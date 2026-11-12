@@ -75,4 +75,4 @@ Check that the file now shows `answer is[\s*]*\(?([ABCDEFGHIJ])\)?`. This edit i
 
 ## Other tasks
 
-The IFEval command is in [benchmarks.md](benchmarks.md#task-evals). GSM8K uses the same `--model` and `--model_args`, with `--tasks gsm8k_cot_llama`, `--num_fewshot 8` and `--limit 250`.
+The IFEval, GSM8K and MMLU-Pro commands are in [benchmarks.md](benchmarks.md#task-evals). GSM8K data goes to `eval-data/gsm8k/<run>/`.
