@@ -10,7 +10,7 @@ All results are from one machine:
 | CPU | Ryzen 7 7800X3D (8 cores, AVX-512) |
 | RAM | 64 GB DDR5 (DIMM speed and channel count not recorded) |
 | OS | Linux 7.0.0-42, g++ 15.2 |
-| Engine | commit `17cde21` (fidelity), `cafd485` (speed, MTP), `3b5e608` (task evals, retrieval, robustness) |
+| Engine | commit `17cde21` (fidelity), `cafd485` (speed, MTP), `3b5e608` (task evals, retrieval, robustness), `dcc2828` (long-context speed at HEAD, smoke runs) |
 | llama.cpp | commit `372dc5ca1`, CUDA build |
 | Model | Qwen3.8-27B, BF16 safetensors from Hugging Face; GGUFs converted from the same weights |
 
@@ -180,6 +180,24 @@ MTP is part of the engine and cannot be turned off in the server, so the speed w
 | 33,478 | 1,933 (17.3 s) | 1,059 (31.6 s) | 1,357 (24.7 s) |
 | 130,661 | 1,178 (111 s) | 754 (173 s) | – |
 | 244,581 | 803 (305 s) | 566 (432 s) | – |
+
+### Long-context speed at HEAD
+
+The speed tables above are from commit `cafd485`. This run measures the same method again at commit `dcc2828` (HEAD when the run was made; the engine source is the same as at `9a0fa24`), with the shipped defaults (`--kv-window 65536 --kv-sparse-budget 2048`, thinking off per request). The client is the one described in the method above. It is a one-off script that is not in the repository. The prompt is the first N characters of the wikitext-2 test set from a shifted start, with a unique tag at the start; each request has a different seed. Per-run data: [engine_q4k_head.jsonl](data/engine_q4k_head.jsonl) (raw data and server log in `eval-data/speed-head/run1/`). The server's own `output N` count equals the client's `output_tokens` in 21 of 21 requests.
+
+| Prompt tokens | Runs | Decode, tok/s (min–max) | Prefill, tok/s (TTFT) | Output tokens per run |
+|---|---|---|---|---|
+| 3,974 to 4,054 | 5 | 37.5 (36.9–39.5) | 2,293 (1.7 s) | 256, 256, 211, 256, 256 |
+| 33,240 to 33,273 | 5 | 30.8 (29.2–34.2) | 1,937 (17.2 s) | 256 in all 5 |
+| 126,798 to 126,847 | 5 | 24.7 (22.1–25.2) | 1,195 (106 s) | 256 in all 5 |
+| 239,417 to 239,462 | 3 | 19.8 (15.6–19.9) | 813 (295 s) | 187, 8, 94 |
+| 244,626 to 244,672 | 3 | 20.2 (14.9–23.4) | 801 (305 s) | 256, 256, 13 |
+
+The median is given. Two runs ended by themselves after 8 and 13 tokens (finish reason `stop`). Their decode speed comes from 7 and 12 intervals and is not reliable; they are the minimum of the last two rows. Without them the median decode is 19.8 at 239k (19.8 and 19.9) and 21.8 at 245k (20.2 and 23.4). The first 245k attempt used a shorter prompt (239k tokens) because the characters-per-token ratio was off; a second set has the 244.6k tokens of the earlier run. The prompts here have 126.8k and 244.6k tokens against 130.7k and 244.6k in the table above, so the 131k row is a 3% shorter prompt. The text also differs from the earlier runs.
+
+At HEAD, the decode speed is equal to or a few percent higher than in the table above: 37.5 against 35.4 at 4k, 30.8 against 29.7 at 33k, 24.7 against 24.6 at 127k to 131k, and 20.2 against 19.1 at 245k. These differences are small against the spread between requests (the share of accepted MTP drafts, 29% to 56% of the requests of this run, calibration requests included). They are not a claim of an improvement. The prefill speed is also equal: 801 against 803 tok/s at 245k. Memory over the run (1,317 samples, one every 2 s): VRAM peak 15,890 MiB, server RSS peak 15.2 GiB (15.16 GiB), the same as in the memory table.
+
+The older measurements in [server.md](server.md#long-context) (2.54 tok/s at 262k with `--kv-window 8192` and exact attention; 7.5 tok/s at 229k with exact attention) use other flags and earlier commits. This run does not say how much each change gave: no run changed one flag at a time.
 
 ### Memory
 

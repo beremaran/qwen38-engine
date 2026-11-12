@@ -177,6 +177,16 @@ The GPU's DMA reads do not pass the CPU's link, so together they read the cold s
 
 ## Long context
 
+**The current speed numbers are in [benchmarks.md](benchmarks.md#long-context-speed-at-head).** At the shipped defaults (`--kv-window 65536 --kv-sparse-budget 2048`) decode at a 245k-token prompt is about 20 tok/s. The measurements below are older. They use other flags and other commits, so they are not the speed of the server today. Do not compare them with the benchmarks page.
+
+| Measurement below | Date | Flags | Commit |
+|---|---|---|---|
+| Whole-prompt run, 261,976 tokens: decode 2.54 tok/s | 2026-11-09 | `--kv-window 8192`, exact attention, dense FFN | not recorded |
+| Q4_K decode at 229k depth: 7.5 tok/s | 2026-11-09 | `--kv-window 65536 --prefill-batch 2048`, exact attention, bf16 CPU kernel | not recorded |
+| [benchmarks.md](benchmarks.md#decode-tokens-per-second): 19.1 tok/s at 245k | 2026-11-11 | defaults (window 65536, sparse budget 2048) | `cafd485` |
+
+The gap between 2.54 and 19.1 tok/s comes from several changes at once (a larger VRAM window, sparse attention over the old positions, and later kernel work). No run changed one flag at a time, so this page does not give a share for each.
+
 Measured on 2026-11-09 with `--kv-window 8192`, exact attention and a dense FFN. The prompt had 261,976 tokens. A codename sat at position 0 and a question about it sat at the end.
 
 | Measure | Result |
