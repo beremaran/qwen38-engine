@@ -95,6 +95,22 @@ A check in the style of RULER `niah_multikey`: 4 sentences "The special magic nu
 
 This is a small check (15 requests), not a full RULER run. Per-request data: [needle.jsonl](data/needle.jsonl).
 
+### The full context limit
+
+The deepest earlier runs used prompts of 244,581 tokens (speed), 239,648 tokens (retrieval) and 258,048 tokens (fidelity). The server accepts at most 262,141 prompt tokens (`max_prompt_tokens` is 262,144 minus 3). This run sent a prompt of exactly that size, with the shipped defaults, thinking off, temperature 0, commit `b1d6c8b` (the engine source is the same as at `9a0fa24`). The prompt is the retrieval prompt: the sentence "The special magic number for the vault is 4821937." at the start, wikitext-2 text, and the question at the end. A one-character tag at the start stops prefix reuse. Raw data, the client and the server log: `eval-data/ctx262k/run1/`.
+
+| Request | Prompt tokens | Prefill | Output |
+|---|---|---|---|
+| At the limit, `max_tokens` 16 | 262,141 (the server log says `cached 0`) | 342.5 s (766 tok/s) to the first token | `4821`, 4 tokens, then `done length (context full)` |
+| Near the limit, `max_tokens` 256 | 261,773 (`cached 0`) | 341.6 s (767 tok/s) | 256 tokens, the first line is `4821937` (the right number); decode 17.7 tok/s by the client, 17.4 by the server (2.21 tokens per step, 40% of drafts accepted) |
+
+So the full context works: the engine prefilled 262,141 tokens and found the needle at position 0 (the 4 output tokens at the limit are the first four digits; the model had no more room). Two limits to know:
+
+- At 262,141 prompt tokens the context has room for only a few output tokens. The first run stopped after 4 tokens, and an earlier attempt that reused a cached prefix stopped after 2 tokens (`48`). A request needs prompt tokens plus output tokens to fit in 262,144. A usable answer needs a shorter prompt. The decode speed at the limit is not measured: 4 tokens came in one step. The second request (261,773 tokens, 256 output tokens) gives the decode speed at 262k depth.
+- This is one request of each kind, so no spread is given. The prefill speed is equal to the 801 tok/s at 244.6k above, within 5%; the prefill speed averages over the whole prompt, and the cost per token grows with depth.
+
+An earlier attempt at the same prompt reused a cached prefix of 186,368 tokens, because cancelled probe requests had left their state. Its time to first token (148 s) is not a prefill time and is not used. The tag was changed for the runs above; the first request of each shows `cache MISS`.
+
 ### Commands
 
 ```sh
@@ -326,5 +342,6 @@ These are real faults that the checks above, or earlier forms of them, found. Th
 | One model, one GPU class | Qwen3.8-27B only. Tested only on sm_89 with AVX-512. |
 | No batching | Concurrent requests queue. |
 | ik_llama.cpp | Not compared. |
+| Context limit | Tested to the declared limit: one prompt of 262,141 tokens was prefilled and the needle at position 0 was found (see [The full context limit](#the-full-context-limit)). Only one request each was run, and a prompt at the limit leaves room for 2 to 4 output tokens. |
 | Task evals and retrieval | Short thinking, subsets. No GPQA yet, no tool-calling or coding benchmark, no llama.cpp task baseline (it decodes at about 5 tok/s here). |
 | MTP-off speed | Not measured: the server has no switch for it. |
