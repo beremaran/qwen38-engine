@@ -265,6 +265,44 @@ All values are GiB (1 GiB = 1,024 MiB). The GPU has 16,026 MiB (15.65 GiB) in to
 
 Each decode step reads all weights once. The attention, DeltaNet and the hot half of each FFN are in VRAM. The cold FFN neurons are in host RAM; 8 CPU cores compute part of them, and the GPU streams another part over PCIe. The CPU part is limited by DRAM bandwidth. The engine keeps 12,800 of 17,408 FFN neurons per layer on the GPU, so the CPU cores and the PCIe stream read the other 4,608 neurons per layer. MTP verifies 3 drafts in the same weight pass, which gives about 2.3 tokens per step on these prompts (median 2.29).
 
+**Measurement of the cold-FFN read.** Tool: `tools/cold_ffn_bench.cpp`. It reads the real repacked neurons (`repacked/qwen38_cpu_neurons.bin`, 1.58 GiB for 64 layers) and cycles through all 64 layers, so each layer comes from DRAM. Commit `5570997`, AMD Ryzen 7 7800X3D, GPU and DRAM idle. The command ran 3 times, one run at a time. Each run makes 5 passes over the 64 layers, and the first pass is not counted (256 layers per run). Raw output: `eval-data/cold-ffn/run1/run1.txt`, `run2.txt`, `run3.txt`.
+
+```sh
+./bin/cold_ffn_bench repacked 5
+```
+
+| Mode | What it times | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|---|
+| `stream` | The 8 cores only read every packet byte (DRAM ceiling) | 0.266 ms | 0.265 ms | 0.265 ms |
+| `up` | Up pass of the 8 cores | 0.216 ms | 0.207 ms | 0.214 ms |
+| `down` | Down pass of the 8 cores | 0.253 ms | 0.204 ms | 0.227 ms |
+| `up-L2` | Up pass on data in L2 cache | 0.143 ms | 0.110 ms | 0.110 ms |
+| `down-L2` | Down pass on data in L2 cache | 0.256 ms | 0.205 ms | 0.205 ms |
+| `worker` | The real worker threads, gate to done | 0.413 ms | 0.363 ms | 0.363 ms |
+
+Each value is the median per layer. The bench uses random activations and dense gates, so every cold neuron is live. A real decode step can skip work, so these times are an upper bound for the work.
+
+| Quantity | Value | Kind |
+|---|---|---|
+| Bytes per layer, CPU part (2,560 neurons of 5,760 bytes) | 14,745,600 | Computed from the constants in `include/qwen38_common.hpp` |
+| Bytes per layer, GPU stream over PCIe (2,048 neurons) | 11,796,480 | Computed from the same constants |
+| Bytes per layer, both paths (4,608 neurons) | 26,542,080 | Computed |
+| Bytes per decode step, both paths (x 64 layers) | 1,698,693,120 (943,718,400 CPU, 754,974,720 GPU) | Computed |
+| DRAM read ceiling of the 8 cores | 55.6 GB/s (runs 2 and 3), 55.4 GB/s (run 1) | Computed: 14,745,600 bytes / `stream` time |
+| `stream` time, CPU part, per layer | 0.265 to 0.266 ms (17.0 ms per 64 layers) | Measured |
+| `worker` time, CPU part, per layer | 0.363 ms (runs 2 and 3), 0.413 ms (run 1); 23.2 ms and 26.4 ms per 64 layers | Measured |
+| Read speed of the `worker` path | 40.6 GB/s (0.363 ms), 35.7 GB/s (0.413 ms) | Computed |
+| Decode step time at 4k depth | 62.2 ms (median of 5 requests: 62.20, 61.85, 62.89, 62.97, 61.88) | Computed: tokens per step / decode tok/s from `eval-data/speed-head/run1/server.log`, requests 3 to 7 |
+| Share of the step for the CPU cold read | 37% (23.2 / 62.2); 42% with the run 1 time (26.4 / 62.2) | Computed |
+
+The GB/s that the tool prints are too high by a factor 4,608 / 2,560 (1.8). The tool divides the bytes of all 4,608 cold neurons by the time, but the 8 cores read only 2,560 of them (the GPU streams the other 2,048). For example, run 2 prints 100.3 GB/s for `stream`; the true value is 100.3 x 2,560 / 4,608 = 55.7 GB/s. This page uses the corrected values. The 55.6 GB/s ceiling agrees with the "about 53 GB/s" Infinity Fabric figure in `include/qwen38_common.hpp`. This measurement does not change the tool.
+
+What the numbers show:
+
+- The CPU part of the cold FFN takes about 0.36 ms per layer and about 23 ms per step. That is about 37% of the 62.2 ms step at 4k depth. This is the time of the CPU path alone. The GPU works in the same time, so this share does not add to the other 63%.
+- The `worker` path is 1.37 times slower than the pure DRAM read (0.363 against 0.265 ms). So DRAM bandwidth is the main limit, but not the only one. The `down` pass takes 0.205 ms even when its data is in L2 (`down-L2`), so compute limits the down pass. The `up` pass is limited by DRAM (0.110 ms in L2, 0.207 ms from DRAM).
+- The share is not measured in one decode step. The bench has no GPU work. The share is a bench time divided by a step time from a different run. The time that the GPU stream over PCIe needs (11.8 MB per layer) is not measured here.
+
 ## Task evals
 
 To run these evals again, and for the place of the raw samples and logs (`eval-data/`), see [eval.md](eval.md).
