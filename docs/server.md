@@ -27,7 +27,7 @@ Q4_K with `--kv-window 65536 --prefill-batch 2048 --kv-sparse-budget 2048`, meas
 
 Decode is limited by the read of the cold FFN bytes from host RAM.
 
-Stop other programs that hold more than 2.5 GiB of VRAM first.
+The engine peaks at 15,890 MiB of the 16,026 MiB of the card (see [benchmarks.md](benchmarks.md#memory)). Stop other programs that use the GPU first. A smaller `--kv-window` leaves more VRAM free.
 
 | Flag | Default | Meaning |
 |---|---|---|

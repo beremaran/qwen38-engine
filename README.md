@@ -31,7 +31,7 @@ A dense 27B model with a 262k context does not fit in 16 GB of VRAM. This engine
 | RAM | 64 GB DDR5 |
 | Build | CMake, `nvcc` (CUDA), `g++`, `hf` (Hugging Face CLI) |
 
-Leave at least ~2.5 GB of VRAM free for the engine.
+The engine uses nearly all of a 16 GB card: its peak is 15.5 GiB (15,890 MiB) of 16,026 MiB, which leaves about 130 MiB. Stop other programs that use the GPU before you start it. A smaller `--kv-window` frees VRAM (see [server.md](docs/server.md)).
 
 ## Build and run
 
