@@ -8,14 +8,14 @@ clone; `fj` infers the repo from the local `origin` remote.
 ## Conventions
 
 - **Create an issue**: `fj issue create "<title>" --body "<text>"`.
-  Use `--body-file <path>` for a multi-line body. If the repo has issue
-  templates and you want a blank issue, pass `--no-template`.
+  This `fj` has no `--body-file` and no `--no-template`. For a multi-line body,
+  write the text to a file and pass it with `--body "$(cat <path>)"`.
 - **Read an issue**: `fj issue view <number>`.
 - **List issues**: `fj issue search`. Open issues by default. Filters:
   `-s <open|closed|all>`, `-l <labels>`, `-a <assignee>`, `-c <creator>`,
   `-m <milestones>`, `--all` for every page.
-- **Comment on an issue**: `fj issue comment <number> "<text>"`,
-  or `--body-file <path>` for a longer body.
+- **Comment on an issue**: `fj issue comment <number> "<text>"`. The body is
+  the second argument; there is no `--body-file`.
 - **Apply / remove labels**: `fj issue edit <number> labels --add "<label>"`
   and `--rm "<label>"`. The label must already exist; `--add` does not create
   it and fails with `'<label>' doesn't exist`. See the note below.
