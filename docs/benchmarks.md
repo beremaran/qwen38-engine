@@ -1,6 +1,6 @@
 # Benchmarks
 
-This page gives the evidence for the claims in the README: how close the engine is to the BF16 model, how fast it is, and what it costs. Every engine number has its commit and sample size. The fidelity, MTP and task-eval sections give the exact commands (IFEval, GSM8K and MMLU-Pro). The speed and retrieval sections describe the method; their clients were one-off scripts and are not in the repository, so these runs cannot be run again from this repository. The robustness client (`tools/soak_client.py`, see [Robustness](#robustness)) and the long-context quality client (`tools/longctx_client.py`, see [Long-context quality](#long-context-quality-needle-test-with-the-committed-client)) are in the repository. The per-run results of the speed, retrieval and robustness runs are in [`docs/data/`](data/), one line for each request. The large fidelity files (for example the 53 MB BF16 reference of the short-context run) are not in the repository.
+This page gives the evidence for the claims in the README: how close the engine is to the BF16 model, how fast it is, and what it costs. Every engine number has its commit and sample size. The fidelity, MTP and task-eval sections give the exact commands (IFEval, GSM8K and MMLU-Pro). The speed and retrieval sections describe the method; their clients were one-off scripts and are not in the repository, so these runs cannot be run again from this repository. The robustness client (`tools/soak_client.py`, see [Robustness](#robustness)) the long-context quality client (`tools/longctx_client.py`, see [Long-context quality](#long-context-quality-needle-test-with-the-committed-client)) and the tool-call client (`tools/toolcall_client.py`, see [Tool calling](#tool-calling-committed-client)) are in the repository. The per-run results of the speed, retrieval and robustness runs are in [`docs/data/`](data/), one line for each request. The large fidelity files (for example the 53 MB BF16 reference of the short-context run) are not in the repository.
 
 All results are from one machine:
 
@@ -204,6 +204,58 @@ LLAMA_CPP_DIR=/path/to/llama.cpp make all
 ```
 
 The articles are the test set split at its top-level headings (` = Title = `); 60 have more than 2,000 characters.
+
+## Tool calling (committed client)
+
+Date: 2026-11-12. Engine source at `e466ff2` (the last commit that changed `src/`, `include/` or `CMakeLists.txt`); repo at `41c0ac1` plus the client in this change. Q4_K build, server defaults, started with `--reasoning low`; the client sends `enable_thinking: false`, so no request used thinking. Sampling is the model card instruct mode, sent by the client in each request: temperature 0.7, top_p 0.8, top_k 20, presence_penalty 1.5. Seeds 1, 2 and 3 (`--repeats 3`). The GPU was idle before the run.
+
+Client: `tools/toolcall_client.py` (standard library only). Its tests run without a GPU (`ctest -R test_toolcall_client`, 44 tests). It sends `POST /v1/chat/completions`, with the tools in the request, and scores by structure:
+
+- A call must name a declared tool. Its `arguments` must be a JSON object text that passes a by-hand schema check (type, enum, required, nested properties, items, minimum, maximum, minItems, `additionalProperties: false`). Integer is not a string, a float or a bool; the check is strict.
+- Then a per-case check compares the values that the prompt gave (for example the exact text, a path with backslashes, `"02134"` as a string, `false` as a boolean).
+- A "no call" case passes when the answer has text, no tool call, no raw call markup in the text, and `finish_reason` `stop`.
+- A follow-up case sends a `tool` result back. The answer passes when it has no new tool call and contains the value of the tool result (a plain substring test, for example `14.6`).
+- A rejection case sends a request that the server must refuse. It passes on HTTP 400 with an `error.message`, and a plain request after it must still work.
+- `finish_reason` must be `tool_calls` when there are calls. Call ids must not repeat. A stream must end with `[DONE]` and have one `finish_reason`.
+
+There are 39 cases: 30 that generate (24 non-streaming, 6 streaming) and 9 rejections. The 30 generating cases ran 3 times each (90 requests), the rejections once (9 requests): 99 results.
+
+Result: **93 of 99 results passed.** 84 of 90 generating results and 9 of 9 rejections. No server error. The server log has 109 requests received (99 results, 1 start check, 9 plain requests after the rejections), 100 `done` lines, 9 `rejected` lines (HTTP 400, each with the matching message, for example `tool_choice must be 'auto' or 'none'`), no line with error or warning. The 90 generating requests took 91.7 s in total (about 1 s each).
+
+| Group | Cases | Results passed | Note |
+|---|---|---|---|
+| Single call (string, enum, integer, `"02134"` as string, boolean, number) | 6 | 16 of 18 | Both fails are `set_flag`, see failure 1 |
+| Tool choice among several (5 tools declared) | 3 | 9 of 9 | |
+| Nested object, array of objects, array of strings, integer | 2 | 6 of 6 | |
+| Escapes: unicode, quotes, backslash, newline, call markup in a value | 5 | 11 of 15 | Quotes 2 of 3 (failure 3), call markup 0 of 3 (failure 2) |
+| `tool_choice` `auto` and `none` | 2 | 6 of 6 | `none` gave text and no call |
+| No tool needed | 2 | 6 of 6 | |
+| Parallel calls (two cities; stock price and timer) | 2 | 6 of 6 | Two calls with distinct ids each time |
+| Tool result follow-up (one result; two results) | 2 | 6 of 6 | |
+| Streaming (call, nested call, parallel calls, `none`, no tool, follow-up) | 6 | 18 of 18 | The server sends each call whole in one delta, with an `index` |
+| Rejections in `docs/server.md` (`tool_choice` `required`; named function; named function with `stream`; non-function tool) | 4 | 4 of 4 | |
+| Rejections from the server code, not in `docs/server.md` (function tool without name, `tools` not an array, history arguments not JSON, not an object, a number) | 5 | 5 of 5 | |
+
+Failures (6 results, 3 causes). Raw data: `eval-data/toolcall/run1/client/results.jsonl`.
+
+1. `set_flag`, "Turn the feature flag dark_mode off.", seeds 1 and 3: the server returned `"enabled":"False"` (a string), so the schema check failed (`expected boolean`). Seed 2 gave `false`. **Cause: engine parser.** `convert_value` in `src/chat/output_parser.cpp` reads a value that the schema does not mark as a string with `Json::parse`. The text `False` (Python spelling) is not JSON, so the parse fails and the function returns the raw text as a string. The model wrote `False`; the server passed a wrong type to the client. The same path would break `True` and `None` for `null`. Regression-test idea for `tests/test_output_parser.cpp`: a `<parameter=enabled>False</parameter>` block with a schema of type `boolean` must give `false` (and `True` must give `true`). This task did not change engine code. I did not log the raw model text; the cause follows from the code and from the output (a string `"False"` for a boolean property).
+2. Call markup in a value (`a </parameter> b <tool_call> c`, 3 of 3 failed): the server returned `"text":"a "`, with no error. The text ends at the first `</parameter>`. This follows from the Qwen call format (a value ends at `</parameter>`), so the parser cannot tell a literal tag from the end tag. The effect is silent data loss, not a 400. This is a case that I made hard on purpose. A real prompt rarely has this string, but a coding agent that writes XML-like files can.
+3. Quotes (`She said "stop" and left, it's 'fine'.`, seed 2): the model refused with text ("I'm not able to send that message ...") and made no call. The other two seeds passed. **Cause: model behavior** (a refusal of a harmless message; the text had a quote of the word "stop"). The server log shows a normal `done stop`. This is not an engine fault.
+
+What this result says and does not say:
+
+- It says: with the shipped defaults, the Q4_K engine and its parser give a call that fits the declared schema in 84 of 90 generating results, on these 30 prompts, and the two server-side faults are the `False` spelling and a literal `</parameter>`. The documented 400 rejections work, and the server stays up after each. The `tool_choice` `none` and the no-tool prompts gave no call. A tool result sent back is used in the answer.
+- It does not say: that tool calling is good in an agent loop. These are single-turn or one-step cases with at most 9 tools, short prompts (at most 646 tokens) and one clear intended call; nothing tests a long chain of calls, a long context, tools with large or ambiguous descriptions, or recovery after a tool error. The follow-up check is a substring test of one value; it does not judge if the answer is good. With thinking on (the card default is `xhigh`) the behavior may differ: not tested.
+- Sample size: 3 seeds for each case, so a case that passes 3 of 3 can still fail often (95% lower bound for 3 of 3 is about 44%). The group results have 18 results at most (Wilson 95% lower bound for 18 of 18: 82%). 84 of 90 has an interval of 86% to 97% for these prompts, not for tool use in general.
+- `tool_choice` as a named function is a documented 400, so forced calls are not possible. A client that needs a forced call cannot get one from this server.
+
+```sh
+make server
+mkdir -p eval-data/toolcall/run1
+./bin/qwen38_server --port 8338 --reasoning low 2> eval-data/toolcall/run1/server.log &
+python3 -I tools/toolcall_client.py http://127.0.0.1:8338 eval-data/toolcall/run1/client --repeats 3
+pkill -x qwen38_server
+```
 
 ## MTP speculative sampling
 
@@ -483,5 +535,5 @@ These are real faults that the checks above, or earlier forms of them, found. Th
 | No batching | Concurrent requests queue. |
 | ik_llama.cpp | Not compared. |
 | Context limit | Tested to the declared limit: one prompt of 262,141 tokens was prefilled and the needle at position 0 was found (see [The full context limit](#the-full-context-limit)). Only one request each was run, and a prompt at the limit leaves room for 2 to 4 output tokens. |
-| Task evals and retrieval | Short thinking, subsets. No GPQA yet, no tool-calling or coding benchmark, no llama.cpp task baseline (it decodes at about 5 tok/s here). |
+| Task evals and retrieval | Short thinking, subsets. No GPQA yet, no coding benchmark; tool calling has only the single-step cases of [Tool calling](#tool-calling-committed-client), no llama.cpp task baseline (it decodes at about 5 tok/s here). |
 | MTP-off speed | Not measured: the server has no switch for it. |

@@ -90,3 +90,16 @@ pkill -x qwen38_server
 ```
 
 Options: `--lengths`, `--depths`, `--seed`. The exit code is 0 when all cases pass, 1 when a case fails or has a server error, 2 for bad arguments or no server. Do not use `pgrep -f` or `pkill -f` with the client name while you wait for it: the pattern also matches your own shell. Method and result: [benchmarks.md](benchmarks.md#long-context-quality-needle-test-with-the-committed-client).
+
+## Run the tool-call test
+
+The client `tools/toolcall_client.py` needs only Python. Data goes to `eval-data/toolcall/<run>/`. The client refuses an output folder that exists. It sends 39 cases (30 that generate, 9 rejections); with `--repeats 3` that is 99 requests, about 2 minutes of requests (the first run took 92 s for the 90 generating requests).
+
+```sh
+mkdir -p eval-data/toolcall/run2
+./bin/qwen38_server --port 8338 --reasoning low 2> eval-data/toolcall/run2/server.log &
+python3 -I tools/toolcall_client.py http://127.0.0.1:8338 eval-data/toolcall/run2/client --repeats 3 | tee eval-data/toolcall/run2/client.out
+pkill -x qwen38_server
+```
+
+Options: `--repeats` (1 to 50, a rejection case always runs once), `--seed`. Each record in `results.jsonl` has the full request, the raw reply, the calls and the cause of a fail. The exit code is 0 when all pass, 1 when a result fails or has a server error, 2 for bad arguments or no working server. The tests run without a GPU: `ctest -R test_toolcall_client`. Method and result: [benchmarks.md](benchmarks.md#tool-calling-committed-client).

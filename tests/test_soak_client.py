@@ -272,7 +272,7 @@ class CutConnectionTests(Base):
 
         server = sc.Server(self.serve(cut).url)
         with self.assertRaises(sc.RequestFailed):
-            server.post(sc.CHAT_PATH, b"{}")
+            server.request(sc.CHAT_PATH, b"{}")
 
     def test_error_status_with_cut_body_raises_request_failed(self):
         def cut(h, p, b):
@@ -283,21 +283,21 @@ class CutConnectionTests(Base):
             h.close_connection = True
 
         with self.assertRaises(sc.RequestFailed):
-            sc.Server(self.serve(cut).url).post(sc.CHAT_PATH, b"{}")
+            sc.Server(self.serve(cut).url).request(sc.CHAT_PATH, b"{}")
 
     def test_connection_closed_with_no_answer(self):
         def drop(h, p, b):
             h.close_connection = True
 
         with self.assertRaises(sc.RequestFailed):
-            sc.Server(self.serve(drop).url).post(sc.CHAT_PATH, b"{}")
+            sc.Server(self.serve(drop).url).request(sc.CHAT_PATH, b"{}")
 
     def test_timeout_raises_request_failed(self):
         def hang(h, p, b):
             time.sleep(0.5)
 
         with self.assertRaises(sc.RequestFailed):
-            sc.Server(self.serve(hang).url).post(sc.CHAT_PATH, b"{}", timeout=0.1)
+            sc.Server(self.serve(hang).url).request(sc.CHAT_PATH, b"{}", timeout=0.1)
 
     def test_check_records_a_cut_answer_as_failed_and_goes_on(self):
         def drop(h, p, b):

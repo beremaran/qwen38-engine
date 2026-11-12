@@ -14,7 +14,6 @@ process is gone.
 """
 
 import argparse
-import http.client
 import json
 import math
 import random
@@ -23,11 +22,11 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
-from urllib.parse import urlsplit
+from pathlib import Path
 
-CHAT_PATH = "/v1/chat/completions"
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # `python3 -I` does not add the script folder
+from server_common import CHAT_PATH, HttpServer, RequestFailed  # noqa: E402
+
 MIN_TEXT_CHARS = 2_400_000  # about 600k tokens: over the 262,141-token prompt limit
 MAX_CONSECUTIVE_ERRORS = 10  # a dead server must not fill the file with errors
 LEAVE_PREFILL_WAIT = 5.0  # seconds a client waits before it leaves during prefill
@@ -42,10 +41,6 @@ TOOL = {
         "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
     },
 }
-
-
-class RequestFailed(Exception):
-    """No complete HTTP answer: connection refused or reset, timeout, or a cut body."""
 
 
 class ServerGone(Exception):
@@ -89,29 +84,7 @@ def read_vram_mib():
     return int(out.strip().splitlines()[0])
 
 
-class Server:
-    def __init__(self, url):
-        parts = urlsplit(url)
-        if parts.scheme != "http" or not parts.hostname or parts.port is None:
-            raise ValueError(f"URL must look like http://host:port, got {url!r}")
-        self.url, self.host, self.port = f"http://{parts.hostname}:{parts.port}", parts.hostname, parts.port
-
-    def post(self, path, body, timeout=7200):
-        """Returns (status, body bytes). Raises RequestFailed when there is no complete answer."""
-        request = urllib.request.Request(self.url + path, body, {"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as resp:
-                return resp.status, resp.read()
-        except urllib.error.HTTPError as e:
-            try:
-                return e.code, e.read()
-            except (OSError, http.client.HTTPException) as cut:
-                raise RequestFailed(f"status {e.code}, body cut: {cut!r}") from cut
-            finally:
-                e.close()
-        except (OSError, http.client.HTTPException) as e:  # URLError, timeout, reset, IncompleteRead
-            raise RequestFailed(repr(e)) from e
-
+class Server(HttpServer):
     def chat(self, extra=None, timeout=7200):
         body = {
             "model": "x",
@@ -120,7 +93,7 @@ class Server:
             "chat_template_kwargs": NO_THINKING,
         }
         body.update(extra or {})
-        return self.post(CHAT_PATH, json.dumps(body).encode(), timeout)
+        return self.request(CHAT_PATH, json.dumps(body).encode(), timeout)
 
     def healthy(self):
         """True when a plain request gives 200 and a non-empty answer. Any odd answer is False."""
@@ -178,7 +151,7 @@ class Soak:
 
     def expect(self, name, want, path, body):
         try:
-            status, answer = self.server.post(path, body)
+            status, answer = self.server.request(path, body)
         except RequestFailed as e:
             status, answer = None, repr(e).encode()
         ok = status == want and self.server.healthy()

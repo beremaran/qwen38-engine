@@ -41,6 +41,8 @@ Open dependency, checked 2026-11-12: the GPQA dataset (`Idavidrein/gpqa`) is not
 
 Plan step 1 is done: see [longctx-quality.md](longctx-quality.md). This page keeps the original opinion and plan as written.
 
+Plan step 2 is done: see [toolcall-quality.md](toolcall-quality.md) (2026-11-12, repo commit `41c0ac1` plus the client commit). Result: 93 of 99 results passed on easy single-step cases, with one engine parser bug found. Gap 3 is closed for single-step calls only; chains of calls, long context and thinking on are still untested.
+
 ## Sources
 
 - `docs/wiki/model-card-evals.md`

@@ -320,7 +320,7 @@ class MainTests(Base):
             self.assertGreater(r["prompt_tokens"], 0)
         body = fake.requests[0]
         self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
-        for key, value in lc.SAMPLING.items():
+        for key, value in lc.INSTRUCT_SAMPLING.items():
             self.assertEqual(body[key], value)
         self.assertEqual(len({r["prompt_sha256"] for r in cases}), 5)
 

@@ -22,28 +22,23 @@ server is not reachable.
 
 import argparse
 import hashlib
-import http.client
 import json
 import random
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
 
-CHAT_PATH = "/v1/chat/completions"
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # `python3 -I` does not add the script folder
+from server_common import CHAT_PATH, INSTRUCT_SAMPLING, HttpServer, RequestFailed  # noqa: E402
+
 MODELS_PATH = "/v1/models"
 MAX_PROMPT_MARGIN = 3  # the server accepts at most max_model_len - 3 prompt tokens
 MIN_TOKENS = 1_000
 OUTPUT_TOKENS = 128
 MAX_CONSECUTIVE_ERRORS = 3  # a dead server must not give a long list of errors
 INITIAL_CHARS_PER_TOKEN = 4.0  # replaced by the measured ratio after the first answer
-# Model card, instruct (thinking off) mode. The server defaults are the same; the client sends
-# them so that the record shows what was used.
-SAMPLING = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}
 DEFAULT_LENGTHS = (32_000, 128_000, 250_000)
 DEFAULT_DEPTHS = (0, 25, 50, 75, 100)
 MULTI_DEPTHS = (25, 50, 75)
@@ -52,10 +47,6 @@ CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
 ADJECTIVES = ("amber", "violet", "copper", "silent", "frozen", "hidden", "crimson", "granite", "willow", "ivory")
 NOUNS = ("harbor", "lantern", "orchard", "vault", "bridge", "workshop", "archive", "garden", "tower", "cellar")
 KINDS = ("single", "distractor", "multi")
-
-
-class RequestFailed(Exception):
-    """No complete HTTP answer: connection refused or reset, timeout, or a cut body."""
 
 
 @dataclass(frozen=True)
@@ -218,30 +209,7 @@ def score(prompt, content):
     return True, "exact"
 
 
-class Server:
-    def __init__(self, url):
-        parts = urlsplit(url)
-        if parts.scheme != "http" or not parts.hostname or parts.port is None:
-            raise ValueError(f"URL must look like http://host:port, got {url!r}")
-        self.url = f"http://{parts.hostname}:{parts.port}"
-
-    def request(self, path, body=None, timeout=7200):
-        """Returns (status, body bytes). Raises RequestFailed when there is no complete answer."""
-        headers = {"Content-Type": "application/json"} if body is not None else {}
-        request = urllib.request.Request(self.url + path, body, headers)
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as resp:
-                return resp.status, resp.read()
-        except urllib.error.HTTPError as e:
-            try:
-                return e.code, e.read()
-            except (OSError, http.client.HTTPException) as cut:
-                raise RequestFailed(f"status {e.code}, body cut: {cut!r}") from cut
-            finally:
-                e.close()
-        except (OSError, http.client.HTTPException) as e:  # URLError, timeout, reset, IncompleteRead
-            raise RequestFailed(repr(e)) from e
-
+class Server(HttpServer):
     def max_model_len(self):
         status, body = self.request(MODELS_PATH, timeout=30)
         if status != 200:
@@ -261,7 +229,7 @@ class Server:
             "max_tokens": OUTPUT_TOKENS,
             "seed": seed,
             "chat_template_kwargs": {"enable_thinking": False},
-            **SAMPLING,
+            **INSTRUCT_SAMPLING,
         }
         return self.request(CHAT_PATH, json.dumps(body).encode())
 
