@@ -49,7 +49,29 @@ Each article is one document, scored from position 2 to the end of the article, 
 | Run vs BF16 | Weights | Top-1 agreement (± 95%) | KL mean (± SE) | KL p99 | NLL shift (± SE) |
 |---|---|---|---|---|---|
 | engine Q4_K | Q4_K on every matrix | 92.01% ± 0.16 | 0.0289 ± 0.0005 | 0.283 | +0.0283 ± 0.0010 |
-| llama.cpp Q4_K_M | Q4_K, 42 tensors Q6_K (4.92 bpw) | 93.92% ± 0.14 | 0.0186 ± 0.0004 | 0.186 | +0.0120 ± 0.0007 |
+| llama.cpp Q4_K_M | Q4_K, 67 tensors Q6_K (4.92 bpw) | 93.92% ± 0.14 | 0.0186 ± 0.0004 | 0.186 | +0.0120 ± 0.0007 |
+| llama.cpp Q4_K, `--pure` (control) | Q4_K on all 506 converted tensors, output and embedding included (4.50 bpw) | 92.25% ± 0.16 | 0.0264 ± 0.0004 | 0.248 | +0.0178 ± 0.0009 |
+
+The 67 Q6_K tensors of Q4_K_M, from its quantize log (`eval-data/runs/quantize_q4km.log`): `output.weight`, 24 `attn_qkv`, 9 `attn_v` and 33 `ffn_down`. An earlier version of this page said 42; that number did not match the log.
+
+The control row tests the claim that the gap comes from the single-format design. It is the same llama.cpp quantizer with every tensor at Q4_K. Compare the three rows:
+
+| Step | Top-1 | KL | NLL shift |
+|---|---|---|---|
+| Engine Q4_K to llama.cpp pure Q4_K (same format, other quantizer and runtime) | +0.24 points | −0.0025 | −0.0105 |
+| llama.cpp pure Q4_K to Q4_K_M (67 tensors at Q6_K) | +1.67 points | −0.0078 | −0.0058 |
+| Engine Q4_K to Q4_K_M (the whole gap) | +1.91 points | −0.0103 | −0.0163 |
+
+The Q6_K tensors give most of the top-1 gap (87%) and of the KL gap (76%), but only 36% of the NLL-shift gap. The engine is still worse than pure Q4_K in KL (0.0289 against 0.0264) and clearly worse in NLL shift (+0.0283 ± 0.0010 against +0.0178 ± 0.0009). So the single-format design explains most of the KL and top-1 gap, and not all of it. What explains the rest is not tested here. The three rows use the same tokens, but the errors are not paired in these ± values, so they are not a significance test of each step. The control differs from the engine in more than the quantizer: llama.cpp also quantizes the embedding table to Q4_K (the engine keeps it in BF16), and the two runtimes round the activations in their own way. Data: [q4k_pure_control.txt](data/q4k_pure_control.txt).
+
+How the llama.cpp files were made, with llama.cpp commit `372dc5ca1` and 8 threads. No file used an importance matrix (imatrix): the Q4_K_M log has no imatrix line, and none of the three quantized GGUF headers holds a `quantize.imatrix` key, which `llama-quantize` writes when it reads an imatrix. The engine quantizer uses no imatrix either.
+
+```sh
+llama-quantize qwen38-27b-bf16.gguf qwen38-27b-q4km.gguf Q4_K_M 8           # log: eval-data/runs/quantize_q4km.log
+llama-quantize --pure qwen38-27b-bf16.gguf qwen38-27b-q4k-pure.gguf Q4_K 8  # log: eval-data/fidelity/q4k-pure/quantize.log
+```
+
+The Q5_K file (`qwen38-27b-q5k.gguf`) was made earlier with `llama-quantize` and the type Q5_K. Its quantize log was not kept, so its exact command line is not recorded.
 
 A few positions have a very large KL. Counted from `eval-data/runs/short_q4k.tsv` and `short_llq4km.tsv` against `short_bf16.tsv` (110,160 positions):
 
@@ -338,7 +360,7 @@ These are real faults that the checks above, or earlier forms of them, found. Th
 
 | Gap | Detail |
 |---|---|
-| Q4_K is worse than llama.cpp Q4_K_M | The engine uses one format for every matrix; Q4_K_M keeps the most sensitive tensors at Q6_K. KL 0.029 against 0.019. |
+| Q4_K is worse than llama.cpp Q4_K_M | KL 0.029 against 0.019. The control run (llama.cpp with every tensor at Q4_K, no imatrix) lands between them: KL 0.026. So the Q6_K tensors of Q4_K_M give about three quarters of the KL gap and 36% of the NLL-shift gap. The rest, and the engine's NLL shift being worse than pure Q4_K, has no tested cause. |
 | One model, one GPU class | Qwen3.8-27B only. Tested only on sm_89 with AVX-512. |
 | No batching | Concurrent requests queue. |
 | ik_llama.cpp | Not compared. |

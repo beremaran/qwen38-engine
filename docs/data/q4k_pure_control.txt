@@ -1,0 +1,68 @@
+# llama.cpp commit 372dc5ca1, BF16 GGUF -> Q4_K with --pure (no imatrix), scored against the BF16 reference eval-data/runs/short_bf16.tsv
+# llama-quantize --pure qwen38-27b-bf16.gguf qwen38-27b-q4k-pure.gguf Q4_K 8
+# ref_logprobs qwen38-27b-q4k-pure.gguf q4kpure.tsv articles/*.txt --prefill 2 --max-tokens 2048 --gpu-layers 30 --reference short_bf16.tsv
+# model size  = 52115.19 MiB (16.00 BPW)
+# quant size  = 14664.72 MiB (4.50 BPW)
+# tensors converted to q4_K: 506; to any other type: 0
+000.txt               1359 tokens  NLL 1.4789  perplexity 4.388  in 4 s
+001.txt               2046 tokens  NLL 1.9949  perplexity 7.352  in 6 s
+002.txt               2046 tokens  NLL 1.5330  perplexity 4.632  in 5 s
+003.txt               2046 tokens  NLL 1.4546  perplexity 4.283  in 5 s
+004.txt               2046 tokens  NLL 1.8272  perplexity 6.216  in 6 s
+005.txt               2046 tokens  NLL 1.6892  perplexity 5.415  in 5 s
+006.txt               2046 tokens  NLL 1.8662  perplexity 6.464  in 6 s
+007.txt               2046 tokens  NLL 1.9541  perplexity 7.057  in 6 s
+008.txt               2046 tokens  NLL 1.4893  perplexity 4.434  in 6 s
+009.txt               1981 tokens  NLL 2.3053  perplexity 10.027  in 5 s
+010.txt               2046 tokens  NLL 2.1483  perplexity 8.571  in 5 s
+011.txt               2046 tokens  NLL 1.6290  perplexity 5.099  in 6 s
+012.txt               1201 tokens  NLL 1.7482  perplexity 5.744  in 4 s
+013.txt               2046 tokens  NLL 1.6950  perplexity 5.447  in 6 s
+014.txt                643 tokens  NLL 1.2358  perplexity 3.441  in 2 s
+015.txt               2046 tokens  NLL 1.3468  perplexity 3.845  in 5 s
+016.txt               2046 tokens  NLL 1.5423  perplexity 4.675  in 5 s
+017.txt               1299 tokens  NLL 2.2135  perplexity 9.148  in 4 s
+018.txt               2046 tokens  NLL 2.4260  perplexity 11.314  in 6 s
+019.txt               2046 tokens  NLL 1.8934  perplexity 6.642  in 6 s
+020.txt               2046 tokens  NLL 2.1208  perplexity 8.338  in 6 s
+021.txt               1611 tokens  NLL 1.5618  perplexity 4.767  in 4 s
+022.txt               2046 tokens  NLL 2.0782  perplexity 7.990  in 6 s
+023.txt               2046 tokens  NLL 1.6428  perplexity 5.170  in 5 s
+024.txt               2046 tokens  NLL 1.5703  perplexity 4.808  in 5 s
+025.txt               2046 tokens  NLL 2.0131  perplexity 7.487  in 6 s
+026.txt               2046 tokens  NLL 1.5121  perplexity 4.536  in 5 s
+027.txt               1484 tokens  NLL 1.7175  perplexity 5.570  in 4 s
+028.txt               2046 tokens  NLL 2.0645  perplexity 7.882  in 6 s
+029.txt               1911 tokens  NLL 1.6320  perplexity 5.114  in 5 s
+030.txt               2046 tokens  NLL 1.8061  perplexity 6.087  in 6 s
+031.txt               1934 tokens  NLL 2.0059  perplexity 7.433  in 5 s
+032.txt               2046 tokens  NLL 1.8854  perplexity 6.589  in 6 s
+033.txt               2046 tokens  NLL 1.9272  perplexity 6.870  in 5 s
+034.txt               1861 tokens  NLL 1.9431  perplexity 6.980  in 5 s
+035.txt               2046 tokens  NLL 2.0724  perplexity 7.944  in 5 s
+036.txt               2046 tokens  NLL 1.9833  perplexity 7.267  in 6 s
+037.txt               2046 tokens  NLL 1.4955  perplexity 4.461  in 6 s
+038.txt               2046 tokens  NLL 2.1238  perplexity 8.363  in 6 s
+039.txt               2046 tokens  NLL 1.5492  perplexity 4.707  in 6 s
+040.txt               1293 tokens  NLL 2.3068  perplexity 10.042  in 4 s
+041.txt               2046 tokens  NLL 1.8751  perplexity 6.521  in 6 s
+042.txt               2046 tokens  NLL 1.6300  perplexity 5.104  in 5 s
+043.txt               1295 tokens  NLL 1.5284  perplexity 4.611  in 4 s
+045.txt               2046 tokens  NLL 1.9605  perplexity 7.103  in 5 s
+046.txt               1663 tokens  NLL 1.6126  perplexity 5.016  in 5 s
+047.txt               1759 tokens  NLL 2.1328  perplexity 8.438  in 5 s
+048.txt               2046 tokens  NLL 1.7553  perplexity 5.785  in 5 s
+049.txt               2046 tokens  NLL 1.6160  perplexity 5.033  in 6 s
+050.txt               1263 tokens  NLL 2.1195  perplexity 8.327  in 4 s
+051.txt               1271 tokens  NLL 1.6131  perplexity 5.018  in 4 s
+052.txt               1185 tokens  NLL 2.1145  perplexity 8.286  in 4 s
+053.txt               1164 tokens  NLL 1.7720  perplexity 5.883  in 3 s
+054.txt               2046 tokens  NLL 1.7647  perplexity 5.840  in 5 s
+055.txt                621 tokens  NLL 1.9220  perplexity 6.835  in 2 s
+056.txt               2046 tokens  NLL 1.4102  perplexity 4.097  in 5 s
+057.txt               2046 tokens  NLL 2.0042  perplexity 7.420  in 6 s
+058.txt               2046 tokens  NLL 1.5322  perplexity 4.628  in 6 s
+059.txt               2046 tokens  NLL 2.1084  perplexity 8.235  in 5 s
+vs reference: argmax agreement 92.25% +- 0.16 (101618 of 110160), mean |dlogp| 0.14615, max |dlogp| 17.0146
+              NLL shift +0.01781 nats/token (standard error 0.00088)
+              KL(ref||run) top-32 lower bound: mean 0.02643 (standard error 0.00044), median 0.01145, p99 0.2482, max 22.3655
