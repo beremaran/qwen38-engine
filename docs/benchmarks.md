@@ -98,9 +98,19 @@ LLAMA_CPP_DIR=/path/to/llama.cpp make all
 ./bin/eval_nll q4k.tsv articles/*.txt --prefill 2 --max-tokens 2048 --reference bf16.tsv
 ./bin/ref_logprobs qwen38-27b-q4km.gguf llq4km.tsv articles/*.txt --prefill 2 --max-tokens 2048 --gpu-layers 30 --reference bf16.tsv
 
-# depth D (8192, 32768, 131072, 258048)
-./bin/ref_logprobs qwen38-27b-bf16.gguf bf16_D.tsv wiki.test.raw --prefill D --max-tokens D+2048 --gpu-layers 8
-./bin/eval_nll q4k_D.tsv wiki.test.raw --prefill D --max-tokens D+2048 --reference bf16_D.tsv
+# depth D: prefill D, score the next 2,048 tokens (max-tokens = D + 2048)
+# D = 8192
+./bin/ref_logprobs qwen38-27b-bf16.gguf bf16_8192.tsv wiki.test.raw --prefill 8192 --max-tokens 10240 --gpu-layers 8
+./bin/eval_nll q4k_8192.tsv wiki.test.raw --prefill 8192 --max-tokens 10240 --reference bf16_8192.tsv
+# D = 32768
+./bin/ref_logprobs qwen38-27b-bf16.gguf bf16_32768.tsv wiki.test.raw --prefill 32768 --max-tokens 34816 --gpu-layers 8
+./bin/eval_nll q4k_32768.tsv wiki.test.raw --prefill 32768 --max-tokens 34816 --reference bf16_32768.tsv
+# D = 131072
+./bin/ref_logprobs qwen38-27b-bf16.gguf bf16_131072.tsv wiki.test.raw --prefill 131072 --max-tokens 133120 --gpu-layers 8
+./bin/eval_nll q4k_131072.tsv wiki.test.raw --prefill 131072 --max-tokens 133120 --reference bf16_131072.tsv
+# D = 258048
+./bin/ref_logprobs qwen38-27b-bf16.gguf bf16_258048.tsv wiki.test.raw --prefill 258048 --max-tokens 260096 --gpu-layers 8
+./bin/eval_nll q4k_258048.tsv wiki.test.raw --prefill 258048 --max-tokens 260096 --reference bf16_258048.tsv
 ```
 
 The articles are the test set split at its top-level headings (` = Title = `); 60 have more than 2,000 characters.
