@@ -185,26 +185,23 @@ Engine Q4_K, commit `3b5e608`, lm-evaluation-harness 0.4.13 (`local-chat-complet
 |---|---|---|
 | IFEval, all 541 prompts | Thinking off; T 0.7, top-p 0.8, top-k 20, presence penalty 1.5; seed 1 | Prompt strict 81.5% ± 1.7, prompt loose 85.0% ± 1.5; instruction strict 87.1%, loose 89.9% |
 | GSM8K (`gsm8k_cot_llama`, first 250, 8-shot) | Thinking off; same sampling; seeds 1, 2, 3 | 94.4%, 95.6%, 95.2% (each ± 1.4) |
-| MMLU-Pro (first 20 per subject, 280, 5-shot as turns) | Reasoning low; T 1.0, top-p 0.95, top-k 20; at most 4,096 tokens; seed 1 | 75.4% ± 2.5 on all 280; 81.8% on the 258 readable answers (see below) |
+| MMLU-Pro (first 20 per subject, 280, 5-shot as turns) | Reasoning low; T 1.0, top-p 0.95, top-k 20; at most 16,384 tokens; seed 1; answer regex allows bold marks | 78.9% ± 2.4 (221 of 280); 80.7% on the 274 readable answers (see below) |
 
-MMLU-Pro: 22 of 280 answers have no letter that the harness can read. They count as wrong. The table shows the score both ways.
+MMLU-Pro, final run (engine commit `528b220`, at most 16,384 tokens, answer regex `answer is[\s*]*\(?([A-J])\)?`): 221 of 280 are right (78.9%). 6 answers have no text, and they count as wrong. Over the 274 readable answers the score is 221 of 274 (80.7%).
 
-| Score | Correct | Total | Share |
-|---|---|---|---|
-| All answers (the number in the table above) | 211 | 280 | 75.4% |
-| Readable answers only | 211 | 258 | 81.8% |
+The harness default regex is `answer is \(?([A-J])\)?`. It does not read "The answer is **(D)**." because of the bold marks. The final run uses a regex that allows `*` and spaces after "answer is". This is the only change to the lm-evaluation-harness task.
 
-All 22 answers were examined in the saved per-sample logs. The 16 answers with empty text were run again with the same prompt, seed 1 and 4,096 tokens, to learn why they are empty.
+The 6 empty answers are the same 6 questions as in the first run (below). A replay with the same prompt and seed shows the model ends its turn inside its thinking and writes no answer text; the server returns the thinking as reasoning. 4 of the 6 name the right letter in the thinking, 1 names a wrong letter, and 1 names none. This was checked for these 6 only. If the 4 right letters were counted, the score would be 225 of 280 (80.4%); this number is not the result.
+
+**First run: at most 4,096 tokens, default regex, commit `3b5e608`.** 211 of 280 right (75.4%), 211 of 258 readable (81.8%). All 22 unreadable answers were examined in the saved per-sample logs. The 16 empty answers were run again with the same prompt, seed 1 and 4,096 tokens, to learn why they were empty.
 
 | Class | Count | What it is | Letter in the text or thinking |
 |---|---|---|---|
 | Truncation | 10 | Thinking reached the 4,096-token limit. No answer text. | None. The final answer is not known. |
-| Turn ended inside thinking | 6 | The model ends its turn with no answer text. The server returns the thinking as reasoning. | 4 right, 1 wrong, 1 none |
-| Parser miss | 6 | The text ends "The answer is **(D)**." The bold marks stop the harness regex. | 4 right, 2 wrong |
+| Turn ended inside thinking | 6 | The model ends its turn with no answer text. | 4 right, 1 wrong, 1 none |
+| Regex miss | 6 | The text ends "The answer is **(D)**." The bold marks stop the default regex. | 4 right, 2 wrong |
 
-So the harness regex did miss 6 answers, and 4 of them were right. The claim "not a parser fault" holds only for the 16 empty answers: for those, the replay shows a token limit (10) or the model ending its turn inside thinking (6). If the 6 regex misses were read correctly, the score would be 215 of 280 (76.8%). If the 4 right letters in thinking were also counted, it would be 219 of 280 (78.2%). The result stays 211 of 280.
-
-**Replay of the 10 truncated answers with a 32,768-token limit.** Same prompt, same sampling, seed 1, engine Q4_K. All 10 ended by themselves, after 4,879 to 9,756 tokens, so a 16,384-token limit gives the same result. The letter was read by hand from the last "The answer is" line. 6 of 10 are right (business 16, chemistry 16, chemistry 19, computer science 6, engineering 5, engineering 6) and 4 are wrong. With these 6, the score would be 217 of 280 (77.5%). One of the 6 ends "**(A)**", which the harness regex also does not read. The 4,096-token limit therefore cost up to 6 questions (2.1 points). This was a replay of 10 questions, not a full run at the larger limit, so the table above is not changed.
+The 10 truncated questions, run again with a 32,768-token limit, all ended by themselves after 4,879 to 9,756 tokens, and 6 of 10 were right. In the final run, which uses a 16,384-token limit, no answer reached the limit. So the 4,096-token limit and the bold-mark regex together cost 10 right answers (211 to 221 of 280).
 
 ```sh
 lm_eval --model local-chat-completions \
