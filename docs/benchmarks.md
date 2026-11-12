@@ -465,6 +465,94 @@ The GSM8K and MMLU-Pro commands above were run with `--limit 3` at commit `9a0fa
 | GSM8K, `--limit 3`, 8-shot, seed 1 | `--reasoning off` | flexible-extract 3 of 3; strict-match 2 of 3 (one answer lacks the strict pattern) | 16 s |
 | MMLU-Pro, `--limit 3` (42 questions), 5-shot, seed 1 | `--reasoning low` | 36 of 42 right (85.7%); 0 answers with no letter; 0 answers at the token limit (`done      length`) | 9.4 min |
 
+## GPQA Diamond pilot at xhigh (thinking on)
+
+Date 2026-11-12. Engine commit `74ba08f` (Q4_K, server defaults, `--reasoning xhigh`, which is the model-card default). lm-evaluation-harness 0.4.13, task `gpqa_diamond_cot_zeroshot`, `local-chat-completions`, one request at a time. This is a pilot: 20 of the 198 items. It measures thinking length, time and extraction. It is not a GPQA score.
+
+Method:
+
+```sh
+export HF_TOKEN=...   # the dataset is gated; the token stays in the shell environment
+./bin/qwen38_server --port 8338 --reasoning xhigh 2> eval-data/gpqa/pilot1/server.log
+M="--model local-chat-completions --model_args base_url=http://127.0.0.1:8338/v1/chat/completions,model=qwen3.8-27b,num_concurrent=1,tokenized_requests=False,timeout=7200,max_retries=1"
+G="--gen_kwargs temperature=1.0,top_p=0.95,top_k=20,max_gen_toks=32768,seed=1"
+# items 0 to 9
+lm_eval $M --apply_chat_template --tasks gpqa_diamond_cot_zeroshot --limit 10 --log_samples --output_path eval-data/gpqa/pilot1 $G
+# items 10 to 19 (--limit cannot skip items; --samples selects them)
+lm_eval $M --apply_chat_template --tasks gpqa_diamond_cot_zeroshot --log_samples --output_path eval-data/gpqa/pilot2 \
+  --samples '{"gpqa_diamond_cot_zeroshot":[10,11,12,13,14,15,16,17,18,19]}' $G
+```
+
+| Setting | Value |
+|---|---|
+| Sampling | Model-card thinking sampling: temperature 1.0, top_p 0.95, top_k 20, seed 1 |
+| Token limit | `max_gen_toks=32768` for thinking and answer together. The default `timeout=300` of the harness client is too short (a 32,768-token item takes 14 minutes), so the run uses `timeout=7200` and `max_retries=1`. |
+| Items | The first 20 of the 198 items, in dataset order. Both batches ran in one server process, so `eval-data/gpqa/pilot1/server-both-batches.log` has all 20 requests (`req#1` to `req#10` are batch 1, `req#11` to `req#20` are batch 2). Batch 2 was added because batch 1 took 38.7 minutes (3.9 minutes per item), under the 6 minutes set as the limit for an extension. |
+| Prompt | The task prompt "What is the correct answer to this question: ... Let's think step by step:". It does not tell the model how to write the answer. |
+| Scoring | The task has two filters. `strict-match` needs the text "The answer is " (the model never writes it: 0 of 20). `flexible-extract` takes the last `(A)` to `(D)` in the reply. |
+
+Per-item data (item = `doc_id`; tokens are the server's own counts from the `done` line of each request; "reading" is my reading of the final answer):
+
+| Item | Prompt tokens | Output tokens | Thinking tokens | Time (s) | Finish | Harness `flexible-extract` | Reading of the reply | Target |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 172 | 1,210 | 925 | 24.4 | stop | (D) | D, right | D |
+| 1 | 181 | 27,333 | 27,045 | 644.5 | stop | (C) | C, right | C |
+| 2 | 201 | 1,694 | 1,299 | 34.8 | stop | (D) | D, right | D |
+| 3 | 178 | 8,354 | 7,978 | 188.0 | stop | (C) | C, right | C |
+| 4 | 409 | 4,712 | 3,886 | 99.8 | stop | (C) | C, right | C |
+| 5 | 227 | 1,351 | 797 | 26.9 | stop | [invalid] | `\boxed{\text{A}}`, right | A |
+| 6 | 213 | 3,045 | 2,654 | 68.3 | stop | [invalid] | `\boxed{\text{C } ...}`, right | C |
+| 7 | 494 | 7,159 | 6,620 | 164.0 | stop | (A) | A, right | A |
+| 8 | 285 | 32,768 | 32,768 | 824.6 | length | [invalid] | no answer (empty reply) | D |
+| 9 | 176 | 10,217 | 9,935 | 244.7 | stop | (B) | B, right | B |
+| 10 | 416 | 17,949 | 17,542 | 402.7 | stop | (B) | B, right | B |
+| 11 | 200 | 1,336 | 952 | 27.5 | stop | [invalid] | `\boxed{\text{D: ...}}`, right | D |
+| 12 | 365 | 32,768 | 32,768 | 827.3 | length | [invalid] | no answer (empty reply) | B |
+| 13 | 172 | 15,979 | 15,618 | 383.3 | stop | (B) | "at repeats" = B, wrong | A |
+| 14 | 330 | 1,460 | 1,048 | 30.0 | stop | (A) | A, right | A |
+| 15 | 244 | 32,768 | 32,768 | 804.0 | length | [invalid] | no answer (empty reply) | A |
+| 16 | 182 | 1,456 | 1,035 | 31.1 | stop | (C) | C, right | C |
+| 17 | 269 | 14,687 | 14,291 | 329.0 | stop | (C) | C, wrong | B |
+| 18 | 565 | 22,995 | 22,480 | 526.2 | stop | (C) | C, right | C |
+| 19 | 225 | 2,250 | 1,975 | 47.7 | stop | (D) | "1, 2, and 4" = D, right | D |
+
+Summary of the 20 items:
+
+| Quantity | Value |
+|---|---|
+| Output tokens (thinking and answer) | mean 12,075; median 7,757; max 32,768 (the cap); 7 of 20 items below 2,300 and 8 of 20 above 14,000 |
+| Thinking tokens | mean 11,719; median 7,299; max 32,768 (the cap) |
+| Answer tokens (output minus thinking) | 275 to 826 on the 17 finished items |
+| Time for each item | mean 286 s (4.8 minutes); median 176 s; range 24 s to 827 s; standard deviation 292 s |
+| Time of the two batches | 38.7 minutes for items 0 to 9 (232 s each), 56.8 minutes for items 10 to 19 (341 s each); 95.5 minutes in total |
+| Speed | 42.2 output tokens per second over all items; 39.6 to 50.4 for single items (long items are slower: 39.6 to 40.8 at the cap, 47 to 50 for items under 1,500 tokens). MTP: 54% to 68% of drafts accepted (the `done` line of each request). |
+| Items that hit the token limit | 3 of 20 (items 8, 12, 15). All 32,768 tokens were thinking. The reply is empty, so the harness scores these as `[invalid]` (wrong). They took 805 to 827 s each, 43% of all request time. I did not read their thinking text: the harness saves only the reply, and the server log has no text. |
+| Server errors | 0. The server log has no line with "error", "warn" or "fail". |
+
+Accuracy (n = 20, so the 95% Wilson interval is wide):
+
+| Count | Right | Interval |
+|---|---|---|
+| Harness `flexible-extract` (batch 1: 7 of 10; batch 2: 5 of 10) | 12 of 20 = 60% | 39% to 78% |
+| My reading of the final answer, truncated items counted as wrong | 15 of 20 = 75% | 53% to 89% |
+| My reading, only the 17 items that finished | 15 of 17 = 88% | 66% to 97% |
+| `strict-match` | 0 of 20 | The model never writes "The answer is " |
+
+Extraction with long thinking:
+
+- Thinking is separate from the reply. The server puts it in `reasoning_content`, so the harness regex reads only the final answer text, and a long thinking text does not disturb it.
+- The 17 finished replies are short (275 to 826 tokens) and all state one answer. The regex needs a letter in brackets, like `(C)`. In 3 of 17 replies (items 5, 6, 11) the model wrote `\boxed{\text{A}}` or `\boxed{\text{D: ...}}`. The regex found no letter, and the harness scored them wrong, but they are right. So the harness number (60%) is lower than my reading (75%) because of 3 extraction misses and 3 truncations.
+- Two cases need care. In items 13 and 19 the only bracketed letter in the reply is near the start (character 24, an echo of the choices), and the final line gives the answer as text ("at repeats", "1, 2, and 4"). The regex took that early letter. For both, it is the same option as the final text (B is "At repeats"; D is "1,2,4"), so the score is right here. A reply that names one option first and then chooses another would be scored by the wrong letter. I found no such case in 20 items, but the regex cannot tell.
+- A fix for scoring is a task-prompt or regex change (for example, a regex for `\boxed{...}` or an instruction "End with: The answer is (X)"). I did not make it, because the pilot measures the default task as it is.
+
+Full-run estimate (198 items, same settings): 198 x 286 s = 15.8 hours. A bootstrap of the 20 times (20,000 resamples) gives a 95% interval of 9.2 to 23.0 hours. The two batches alone give 12.8 hours (items 0 to 9) and 18.7 hours (items 10 to 19). Three reasons the number is uncertain:
+
+1. The sample has 20 items and the time per item has a long tail (a standard deviation as large as the mean).
+2. Time is cut at the 32,768-token cap in 15% of items. The real mean is higher than 286 s if the cap is raised. If the 3 capped items needed 65,000 tokens (a guess, not a measurement), the mean would be about 410 s and the full run about 22 hours.
+3. The first 20 items may not represent the 198 items (the subjects are mixed in dataset order, but I did not check the split).
+
+The earlier assumption of 8,000 to 20,000 tokens per item (9 to 31 hours) agrees with the measured mean of 12,075 tokens; the measured median (7,757) is lower, and the long tail is what costs time. Also, a run with a cap of 32,768 would leave about 30 of 198 items without an answer. Data: `eval-data/gpqa/pilot1/` and `eval-data/gpqa/pilot2/` (results, samples, harness output, server log).
+
 ## Robustness
 
 Server defaults, Q4_K build (`./bin/Q4_K/qwen38_server`), commit `3b5e608`. The first 60-minute run used the Q4_K build: the Claude Code session of that day (script step "soak, 60 minutes, Q4_K server defaults") started `./bin/Q4_K/qwen38_server --port 8338`, and the server log and `soak.jsonl` of the run end at the same minute (2026-11-11 21:03 +0800). The client of that run was a one-off script. `tools/soak_client.py` is a rewrite of it, with the same five kinds of record and the same 15 checks (one change: it wants 400, not 200, for invalid UTF-8 in `content`; see below). Its tests need no GPU: `tests/test_soak_client.py` (ctest `test_soak_client`).
@@ -535,5 +623,5 @@ These are real faults that the checks above, or earlier forms of them, found. Th
 | No batching | Concurrent requests queue. |
 | ik_llama.cpp | Not compared. |
 | Context limit | Tested to the declared limit: one prompt of 262,141 tokens was prefilled and the needle at position 0 was found (see [The full context limit](#the-full-context-limit)). Only one request each was run, and a prompt at the limit leaves room for 2 to 4 output tokens. |
-| Task evals and retrieval | Short thinking, subsets. No GPQA yet, no coding benchmark; tool calling has only the single-step cases of [Tool calling](#tool-calling-committed-client), no llama.cpp task baseline (it decodes at about 5 tok/s here). |
+| Task evals and retrieval | Short thinking, subsets. GPQA only as a 20-item pilot at `xhigh` ([GPQA Diamond pilot](#gpqa-diamond-pilot-at-xhigh-thinking-on)), no full GPQA run, no coding benchmark; tool calling has only the single-step cases of [Tool calling](#tool-calling-committed-client), no llama.cpp task baseline (it decodes at about 5 tok/s here). |
 | MTP-off speed | Not measured: the server has no switch for it. |

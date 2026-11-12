@@ -43,6 +43,8 @@ Plan step 1 is done: see [longctx-quality.md](longctx-quality.md). This page kee
 
 Plan step 2 is done: see [toolcall-quality.md](toolcall-quality.md) (2026-11-12, repo commit `41c0ac1` plus the client commit). Result: 93 of 99 results passed on easy single-step cases, with one engine parser bug found. Gap 3 is closed for single-step calls only; chains of calls, long context and thinking on are still untested.
 
+Plan step 3 is done as a pilot: see [gpqa-xhigh-pilot.md](gpqa-xhigh-pilot.md) (2026-11-12, repo commit `74ba08f`). Result: 20 items at `xhigh`, mean 12,075 output tokens and 286 s for each item, 3 of 20 items cut at the 32,768-token cap, 12 of 20 right by the harness and 15 of 20 by my reading. Gap 1 is closed for thinking length and time only. There is still no full GPQA score. The dataset dependency above is solved: the venv downloads it with `HF_TOKEN`.
+
 ## Sources
 
 - `docs/wiki/model-card-evals.md`

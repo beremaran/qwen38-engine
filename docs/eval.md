@@ -103,3 +103,12 @@ pkill -x qwen38_server
 ```
 
 Options: `--repeats` (1 to 50, a rejection case always runs once), `--seed`. Each record in `results.jsonl` has the full request, the raw reply, the calls and the cause of a fail. The exit code is 0 when all pass, 1 when a result fails or has a server error, 2 for bad arguments or no working server. The tests run without a GPU: `ctest -R test_toolcall_client`. Method and result: [benchmarks.md](benchmarks.md#tool-calling-committed-client).
+
+## Run the GPQA Diamond pilot
+
+The dataset `Idavidrein/gpqa` is gated. Set `HF_TOKEN` in the shell environment before you start the harness; never write the token in a file, a log or a command line that is saved. Data goes to `eval-data/gpqa/<run>/`. The server runs with the default `--reasoning xhigh`. The task is `gpqa_diamond_cot_zeroshot` (198 items). The default client timeout of 300 s is too short for long thinking, so set `timeout=7200,max_retries=1` in `--model_args`, and `max_gen_toks=32768` in `--gen_kwargs`. The full commands are in [benchmarks.md](benchmarks.md#gpqa-diamond-pilot-at-xhigh-thinking-on).
+
+- `--limit N` takes the first N items. To take other items, use `--samples '{"gpqa_diamond_cot_zeroshot":[10,11,...]}'` (the two flags do not work together).
+- Answer regex: the task has no instruction for the answer format. `strict-match` needs "The answer is " and finds nothing. `flexible-extract` needs a letter in brackets, like `(C)`, and gives `[invalid]` for `\boxed{\text{C}}`. Read every `[invalid]` item (`filtered_resps` in `samples_*.jsonl`) and every item with `done      length` in the server log before you write a score.
+- The harness saves only the reply, not the thinking text. Get the thinking length from the `done` line of the server log (`output N (thinking M)`).
+- A 32,768-token item takes about 14 minutes. A full run is about 16 hours (9 to 23 hours); run it in the background and wait with `kill -0 <pid>`.
