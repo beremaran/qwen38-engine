@@ -8,7 +8,7 @@ This guide shows how to run the task evals in [benchmarks.md](benchmarks.md) and
 
 ```
 eval-data/
-  venv/                       lm-evaluation-harness install
+  lm-eval-venv/               lm-evaluation-harness install (made by the Set up step)
   <task>/<run>/               one folder for each run
     results_*.json            scores from lm_eval
     samples_*.jsonl           one line for each question (needs --log_samples)
@@ -16,13 +16,23 @@ eval-data/
     replay-*.jsonl            single questions that were run again
 ```
 
+Older data is in the same folder:
+
+| Path | Content |
+|---|---|
+| `runs/` | Logs and `.tsv` files of the depth, needle, soak, speed and quantize runs in `benchmarks.md` |
+| `runs/tasks/` | IFEval, GSM8K (seeds 1 to 3) and MMLU-Pro outputs of the first runs, and the server logs of those runs |
+| `articles/`, `wikitext-2-raw/`, `w2.zip` | Text inputs for the fidelity and speed runs |
+| `gguf-headers/` | Headers of the GGUF files used for the llama.cpp comparison |
+| `venv/lmeval/` | Copy of the first harness venv. Its scripts point to `/mnt/warehouse/eval-data/venv/lmeval`, so it does not run from here. Use `lm-eval-venv`. |
+
 The MMLU-Pro runs in `benchmarks.md` are in `eval-data/mmlu-pro/`: `run1-4096` is the first run (4,096 tokens, default regex) and `run2-16384` is the final run.
 
 ## Set up
 
 ```sh
-python3 -m venv eval-data/venv
-eval-data/venv/bin/pip install "lm-eval[api]==0.4.13"
+python3 -m venv eval-data/lm-eval-venv
+eval-data/lm-eval-venv/bin/pip install "lm-eval[api]==0.4.13"
 ```
 
 ## MMLU-Pro answer regex
@@ -31,7 +41,7 @@ The default regex of the `mmlu_pro` task does not read "The answer is **(D)**." 
 
 ```sh
 sed -i "s/regex_pattern: 'answer is .*/regex_pattern: 'answer is[\\\\s*]*\\\\(?([ABCDEFGHIJ])\\\\)?'/" \
-  eval-data/venv/lib/python3*/site-packages/lm_eval/tasks/mmlu_pro/_default_template_yaml
+  eval-data/lm-eval-venv/lib/python3*/site-packages/lm_eval/tasks/mmlu_pro/_default_template_yaml
 ```
 
 Check that the file now shows `answer is[\s*]*\(?([ABCDEFGHIJ])\)?`. This edit is lost when you reinstall the package.
@@ -49,7 +59,7 @@ Check that the file now shows `answer is[\s*]*\(?([ABCDEFGHIJ])\)?`. This edit i
 2. Run the harness (20 questions for each of the 14 subjects, 280 in total):
 
    ```sh
-   eval-data/venv/bin/lm_eval --model local-chat-completions \
+   eval-data/lm-eval-venv/bin/lm_eval --model local-chat-completions \
      --model_args base_url=http://127.0.0.1:8338/v1/chat/completions,model=qwen3.8-27b,num_concurrent=1,tokenized_requests=False \
      --apply_chat_template --fewshot_as_multiturn \
      --tasks mmlu_pro --num_fewshot 5 --limit 20 --log_samples \

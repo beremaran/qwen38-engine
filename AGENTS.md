@@ -21,3 +21,9 @@ Five default triage roles, one label each (`needs-triage`, `needs-info`,
 
 Single-context: one root `GLOSSARY.md` and one `docs/adr/`. See
 `docs/agents/domain.md`.
+
+## Eval data
+
+- Raw eval data (samples, logs, `.tsv` files, text inputs) is in `eval-data/`. Git ignores it. `docs/eval.md` lists the content and shows how to run the task evals again.
+- A number in `docs/benchmarks.md` comes from a run in `eval-data/`. Open the samples and the server log before you write about the cause of a result.
+- Keep the data of every new eval run in `eval-data/<task>/<run>/`, with the server log.
