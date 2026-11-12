@@ -1,6 +1,8 @@
 #include "src/chat/output_parser.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <string_view>
 
 #include "src/chat/text.hpp"
 
@@ -37,14 +39,47 @@ std::vector<std::string> ToolSchemas::parameter_types(const std::string& tool, c
 
 namespace {
 
+bool equals_ignore_case(const std::string& text, const char* word) {
+  const std::string_view w(word);
+  if (text.size() != w.size()) return false;
+  for (size_t i = 0; i < w.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(text[i])) != w[i]) return false;
+  }
+  return true;
+}
+
+bool matches_type(const Json& value, const std::string& type) {
+  if (type == "boolean") return value.is_boolean();
+  if (type == "null") return value.is_null();
+  if (type == "integer") return value.is_number_integer();
+  if (type == "number") return value.is_number();
+  if (type == "object") return value.is_object();
+  if (type == "array") return value.is_array();
+  return true;  // "string" is handled by the caller; an unknown type name accepts any JSON
+}
+
 // Qwen writes strings raw and everything else as JSON. Only the schema can tell
-// the two apart for values like 42 or true.
-Json convert_value(const std::string& raw, const std::vector<std::string>& types) {
-  if (raw == "null" && std::find(types.begin(), types.end(), "null") != types.end()) return nullptr;
-  const bool string_allowed = types.empty() || std::find(types.begin(), types.end(), "string") != types.end();
-  if (string_allowed) return raw;
-  Json parsed = Json::parse(raw, nullptr, /*allow_exceptions=*/false);
-  return parsed.is_discarded() ? Json(raw) : parsed;
+// the two apart for values like 42 or true. The model may also write the Python
+// spellings True, False and None, in any case. A value that fits no type of a
+// non-string schema is an error: nullopt, never a string.
+std::optional<Json> convert_value(const std::string& raw, const std::vector<std::string>& types) {
+  const auto allows = [&](const char* type) { return std::find(types.begin(), types.end(), type) != types.end(); };
+  if (raw == "null" && allows("null")) return nullptr;  // JSON null wins even when a string is allowed
+  if (types.empty() || allows("string")) return raw;
+  Json parsed;
+  if (allows("boolean") && equals_ignore_case(raw, "true")) {
+    parsed = true;
+  } else if (allows("boolean") && equals_ignore_case(raw, "false")) {
+    parsed = false;
+  } else if (allows("null") && (equals_ignore_case(raw, "null") || equals_ignore_case(raw, "none"))) {
+    parsed = nullptr;
+  } else {
+    parsed = Json::parse(raw, nullptr, /*allow_exceptions=*/false);
+    if (parsed.is_discarded()) return std::nullopt;
+  }
+  const bool fits = std::any_of(types.begin(), types.end(), [&](const std::string& t) { return matches_type(parsed, t); });
+  if (!fits) return std::nullopt;
+  return parsed;
 }
 
 }  // namespace
@@ -81,7 +116,9 @@ std::optional<ParsedToolCall> parse_tool_call_body(const std::string& body, cons
     if (!value.empty() && value.front() == '\n') value.erase(0, 1);
     if (!value.empty() && value.back() == '\n') value.pop_back();
 
-    call.arguments[key] = convert_value(value, schemas.parameter_types(call.name, key));
+    std::optional<Json> converted = convert_value(value, schemas.parameter_types(call.name, key));
+    if (!converted) return std::nullopt;
+    call.arguments[key] = std::move(*converted);
     pos = value_end + kParameterEnd.size();
   }
   return call;

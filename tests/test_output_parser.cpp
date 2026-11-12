@@ -37,7 +37,12 @@ Parsed run_text(const Tokenizer& tok, Reasoning mode, const std::vector<Json>& t
 }
 
 const Json kBash = Json::parse(R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{
-  "cmd":{"type":"string"},"timeout":{"type":"integer"},"env":{"type":"object"},"flag":{"type":["boolean","null"]},"mode":{"type":["string","null"]}}}}})");
+  "cmd":{"type":"string"},"timeout":{"type":"integer"},"env":{"type":"object"},"flag":{"type":["boolean","null"]},"enabled":{"type":"boolean"},"ratio":{"type":"number"},"mode":{"type":["string","null"]}}}}})");
+
+// A call with one parameter, written as the model writes it.
+std::string one_call(const std::string& key, const std::string& value) {
+  return "<tool_call>\n<function=bash>\n<parameter=" + key + ">\n" + value + "\n</parameter>\n</function>\n</tool_call>";
+}
 
 }  // namespace
 
@@ -103,11 +108,48 @@ int main() {
                               "<tool_call>\n<function=bash>\n<parameter=cmd>\nnull\n</parameter>\n</function>\n</tool_call>");
     CHECK(p.calls.size() == 1 && p.calls[0].arguments["cmd"] == "null");
   }
-  // Wrong type for the schema stays text instead of failing.
+  // A value that does not fit a non-string schema type fails the call. It never becomes a string (#42).
   {
-    const Parsed p = run_text(*tok, Reasoning::Off, tools,
-                              "<tool_call>\n<function=bash>\n<parameter=timeout>\nsoon\n</parameter>\n</function>\n</tool_call>");
-    CHECK(p.calls.size() == 1 && p.calls[0].arguments["timeout"] == "soon");
+    for (const char* bad : {"soon", "1.5", "true", "[1]"}) {
+      const Parsed p = run_text(*tok, Reasoning::Off, tools, one_call("timeout", bad));
+      CHECK_MSG(p.calls.empty(), "integer accepted: " << bad);
+      CHECK_MSG(p.content.find(bad) != std::string::npos, "call text lost for: " << bad);
+    }
+    for (const char* bad : {"maybe", "yes", "1", "0", "None", "\"false\"", "", "tru e"}) {
+      const Parsed p = run_text(*tok, Reasoning::Off, tools, one_call("enabled", bad));
+      CHECK_MSG(p.calls.empty(), "boolean accepted: '" << bad << "'");
+    }
+    const Parsed ratio = run_text(*tok, Reasoning::Off, tools, one_call("ratio", "2"));
+    CHECK(ratio.calls.size() == 1 && ratio.calls[0].arguments["ratio"] == 2);
+  }
+  // Python spellings and JSON spellings of booleans and null, any case (#42).
+  {
+    for (const char* text : {"False", "false", "FALSE", "fAlSe"}) {
+      const Parsed p = run_text(*tok, Reasoning::Off, tools, one_call("enabled", text));
+      CHECK_MSG(p.calls.size() == 1 && p.calls[0].arguments["enabled"] == false, "not false: " << text);
+      CHECK(p.calls.size() != 1 || p.calls[0].arguments["enabled"].is_boolean());
+    }
+    for (const char* text : {"True", "true", "TRUE"}) {
+      const Parsed p = run_text(*tok, Reasoning::Off, tools, one_call("enabled", text));
+      CHECK_MSG(p.calls.size() == 1 && p.calls[0].arguments["enabled"] == true, "not true: " << text);
+    }
+    // Boolean or null: both spellings of null work.
+    for (const char* text : {"None", "none", "null", "NULL", "Null"}) {
+      const Parsed p = run_text(*tok, Reasoning::Off, tools, one_call("flag", text));
+      CHECK_MSG(p.calls.size() == 1 && p.calls[0].arguments["flag"].is_null(), "not null: " << text);
+    }
+    const Parsed flag = run_text(*tok, Reasoning::Off, tools, one_call("flag", "False"));
+    CHECK(flag.calls.size() == 1 && flag.calls[0].arguments["flag"] == false);
+    // Null only where the schema allows it: a boolean-only schema rejects null and None.
+    for (const char* text : {"null", "None"}) {
+      const Parsed p = run_text(*tok, Reasoning::Off, tools, one_call("enabled", text));
+      CHECK_MSG(p.calls.empty(), "null accepted for boolean: " << text);
+    }
+    // A string parameter keeps the text of a Python spelling.
+    const Parsed str = run_text(*tok, Reasoning::Off, tools, one_call("cmd", "False"));
+    CHECK(str.calls.size() == 1 && str.calls[0].arguments["cmd"] == "False");
+    const Parsed none_str = run_text(*tok, Reasoning::Off, tools, one_call("mode", "None"));
+    CHECK(none_str.calls.size() == 1 && none_str.calls[0].arguments["mode"] == "None");
   }
   // Malformed and unterminated calls surface as content instead of vanishing.
   {

@@ -107,6 +107,21 @@ The server rejects `n` above 1, `logprobs`, `frequency_penalty`, non-function to
 
 `stop` (chat completions only) takes a string or up to 4 strings. The answer ends before the first match to complete, and the match is not returned; generation stops there. The reasoning and tool calls are not searched.
 
+## Tool-call parsing
+
+The model writes a call as `<tool_call><function=NAME><parameter=KEY>VALUE</parameter>...</function></tool_call>`. The parser (`src/chat/output_parser.cpp`) reads the body when the `</tool_call>` token arrives. It holds the body until then, so no text of a call is sent early.
+
+How a value becomes an argument, by the type in the tool schema:
+
+| Schema type | Rule |
+|---|---|
+| `string`, or no type | The value is text. The one exception: the exact text `null` is JSON null when the schema also allows `null`. |
+| `boolean` | `true` or `false` in any case (`True`, `False`, `FALSE`) gives a JSON boolean. |
+| `null` | `null` or `none` in any case (`None`) gives JSON null, only when the schema allows `null`. |
+| other types | The value is JSON (`integer`, `number`, `object`, `array`). |
+
+A value must fit one of the schema types. If it does not (for example `maybe` for a boolean, `soon` for an integer, `None` for a boolean without `null`), the whole call is malformed. The server does not make a string of it. It sends the call text as content, the same as for any other malformed call.
+
 ## Reasoning memory
 
 Most chat clients do not send `reasoning_content` back. Then the history differs from what the model wrote, and the engine must read the whole prompt again.

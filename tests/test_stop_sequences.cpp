@@ -67,15 +67,15 @@ int main() {
     CHECK(m.feed("abc") == "abc");
     CHECK(m.feed("d\ne") == "d");
     CHECK(m.stopped());
-    CHECK(m.feed("more") == "");
-    CHECK(m.flush() == "");
+    CHECK(m.feed("more").empty());
+    CHECK(m.flush().empty());
   }
   // Text that only looks like a prefix is released as soon as the next piece breaks it.
   {
     const StopSequences seq({"</answer>"});
     StopMatcher m(seq);
     CHECK(m.feed("x </ans") == "x ");
-    CHECK(m.feed("wer>") == "");
+    CHECK(m.feed("wer>").empty());
     CHECK(m.stopped());
   }
   {
