@@ -158,7 +158,7 @@ llama.cpp runs `llama-server` with `-c 262144 -fa on -ctk q8_0 -ctv q8_0 --fit o
 | 130,661 | 24.6 (21.2–28.5) | 3.04 | – |
 | 244,581 | 19.1 (18.7–19.6) | 2.17 | – |
 
-The engine's spread comes from MTP: the share of accepted drafts depends on the text and on the sampling settings (32% to 59% of drafts per request here, at temperature 1.0; a lower temperature or more predictable text gives more). llama.cpp's speed is almost constant.
+The engine's spread comes from MTP: the share of accepted drafts depends on the text and on the sampling settings (32% to 59% of drafts per request here, at temperature 1.0; a lower temperature or more predictable text gives more). llama.cpp's speed varied little between runs at a fixed depth.
 
 MTP is part of the engine and cannot be turned off in the server, so the speed without MTP is not measured. The median was 2.28 tokens per step.
 
@@ -271,7 +271,7 @@ These are real faults that the checks above, or earlier forms of them, found. Th
 |---|---|
 | Q4_K is worse than llama.cpp Q4_K_M | The engine uses one format for every matrix; Q4_K_M keeps the most sensitive tensors at Q6_K. KL 0.029 against 0.019. |
 | One model, one GPU class | Qwen3.8-27B only. Tested only on sm_89 with AVX-512. |
-| One request at a time | No batching across requests. |
+| No batching | Concurrent requests queue. |
 | ik_llama.cpp | Not compared. |
 | Task evals and retrieval | Short thinking, subsets. No GPQA yet, no tool-calling or coding benchmark, no llama.cpp task baseline (it decodes at about 5 tok/s here). |
 | MTP-off speed | Not measured: the server has no switch for it. |
