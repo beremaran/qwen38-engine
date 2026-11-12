@@ -44,7 +44,7 @@ Text: the wikitext-2 raw test set (sha256 `173c87a5…dd08`, from the llama.cpp 
 
 ### Short context: 60 articles, 110,160 tokens
 
-Each article is one document, scored from position 2 to 2047.
+Each article is one document, scored from position 2 to the end of the article, at most position 2047. 40 of the 60 articles reach position 2047 (2,046 scored positions each). The other 20 are shorter; the shortest has 621 scored positions (2,560 characters). So the total is 110,160 and not 60 × 2,046 = 122,760.
 
 | Run vs BF16 | Weights | Top-1 agreement (± 95%) | KL mean (± SE) | KL p99 | NLL shift (± SE) |
 |---|---|---|---|---|---|
