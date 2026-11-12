@@ -1,6 +1,6 @@
 # Benchmarks
 
-This page gives the evidence for the claims in the README: how close the engine is to the BF16 model, how fast it is, and what it costs. Every engine number has its commit and sample size. The fidelity, MTP and task-eval sections give the exact commands (IFEval, GSM8K and MMLU-Pro). The speed, retrieval and robustness sections describe the method; their clients were one-off scripts and are not in the repository, so these runs cannot be run again from this repository. The per-run results of the speed, retrieval and robustness runs are in [`docs/data/`](data/), one line for each request. The large fidelity files (for example the 53 MB BF16 reference of the short-context run) are not in the repository.
+This page gives the evidence for the claims in the README: how close the engine is to the BF16 model, how fast it is, and what it costs. Every engine number has its commit and sample size. The fidelity, MTP and task-eval sections give the exact commands (IFEval, GSM8K and MMLU-Pro). The speed and retrieval sections describe the method; their clients were one-off scripts and are not in the repository, so these runs cannot be run again from this repository. The robustness client is in the repository (`tools/soak_client.py`, see [Robustness](#robustness)). The per-run results of the speed, retrieval and robustness runs are in [`docs/data/`](data/), one line for each request. The large fidelity files (for example the 53 MB BF16 reference of the short-context run) are not in the repository.
 
 All results are from one machine:
 
@@ -369,7 +369,13 @@ The GSM8K and MMLU-Pro commands above were run with `--limit 3` at commit `9a0fa
 
 ## Robustness
 
-Server defaults, commit `3b5e608`.
+Server defaults, Q4_K build (`./bin/Q4_K/qwen38_server`), commit `3b5e608`. The first 60-minute run used the Q4_K build: the Claude Code session of that day (script step "soak, 60 minutes, Q4_K server defaults") started `./bin/Q4_K/qwen38_server --port 8338`, and the server log and `soak.jsonl` of the run end at the same minute (2026-11-11 21:03 +0800). The client of that run was a one-off script. `tools/soak_client.py` is a rewrite of it, with the same five kinds of record and the same 15 checks (one change: it wants 400, not 200, for invalid UTF-8 in `content`; see below). Its tests need no GPU: `tests/test_soak_client.py` (ctest `test_soak_client`).
+
+```sh
+python3 -I tools/soak_client.py http://127.0.0.1:8338 <server pid> <minutes> out.jsonl <text file>
+```
+
+The text file is any plain text (the runs used wikitext-2 raw `wiki.test.raw`). The client does not overwrite an existing output file. Exit code 0 means that every check and request gave the wanted result.
 
 | Check | Result |
 |---|---|
@@ -395,6 +401,19 @@ The 60-minute run (3,599 s) has five kinds of record. Per-record data and the va
 The server log shows 1,017 requests received. The 28 extra requests come from the 15 checks above (11 were rejected with 400, 17 ran). Of the 15 checks, 14 gave the wanted status. The check "invalid UTF-8 in content" gave 400, and the test script wanted 200. The 400 is correct: a JSON body must be valid UTF-8, and the server rejects the body as `invalid_json`. The test expectation was wrong. The earlier row "raw invalid UTF-8 bytes: 400" is the right result.
 
 RSS grew from 15,519 to 15,562 MiB (+43 MiB) in the first 36 minutes (client records, one per request). It was 15,545 MiB at minute 6, 15,556 MiB at minute 11.5 and 15,561 MiB at minute 15.7. After minute 36.5 it did not change (15,562 MiB). VRAM did not change.
+
+### Smoke run of the committed client
+
+The committed client ran for 5 minutes against the Q4_K server at commit `bb2d445` (server defaults, GPU otherwise idle). Data: `eval-data/soak/smoke1/` (`soak.jsonl`, `server.log`, `client.stdout`, `exit_code.txt`). It is a smoke run of the client, not a second robustness run, and the 60-minute numbers above stay as they are.
+
+| Item | Result |
+|---|---|
+| Exit code | 0 |
+| Input checks | 15 of 15 gave the wanted result. `seed` 2^70 gave 400, as the fix `d5fecfa` makes it (the 60-minute run, which was before the fix, gave 200). Invalid UTF-8 in `content` gave 400 and was wanted. The next request after a client left was answered in 0.7 s (during prefill) and 0.3 s (during decode) |
+| Soak records | 53 in 5 minutes (short 18, long 12, tool 8, client leaves early 7, concurrent group 8); 0 errors |
+| VRAM | 15,890 MiB in every record |
+| Server RSS | 15,477 MiB at start, 15,497 MiB at end |
+| Server log | 106 requests received: 86 done, 12 rejected (the invalid-input checks), 8 cancelled (a client left); 0 lines with "error" or "warn" |
 
 ## Failures found during development
 
