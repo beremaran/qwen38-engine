@@ -24,7 +24,7 @@ The machine was idle during the runs: no VM, no other GPU program.
 | Does quality hold at long context? | Yes. Top-1 agreement stays at about 92% and KL at about 0.02 from 8k to 258k (KL 0.0200 at 8k, 0.0221 at 258k with the default sparse attention; 0.0216 at 258k with exact attention). A 4-key needle test finds 15 of 15 needles up to 240k tokens. |
 | Is the server stable? | 698 mixed requests in 60 minutes with 0 errors, no VRAM growth, and correct 400 answers for bad input. |
 | Does MTP speculation change the output? | No measurable change: a chi-square test of 3000 samples per mode gives p = 0.20 to 0.44. |
-| How fast is it? | Decode at 4k context: 35.4 tok/s. llama.cpp Q4_K_M on the same machine and context: 5.6 tok/s (12.9 with a 40k context). At 245k: 19.1 against 2.2 tok/s. Two cautions: the engine uses MTP speculation and llama.cpp does not (without MTP the engine would be about 2.3x slower, see [Speed](#speed)); and the engine is less accurate than llama.cpp Q4_K_M, so the pair is not at equal quality. |
+| How fast is it? | Decode at 4k context: 35.4 tok/s. llama.cpp Q4_K_M on the same machine and context: 5.6 tok/s (12.9 with a 40k context). At 245k: 19.1 against 2.2 tok/s. Two cautions: the engine uses MTP speculation and llama.cpp does not (see [Speed](#speed)); and the engine is less accurate than llama.cpp Q4_K_M, so the pair is not at equal quality. |
 
 ## Fidelity against BF16
 
@@ -148,7 +148,7 @@ llama.cpp runs `llama-server` with `-c 262144 -fa on -ctk q8_0 -ctv q8_0 --fit o
 
 The engine's spread comes from MTP: the share of accepted drafts depends on the text and on the sampling settings (32% to 59% of drafts per request here, at temperature 1.0; a lower temperature or more predictable text gives more). llama.cpp's speed is almost constant.
 
-MTP is part of the engine and cannot be turned off in the server. The median was 2.28 tokens per step. A step reads the weights once whatever the number of drafts, so without MTP the engine would decode at about the measured speed divided by 2.3: about 15.5 tok/s at 4k. This is derived, not measured. So against llama.cpp at a 262k context, the engine's kernels and CPU/GPU split give about 2.8x (15.5 against 5.6 tok/s), and MTP gives the rest. Against llama.cpp with a 40k context, the engine without MTP would be a little faster (15.5 against 12.9 tok/s): at short context, most of the engine's decode lead comes from MTP.
+MTP is part of the engine and cannot be turned off in the server, so the speed without MTP is not measured. The median was 2.28 tokens per step.
 
 ### Prefill, tokens per second (time to first token)
 
@@ -168,7 +168,7 @@ MTP is part of the engine and cannot be turned off in the server. The median was
 
 ### Why decode is this fast, and what limits it
 
-Each decode step reads all weights once. The attention, DeltaNet and the hot half of each FFN are in VRAM. The cold FFN neurons are in host RAM; 8 CPU cores compute part of them, and the GPU streams another part over PCIe. The CPU part is limited by DRAM bandwidth (the measured read ceiling is 53 GB/s). The engine keeps 12,800 of 17,408 FFN neurons per layer on the GPU, so the CPU cores and the PCIe stream read the other 4,608 neurons per layer (26.5 MB). MTP verifies 3 drafts in the same weight pass, which gives about 2.2 tokens per step on these prompts.
+Each decode step reads all weights once. The attention, DeltaNet and the hot half of each FFN are in VRAM. The cold FFN neurons are in host RAM; 8 CPU cores compute part of them, and the GPU streams another part over PCIe. The CPU part is limited by DRAM bandwidth. The engine keeps 12,800 of 17,408 FFN neurons per layer on the GPU, so the CPU cores and the PCIe stream read the other 4,608 neurons per layer. MTP verifies 3 drafts in the same weight pass, which gives about 2.2 tokens per step on these prompts.
 
 ## Task evals
 
@@ -243,4 +243,4 @@ These are real faults that the checks above, or earlier forms of them, found. Th
 | One request at a time | No batching across requests. |
 | ik_llama.cpp | Not compared. |
 | Task evals and retrieval | Short thinking, subsets. No GPQA yet, no tool-calling or coding benchmark, no llama.cpp task baseline (it decodes at about 5 tok/s here). |
-| MTP-off speed | Derived from tokens per step, not measured: the server has no switch for it. |
+| MTP-off speed | Not measured: the server has no switch for it. |
