@@ -115,7 +115,11 @@ class Base(unittest.TestCase):
     def setUp(self):
         stdout, sys.stdout = sys.stdout, io.StringIO()  # Soak.log prints every record
         self.addCleanup(setattr, sys, "stdout", stdout)
-        for name, value in (("LEAVE_PREFILL_WAIT", 0.05), ("LEAVE_DECODE_WAIT", 0.05), ("STREAM_LEAVE_WAIT", (0.01, 0.02))):
+        for name, value in (
+            ("LEAVE_PREFILL_WAIT", 0.05),
+            ("LEAVE_DECODE_WAIT", 0.05),
+            ("STREAM_LEAVE_WAIT", (0.01, 0.02)),
+        ):
             old = getattr(sc, name)
             setattr(sc, name, value)
             self.addCleanup(setattr, sc, name, old)

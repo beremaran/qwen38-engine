@@ -137,7 +137,10 @@ class Server:
         except OSError as e:
             raise RequestFailed(repr(e)) from e
         try:
-            head = f"POST {CHAT_PATH} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+            head = (
+                f"POST {CHAT_PATH} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n\r\n"
+            )
             sock.sendall(head.encode() + body)
             time.sleep(wait)
         except OSError as e:
@@ -179,7 +182,15 @@ class Soak:
         except RequestFailed as e:
             status, answer = None, repr(e).encode()
         ok = status == want and self.server.healthy()
-        self.log({"check": name, "status": status, "want": want, "ok": bool(ok), "body": answer[:160].decode(errors="replace")})
+        self.log(
+            {
+                "check": name,
+                "status": status,
+                "want": want,
+                "ok": bool(ok),
+                "body": answer[:160].decode(errors="replace"),
+            }
+        )
         if not ok:
             self.fails.append(name)
 
@@ -200,7 +211,12 @@ class Soak:
         raw("JSON array body", 400, CHAT_PATH, b"[1,2]")
         raw("empty body", 400, CHAT_PATH, b"")
         # A JSON body must be valid UTF-8, so the server must reject these bytes.
-        raw("invalid UTF-8 in content", 400, CHAT_PATH, b'{"messages":[{"role":"user","content":"\xff\xfe"}],"max_tokens":8}')
+        raw(
+            "invalid UTF-8 in content",
+            400,
+            CHAT_PATH,
+            b'{"messages":[{"role":"user","content":"\xff\xfe"}],"max_tokens":8}',
+        )
         self.expect_chat("messages wrong type", 400, {"messages": "hi"})
         self.expect_chat("temperature wrong type", 400, {"temperature": "hot"})
         self.expect_chat("max_tokens negative", 400, {"max_tokens": -5})
@@ -252,8 +268,18 @@ class Soak:
                 s, _ = chat({"messages": [{"role": "user", "content": content}], "max_tokens": 100})
                 err = None if s == 200 else s
             elif kind == "tool":
-                s, b = chat({"messages": [{"role": "user", "content": f"List the files in /tmp ({n})."}], "tools": [TOOL], "max_tokens": 300})
-                err = None if s == 200 and json.loads(b)["choices"][0]["message"].get("tool_calls") else f"{s} no tool call"
+                s, b = chat(
+                    {
+                        "messages": [{"role": "user", "content": f"List the files in /tmp ({n})."}],
+                        "tools": [TOOL],
+                        "max_tokens": 300,
+                    }
+                )
+                err = (
+                    None
+                    if s == 200 and json.loads(b)["choices"][0]["message"].get("tool_calls")
+                    else f"{s} no tool call"
+                )
             elif kind == "stream_leave":
                 self.server.leave_early(stream_body("Count to 300.", 500), rng.uniform(*STREAM_LEAVE_WAIT))
                 err = None
@@ -287,10 +313,28 @@ class Soak:
                 vram, rss = self.mem()
             except ServerGone as e:
                 self.fails.append(f"soak {n} {kind}: {e}")
-                self.log({"n": n, "kind": kind, "seconds": round(time.monotonic() - t0, 1), "error": str(e), "vram_mib": None, "rss_mib": None})
+                self.log(
+                    {
+                        "n": n,
+                        "kind": kind,
+                        "seconds": round(time.monotonic() - t0, 1),
+                        "error": str(e),
+                        "vram_mib": None,
+                        "rss_mib": None,
+                    }
+                )
                 n += 1
                 break
-            self.log({"n": n, "kind": kind, "seconds": round(time.monotonic() - t0, 1), "error": err, "vram_mib": vram, "rss_mib": rss})
+            self.log(
+                {
+                    "n": n,
+                    "kind": kind,
+                    "seconds": round(time.monotonic() - t0, 1),
+                    "error": err,
+                    "vram_mib": vram,
+                    "rss_mib": rss,
+                }
+            )
             consecutive = consecutive + 1 if err else 0
             if err:
                 self.fails.append(f"soak {n} {kind}: {err}")
@@ -302,8 +346,15 @@ class Soak:
             last = self.mem()
         except ServerGone:
             last = (None, None)
-        self.log({"summary": True, "requests": n, "fails": self.fails, "vram_first_last": [first[0], last[0]], "rss_first_last": [first[1], last[1]]})
-
+        self.log(
+            {
+                "summary": True,
+                "requests": n,
+                "fails": self.fails,
+                "vram_first_last": [first[0], last[0]],
+                "rss_first_last": [first[1], last[1]],
+            }
+        )
 
 
 def main(argv, vram_fn=read_vram_mib):
