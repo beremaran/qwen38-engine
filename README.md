@@ -16,7 +16,7 @@ Measured on an RTX 4070 Ti SUPER + Ryzen 7 7800X3D; method, commands and limits 
 | Decode at 245k context | 19.1 tok/s | 2.2 |
 | Prefill, 33k-token prompt | 1,933 tok/s | 1,059 |
 
-Quality does not fall with depth up to 258k tokens. The engine is faster than llama.cpp but measurably less accurate than llama.cpp's Q4_K_M.
+Measured against BF16 on wikitext-2, top-1 agreement stays at about 92% and KL at about 0.02 from 8k to 258k tokens (KL 0.0200 at 8k, 0.0221 at 258k); see [benchmarks.md](docs/benchmarks.md) for what this test cannot show. The engine is faster than llama.cpp but measurably less accurate than llama.cpp's Q4_K_M.
 
 ## Why
 
