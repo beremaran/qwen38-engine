@@ -62,10 +62,12 @@ Most tests run without a GPU. A few engine tests need the GPU and the repacked w
 ## Formatting and lint
 
 ```sh
-make format        # clang-format over all C++/CUDA sources
+make format        # clang-format over C++/CUDA sources, ruff over Python
 make format-check  # fail if any file is unformatted
-make lint          # clang-tidy over the C++ sources
+make lint          # clang-tidy over the C++ sources, ruff over Python
 ```
+
+Install ruff with `uv tool install ruff` (or `pipx install ruff`). Its config is in `pyproject.toml`.
 
 ## Layout
 

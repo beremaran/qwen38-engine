@@ -50,16 +50,23 @@ $(REPACKED_DIR)/qwen38_mtp_head.bin: $(MODEL_STAMP)
 
 SOURCES = $(shell git ls-files '*.cpp' '*.hpp' '*.cu' '*.cuh' '*.h' ':!third_party')
 
+PY_SOURCES = $(shell git ls-files '*.py' ':!third_party')
+
 format:
 	clang-format -i $(SOURCES)
+	ruff check --select I --fix --quiet $(PY_SOURCES)
+	ruff format $(PY_SOURCES)
 
 format-check:
 	clang-format --dry-run --Werror $(SOURCES)
+	ruff format --check $(PY_SOURCES)
 
-# C++ sources only: clang-tidy cannot parse the CUDA files with nvcc's flags.
+# clang-tidy runs on C++ sources only: it cannot parse the CUDA files with nvcc's flags.
+# ruff covers the Python files.
 lint:
 	$(CMAKE_CONFIGURE) >/dev/null
 	run-clang-tidy.py -p $(BUILD_DIR) -quiet $(shell git ls-files 'src/*.cpp' 'tests/*.cpp')
+	ruff check $(PY_SOURCES)
 
 clean:
 	rm -rf build bin
