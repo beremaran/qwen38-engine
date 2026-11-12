@@ -52,8 +52,8 @@ Check that the file now shows `answer is[\s*]*\(?([ABCDEFGHIJ])\)?`. This edit i
 
    ```sh
    mkdir -p eval-data/mmlu-pro/run3
-   QUANT=Q4_K make server
-   ./bin/Q4_K/qwen38_server --port 8338 --reasoning low 2> eval-data/mmlu-pro/run3/server.log
+   make server
+   ./bin/qwen38_server --port 8338 --reasoning low 2> eval-data/mmlu-pro/run3/server.log
    ```
 
 2. Run the harness (20 questions for each of the 14 subjects, 280 in total):

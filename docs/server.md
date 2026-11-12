@@ -6,26 +6,16 @@
 
 ```
 make model repack server
-./bin/Q5_K/qwen38_server --port 8338
+./bin/qwen38_server --port 8338
 ```
 
-`make model` downloads the BF16 weights to `model/`. `make repack` quantizes them to `repacked/<quant>/`. `make` builds everything, `make test` builds and runs the tests, and `make run ARGS="--kv-sparse-budget 0"` builds and starts the server.
+`make model` downloads the BF16 weights to `model/`. `make repack` quantizes them to `repacked/`. `make` builds everything, `make test` builds and runs the tests, and `make run ARGS="--kv-sparse-budget 0"` builds and starts the server.
 
-Start it from the repository root. It reads `./model/tokenizer.json` and `./repacked/<quant>/*`.
+Start it from the repository root. It reads `./model/tokenizer.json` and `./repacked/*`.
 
 ### Weight quant
 
-The weight quant is set when you build. Each quant has its own `build/`, `bin/` and `repacked/` directory, so a binary cannot load the weights of a different quant.
-
-```
-QUANT=Q4_K make model repack server
-./bin/Q4_K/qwen38_server --port 8338
-```
-
-| `QUANT` | Hot FFN neurons per layer (GPU) | Cold neurons per layer (CPU + PCIe stream) | NLL change vs Q5_K |
-|---|---|---|---|
-| `Q5_K` (default) | 5632 | 11776 (7680 + 4096) | — |
-| `Q4_K` | 12800 | 4608 (2560 + 2048) | +0.017 nats/token, 92% same top-1 |
+The weights are Q4_K. Each layer keeps 12800 hot FFN neurons in VRAM (GPU). The other 4608 cold neurons per layer are in host RAM: 2560 are computed by the CPU cores and 2048 are streamed to the GPU over PCIe.
 
 Q4_K with `--kv-window 65536 --prefill-batch 2048 --kv-sparse-budget 2048`, measured on 2026-11-10 (RTX 4070 Ti SUPER, Ryzen 7 7800X3D):
 
@@ -35,7 +25,7 @@ Q4_K with `--kv-window 65536 --prefill-batch 2048 --kv-sparse-budget 2048`, meas
 | Decode, 3 thinking prompts x 500 tokens, seed 1 | 40.4–42.8 tokens per second, 41.3 on average (61.3 ms per step) |
 | VRAM free | 146 MiB |
 
-Q4_K decodes faster because each FFN has fewer cold bytes to read from host RAM, and that read limits the decode.
+Decode is limited by the read of the cold FFN bytes from host RAM.
 
 Stop other programs that hold more than 2.5 GiB of VRAM first.
 
@@ -51,7 +41,7 @@ Stop other programs that hold more than 2.5 GiB of VRAM first.
 | `--disk-kv-checkpoint-size` | `32G` | Disk limit for the checkpoints. A number of bytes with an optional `K`, `M`, `G` or `T` suffix (powers of 1024). Needs `--use-disk-kv-checkpoints`. |
 | `--disk-kv-checkpoint-dir` | `$XDG_CACHE_HOME/qwen38/kv-checkpoints` (or `~/.cache/...`) | Where the checkpoints go. Needs `--use-disk-kv-checkpoints`. |
 | `--prefill-batch` | `2048` | Prompt tokens per prefill pass, at most the KV window. |
-| `--repacked`, `--model-dir` | `repacked/<quant>`, `model` | Weight and tokenizer directories. |
+| `--repacked`, `--model-dir` | `repacked`, `model` | Weight and tokenizer directories. |
 | `--help` | - | Print the flag list and exit. |
 
 ## Endpoints
@@ -145,7 +135,7 @@ Prefill runs many prompt tokens per pass on the GPU. Each pass reads every weigh
 
 | Part | How |
 |---|---|
-| Projections and FFN | Int8 tensor-core GEMM (`src/prefill/gemm_q8.cuh`). Activations are quantized like decode's Q8_K (int8, one scale per 256 values). Per 256-value superblock it computes decode's dot product: sub-block dots in int8 MMA, scale sums exact in int32, the mins in an fp16 MMA with fp32 sums (their activation factor as an fp16 hi + lo pair). Weights come in by a 3-stage cp.async pipeline (2 for Q5_K) and are expanded from nibbles as the MMA fragments load. |
+| Projections and FFN | Int8 tensor-core GEMM (`src/prefill/gemm_q8.cuh`). Activations are quantized like decode's Q8_K (int8, one scale per 256 values). Per 256-value superblock it computes decode's dot product: sub-block dots in int8 MMA, scale sums exact in int32, the mins in an fp16 MMA with fp32 sums (their activation factor as an fp16 hi + lo pair). Weights come in by a 3-stage cp.async pipeline and are expanded from nibbles as the MMA fragments load. |
 | Cold FFN weights | The up rows (out of the neuron packets) and a copy of the cold down_proj quantized along the cold neurons (`qwen38_cold_down.bin`, 849 MB for Q4_K) are streamed from host RAM through a double buffer while the previous layer computes. The FFN is always dense. |
 | Embeddings | The GPU gathers the batch's rows from the bf16 table in mapped host memory. |
 | DeltaNet | Batched gates, and the conv in parallel chunks of 64 tokens. The recurrence walks the tokens in order: each lane pair keeps one state column in registers. The output norm writes the int8 GEMM input directly. |

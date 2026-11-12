@@ -8,15 +8,15 @@ The result is an OpenAI-compatible server a coding harness can point at directly
 
 Measured on an RTX 4070 Ti SUPER + Ryzen 7 7800X3D; method, commands and limits in [`docs/benchmarks.md`](docs/benchmarks.md); to run the task evals again, see [`docs/eval.md`](docs/eval.md).
 
-| | Q5_K (default) | Q4_K | llama.cpp, same machine |
-|---|---|---|---|
-| Top-1 agreement with BF16 (110k tokens) | 95.4% | 92.0% | Q5_K 95.8%, Q4_K_M 93.9% |
-| KL to BF16 (top-32 lower bound) | 0.010 | 0.029 | Q5_K 0.009, Q4_K_M 0.019 |
-| Decode at 4k context | 15.3 tok/s | 35.4 tok/s | Q5_K 4.8, Q4_K_M 5.6 (262k ctx); 9.3 / 12.9 (40k ctx) |
-| Decode at 245k context | 11.2 tok/s | 19.1 tok/s | 2.1 / 2.2 |
-| Prefill, 33k-token prompt | 1,824 tok/s | 1,933 tok/s | 1,004 / 1,059 |
+| | Engine (Q4_K) | llama.cpp Q4_K_M, same machine |
+|---|---|---|
+| Top-1 agreement with BF16 (110k tokens) | 92.0% | 93.9% |
+| KL to BF16 (top-32 lower bound) | 0.029 | 0.019 |
+| Decode at 4k context | 35.4 tok/s | 5.6 tok/s (262k ctx); 12.9 (40k ctx) |
+| Decode at 245k context | 19.1 tok/s | 2.2 |
+| Prefill, 33k-token prompt | 1,933 tok/s | 1,059 |
 
-Quality does not fall with depth up to 258k tokens. Q4_K is faster but measurably less accurate than Q5_K and than llama.cpp's Q4_K_M.
+Quality does not fall with depth up to 258k tokens. The engine is faster than llama.cpp but measurably less accurate than llama.cpp's Q4_K_M.
 
 ## Why
 
@@ -36,13 +36,13 @@ Leave at least ~2.5 GB of VRAM free for the engine.
 ## Build and run
 
 ```sh
-# 1. Build the server (Q5_K quant by default).
+# 1. Build the server.
 make server
 
 # 2. Download the BF16 weights to ./model (resumable).
 make model
 
-# 3. Repack + quantize the weights to ./repacked/Q5_K.
+# 3. Repack + quantize the weights to ./repacked.
 make repack
 
 # 4. Start the server.
@@ -50,22 +50,6 @@ make run
 ```
 
 The server listens on `127.0.0.1:8338` by default. Every flag, the endpoints, the log format, and the reasoning/sampling behavior are documented in `docs/server.md`.
-
-## Choose the quant
-
-The weight quant is fixed at build time. Each quant has its own `build/`, `bin/`, and `repacked/` directory, so a binary cannot load the weights of a different quant.
-
-```sh
-QUANT=Q4_K make model repack server
-QUANT=Q4_K make run
-```
-
-| `QUANT` | Hot FFN neurons per layer (GPU) | Cold neurons per layer (CPU + PCIe) |
-|---|---|---|
-| `Q5_K` (default) | 5632 | 11776 |
-| `Q4_K` | 12800 | 4608 |
-
-A smaller quant frees VRAM, so it keeps more neurons on the GPU and the CPU reads fewer bytes per layer. That makes `Q4_K` decode faster. See `docs/server.md` for the measured trade-offs.
 
 ## Tests
 

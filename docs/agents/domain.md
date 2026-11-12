@@ -41,7 +41,7 @@ drift to a synonym the glossary explicitly avoids.
 The engine already uses fixed terms in its docs and code. Examples you will
 meet: **hot neurons** (FFN rows in VRAM), **cold neurons** (FFN rows in pinned
 host RAM), **MTP head** (native multi-token-prediction head used for speculative
-decoding), **quant** (build-time weight quant, e.g. `Q5_K`, `Q4_K`), **repack**
+decoding), **quant** (the weight quant, `Q4_K`), **repack**
 (weight repack + quantize step). If a term is not in the glossary yet, note it
 for `/domain-modeling`.
 
