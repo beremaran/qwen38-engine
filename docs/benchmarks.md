@@ -34,9 +34,11 @@ The reference is llama.cpp running the BF16 GGUF (CPU, with 8 to 12 layers on th
 
 | Metric | Meaning |
 |---|---|
-| Top-1 agreement | Share of positions where the engine's most likely token is the reference's. The interval is 95% (binomial). |
-| KL | KL(BF16 ‖ engine) over the reference's top 32 tokens plus one bucket for the rest of the vocabulary. Merging tokens can only lower a KL divergence, so this is a lower bound of the true KL. |
-| NLL shift | Mean change in the log-probability of the real next token, in nats per token, with its standard error. Positive is worse. |
+| Top-1 agreement | Share of positions where the engine's most likely token is the reference's. The ± is a 95% interval (binomial, 1.96 standard errors). |
+| KL | KL(BF16 ‖ engine) over the reference's top 32 tokens plus one bucket for the rest of the vocabulary. Merging tokens can only lower a KL divergence, so this is a lower bound of the true KL. The ± is one standard error. |
+| NLL shift | Mean change in the log-probability of the real next token, in nats per token, with its standard error. Positive is worse. The ± is one standard error. |
+
+In the tables below, the ± has two meanings. The ± on top-1 agreement is a 95% interval. The ± on KL and on NLL shift is one standard error. Each table header says which.
 
 Text: the wikitext-2 raw test set (sha256 `173c87a5…dd08`, from the llama.cpp CI mirror). Both tokenizers give the same tokens; the comparison stops if one token differs.
 
@@ -44,7 +46,7 @@ Text: the wikitext-2 raw test set (sha256 `173c87a5…dd08`, from the llama.cpp 
 
 Each article is one document, scored from position 2 to 2047.
 
-| Run vs BF16 | Weights | Top-1 agreement | KL mean ± SE | KL p99 | NLL shift |
+| Run vs BF16 | Weights | Top-1 agreement (± 95%) | KL mean (± SE) | KL p99 | NLL shift (± SE) |
 |---|---|---|---|---|---|
 | engine Q4_K | Q4_K on every matrix | 92.01% ± 0.16 | 0.0289 ± 0.0005 | 0.283 | +0.0283 ± 0.0010 |
 | llama.cpp Q4_K_M | Q4_K, 42 tensors Q6_K (4.92 bpw) | 93.92% ± 0.14 | 0.0186 ± 0.0004 | 0.186 | +0.0120 ± 0.0007 |
@@ -55,7 +57,7 @@ A few positions have a very large KL (13 to 18 nats). They are the same position
 
 The whole test set is one document. The engine prefills the first N tokens, then scores the next 2,048. The BF16 reference holds the full context in its KV cache (f16), up to 260,096 tokens.
 
-| Depth | Top-1 | KL | NLL shift |
+| Depth | Top-1 (± 95%) | KL (± SE) | NLL shift (± SE) |
 |---|---|---|---|
 | 8k | 93.85% ± 1.04 | 0.0200 ± 0.0010 | +0.0148 ± 0.0058 |
 | 32k | 91.85% ± 1.19 | 0.0207 ± 0.0008 | +0.0146 ± 0.0062 |
@@ -66,7 +68,7 @@ These runs use the server defaults: KV window 65,536 in VRAM, int8 KV, and spars
 
 The same depths with exact attention over every old position (`--kv-sparse-budget 0`) show what the sparse attention costs:
 
-| Depth | KL, sparse (default) | KL, exact | Top-1, sparse | Top-1, exact | Scoring speed, sparse / exact |
+| Depth | KL, sparse (default) (± SE) | KL, exact (± SE) | Top-1, sparse | Top-1, exact | Scoring speed, sparse / exact |
 |---|---|---|---|---|---|
 | 128k | 0.0244 ± 0.0016 | 0.0242 ± 0.0015 | 93.46% | 93.21% | 41.7 / 23.1 tok/s |
 | 258k | 0.0221 ± 0.0014 | 0.0216 ± 0.0018 | 91.75% | 92.82% | 33.1 / 10.4 tok/s |
@@ -176,13 +178,15 @@ To run these evals again, and for the place of the raw samples and logs (`eval-d
 
 These show that the whole server path (chat template, reasoning parser, sampler, stop sequences) gives a working model. They are not a comparison with the model card: the card uses long thinking, and these runs use thinking off or reasoning low, to fit the time budget.
 
+In the table, the ± is a 95% interval, as for top-1 agreement above: 1.96 times the standard error that lm-evaluation-harness prints for the run (normal approximation). The earlier version of this table printed the standard error itself (1.7, 1.5, 1.4 and 2.4), which is half as wide. Instruction-level scores have no interval.
+
 Commit `3b5e608`, lm-evaluation-harness 0.4.13 (`local-chat-completions`, `--apply_chat_template`) against the server, one request at a time.
 
-| Task | Setting | Score |
+| Task | Setting | Score (± is a 95% interval) |
 |---|---|---|
-| IFEval, all 541 prompts | Thinking off; T 0.7, top-p 0.8, top-k 20, presence penalty 1.5; seed 1 | Prompt strict 81.5% ± 1.7, prompt loose 85.0% ± 1.5; instruction strict 87.1%, loose 89.9% |
-| GSM8K (`gsm8k_cot_llama`, first 250, 8-shot) | Thinking off; same sampling; seeds 1, 2, 3 | 94.4%, 95.6%, 95.2% (each ± 1.4) |
-| MMLU-Pro (first 20 per subject, 280, 5-shot as turns) | Reasoning low; T 1.0, top-p 0.95, top-k 20; at most 16,384 tokens; seed 1; answer regex allows bold marks | 78.9% ± 2.4 (221 of 280); 80.7% on the 274 readable answers (see below) |
+| IFEval, all 541 prompts | Thinking off; T 0.7, top-p 0.8, top-k 20, presence penalty 1.5; seed 1 | Prompt strict 81.5% ± 3.3, prompt loose 85.0% ± 3.0; instruction strict 87.1%, loose 89.9% |
+| GSM8K (`gsm8k_cot_llama`, first 250, 8-shot) | Thinking off; same sampling; seeds 1, 2, 3 | 94.4% ± 2.9, 95.2% ± 2.7, 95.6% ± 2.5 |
+| MMLU-Pro (first 20 per subject, 280, 5-shot as turns) | Reasoning low; T 1.0, top-p 0.95, top-k 20; at most 16,384 tokens; seed 1; answer regex allows bold marks | 78.9% ± 4.6 (221 of 280); 80.7% on the 274 readable answers (see below) |
 
 MMLU-Pro, final run (engine commit `528b220`, at most 16,384 tokens, answer regex `answer is[\s*]*\(?([A-J])\)?`): 221 of 280 are right (78.9%). 6 answers have no text, and they count as wrong. Over the 274 readable answers the score is 221 of 274 (80.7%).
 
