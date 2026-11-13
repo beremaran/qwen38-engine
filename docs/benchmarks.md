@@ -412,7 +412,7 @@ The older measurements in [server.md](server.md#long-context) (2.54 tok/s at 262
 
 ### Checkpoint restore: RAM tier against disk (2026-11-13)
 
-Server with `--use-disk-kv-checkpoints --ram-kv-checkpoint-size 16G`, uncommitted tree on top of e8e7688. Data: `eval-data/ram-tier/2026-11-13/` (`client.log`, `server.log`). Each request has `max_tokens 1` and reasoning off. A short unrelated request between two runs of a prompt replaces the held state, so the prompt cannot be a `HIT`. The restore time is the `restore of N tokens took X ms` value in the server log. It includes the copy of the 157 MB recurrent state to the GPU.
+Server with `--use-disk-kv-checkpoints --ram-kv-checkpoint-size 16G`, commit f26999f (on top of 1190149). Data: `eval-data/ram-tier/2026-11-13/` (`client.log`, `server.log`). Each request has `max_tokens 1` and reasoning off. A short unrelated request between two runs of a prompt replaces the held state, so the prompt cannot be a `HIT`. The restore time is the `restore of N tokens took X ms` value in the server log. It includes the copy of the 157 MB recurrent state to the GPU.
 
 | Prompt | Full prefill | RAM restore (3 runs) | DISK restore (1 run) | Time to first token: RAM / DISK |
 |---|---|---|---|---|
