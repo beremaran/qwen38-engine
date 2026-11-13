@@ -6,3 +6,6 @@ bin/
 build/
 **/*repomix*
 eval-data/
+__pycache__/
+*.pyc
+.venv/
