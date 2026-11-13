@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Stop the qwen38 service. Stopped stays stopped.
+set -uo pipefail
+
+systemctl --user stop qwen38
+echo "state: $(systemctl --user is-active qwen38 || true)"

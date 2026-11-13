@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Start the qwen38 service and wait until /health answers.
+set -euo pipefail
+
+SERVICE=qwen38
+PORT=8338
+
+systemctl --user start "$SERVICE"
+
+# The port listens only after the weights load, so a /health answer means ready.
+for _ in $(seq 1 90); do
+  if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+    echo "ready: http://127.0.0.1:${PORT} (bound on 0.0.0.0, no auth)"
+    exit 0
+  fi
+  if ! systemctl --user is-active --quiet "$SERVICE"; then
+    echo "start failed. Last log lines:" >&2
+    journalctl --user -u "$SERVICE" -n 20 --no-pager >&2
+    exit 1
+  fi
+  sleep 1
+done
+
+echo "not ready after 90 s. Last log lines:" >&2
+journalctl --user -u "$SERVICE" -n 20 --no-pager >&2
+exit 1

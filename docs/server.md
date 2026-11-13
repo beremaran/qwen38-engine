@@ -13,6 +13,27 @@ make model repack server
 
 Start it from the repository root. It reads `./model/tokenizer.json` and `./repacked/*`.
 
+### Service (systemd user unit)
+
+`systemd/qwen38.service` runs the server as a systemd user service. `make install-service` links it into `~/.config/systemd/user/` and installs the helpers into `~/.local/bin`. `make uninstall` removes the link and the helpers.
+
+The unit runs this command from the repository root:
+
+```
+./bin/qwen38_server --host 0.0.0.0 --port 8338 --max-context 262144 --use-disk-kv-checkpoints
+```
+
+| Command | Does |
+|---|---|
+| `qwen38-start` | Starts the service, waits for `/health`, prints the URL. On failure, prints the last 20 log lines. |
+| `qwen38-stop` | Stops the service. Stopped stays stopped. |
+| `qwen38-status` | Prints the active and enabled state and the last 10 log lines. |
+| `qwen38-logs` | Follows the log (`journalctl --user -u qwen38 -f`). Extra args pass to `journalctl`. |
+
+On a crash, the service restarts after 10 s, at most 5 starts in 5 minutes. A stop never restarts it.
+
+The unit file holds the flags. To change them, edit `systemd/qwen38.service` and run `systemctl --user daemon-reload`.
+
 ### Weight quant
 
 The weights are Q4_K. Each layer keeps 12800 hot FFN neurons in VRAM (GPU). The other 4608 cold neurons per layer are in host RAM: 2560 are computed by the CPU cores and 2048 are streamed to the GPU over PCIe.

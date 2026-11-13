@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Show the qwen38 service state and the last log lines.
+set -uo pipefail
+
+echo "active:  $(systemctl --user is-active qwen38 || true)"
+echo "enabled: $(systemctl --user is-enabled qwen38 || true)"
+journalctl --user -u qwen38 -n 10 --no-pager

@@ -51,6 +51,25 @@ make run
 
 The server listens on `127.0.0.1:8338` by default. Every flag, the endpoints, the log format, and the reasoning/sampling behavior are documented in `docs/server.md`.
 
+## Service (systemd user unit)
+
+Run the server as a service instead of `make run`:
+
+```sh
+make install-service   # once: link the unit, put the helpers in ~/.local/bin
+qwen38-start           # start, wait for /health
+qwen38-stop            # stop; stopped stays stopped
+qwen38-status          # state and the last log lines
+qwen38-logs            # follow the log
+make uninstall         # remove the unit and the helpers
+```
+
+The service starts on demand only. It does not start at login. To start it at login too: `systemctl --user enable qwen38`.
+
+The unit binds `0.0.0.0:8338` with no auth. Run it only on a network you trust.
+
+`bin/qwen38_server` is a build output. After `make clean`, run `make server` before `qwen38-start`.
+
 ## Tests
 
 ```sh
@@ -80,6 +99,7 @@ Install ruff with `uv tool install ruff` (or `pipx install ruff`). Its config is
 | `src/prefill/` | Batched int8-GEMM prefill |
 | `src/server/` | OpenAI-compatible HTTP server |
 | `tools/` | Repackers, `eval_nll`, benches, correctness checks |
+| `systemd/` | The user service unit and the `qwen38-*` helpers |
 | `tests/` | Unit and engine tests |
 | `docs/` | `server.md` (reference), `benchmarks.md` (evidence), `eval.md` (how to run the task evals) |
 | `eval-data/` | Raw eval samples, logs and the harness venv (Git ignores it; see `docs/eval.md`) |

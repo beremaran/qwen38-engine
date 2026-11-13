@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Follow the qwen38 service log. Extra args pass to journalctl.
+exec journalctl --user -u qwen38 -f "$@"
