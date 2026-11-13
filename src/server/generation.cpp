@@ -93,6 +93,9 @@ std::string draft_text(const DecodeStats& delta) {
 std::string cache_line(const PrefixMatch& match, int prompt_tokens) {
   const int prefill = prompt_tokens - 1 - match.reused_tokens();
   if (match.from_disk()) {
+    if (match.disk_ram)
+      return strf("RAM  restoring %d of %d prompt tokens from a checkpoint in system memory (%.0f%%), prefilling %d", match.disk_tokens,
+                  prompt_tokens, 100.0 * match.disk_tokens / prompt_tokens, prefill);
     return strf("DISK restoring %d of %d prompt tokens from a disk checkpoint (%.0f%%), prefilling %d", match.disk_tokens, prompt_tokens,
                 100.0 * match.disk_tokens / prompt_tokens, prefill);
   }
@@ -195,8 +198,13 @@ GenerationResult Generator::run_locked(const PromptPlan& plan, const EventCallba
     return result;
   }
   if (prepared.prefilled_tokens > 0) {
-    log.note(Stage::Prefill, strf("done: %d tokens in %.1f s, %s tok/s", prepared.prefilled_tokens, prefill_seconds,
-                                  rate_text(prepared.prefilled_tokens, prefill_seconds).c_str()));
+    const std::string restore =
+        prepared.restored ? strf(", restore of %d tokens took %.2f ms", prepared.reused_tokens, prepared.restore_ns / 1e6) : "";
+    log.note(Stage::Prefill, strf("done: %d tokens in %.1f s, %s tok/s%s", prepared.prefilled_tokens, prefill_seconds,
+                                  rate_text(prepared.prefilled_tokens, prefill_seconds).c_str(), restore.c_str()));
+  } else if (prepared.restored) {
+    log.note(Stage::Prefill,
+             strf("done: restored %d tokens from a checkpoint in %.2f ms, no prefill", prepared.reused_tokens, prepared.restore_ns / 1e6));
   }
 
   const int im_end = tokenizer_.added_token_id("<|im_end|>");

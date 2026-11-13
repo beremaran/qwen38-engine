@@ -20,7 +20,7 @@ Start it from the repository root. It reads `./model/tokenizer.json` and `./repa
 The unit runs this command from the repository root:
 
 ```
-./bin/qwen38_server --host 0.0.0.0 --port 8338 --max-context 262144 --use-disk-kv-checkpoints
+./bin/qwen38_server --host 0.0.0.0 --port 8338 --max-context 262144 --use-disk-kv-checkpoints --ram-kv-checkpoint-size 16G
 ```
 
 | Command | Does |
@@ -60,6 +60,7 @@ The engine peaks at 15,890 MiB of the 16,026 MiB of the card (see [benchmarks.md
 | `--kv-sparse-budget` | `2048` | Cold positions attended per token and KV head. `0` attends every cold position (exact). Otherwise the CPU attends page 0, the newest partial page and the pages of 16 positions with the highest score bound (Quest-style), up to this many positions. See [Sparse cold attention](#sparse-cold-attention). |
 | `--use-disk-kv-checkpoints` | off | Saves prefix checkpoints to disk and resumes a prompt from the longest one that matches. See [Disk KV checkpoints](#disk-kv-checkpoints). |
 | `--disk-kv-checkpoint-size` | `32G` | Disk limit for the checkpoints. A number of bytes with an optional `K`, `M`, `G` or `T` suffix (powers of 1024). Needs `--use-disk-kv-checkpoints`. |
+| `--ram-kv-checkpoint-size` | `4G` | System-memory tier in front of the disk. The newest checkpoint data stays in RAM, and a restore of it does no disk I/O. `0` is disk only. Same size format. Needs `--use-disk-kv-checkpoints`. See [RAM tier](#ram-tier). |
 | `--disk-kv-checkpoint-dir` | `$XDG_CACHE_HOME/qwen38/kv-checkpoints` (or `~/.cache/...`) | Where the checkpoints go. Needs `--use-disk-kv-checkpoints`. |
 | `--prefill-batch` | `2048` | Prompt tokens per prefill pass, at most the KV window. |
 | `--repacked`, `--model-dir` | `repacked`, `model` | Weight and tokenizer directories. |
@@ -95,8 +96,8 @@ The server writes one line for each stage change of a request to stderr. All lin
 | `received` | The request arrived. |
 | `tokenized` | The prompt is ready. Shows the token count and the request shape. `restored reasoning` counts the turns that got their thinking back from the server memory. |
 | `queued` | Another request holds the engine. Shows which one, and how long this request waited. |
-| `cache` | `DISK`: the engine restores a disk checkpoint and reads only the tokens after it. `HIT`: the engine keeps the earlier state and reads only the new tokens. `MISS`: the earlier state is not a prefix of the prompt, so the engine reads all tokens again. The line shows how many leading tokens still matched. `COLD`: the engine has no earlier state. |
-| `prefill` | A progress line every 5 s (tokens done, speed since the last line, time left). Then one `done` line with the average speed. |
+| `cache` | `RAM`: the engine restores a checkpoint that is fully in the RAM tier, with no disk I/O. `DISK`: the engine restores a disk checkpoint and reads only the tokens after it. `HIT`: the engine keeps the earlier state and reads only the new tokens. `MISS`: the earlier state is not a prefix of the prompt, so the engine reads all tokens again. The line shows how many leading tokens still matched. `COLD`: the engine has no earlier state. |
+| `prefill` | A progress line every 5 s (tokens done, speed since the last line, time left). Then one `done` line with the average speed. After a `RAM` or `DISK` restore, the `done` line also shows the restore time in ms. |
 | `decode` | The first token, then a progress line every 5 s with the speed since the last line. Each line also shows `tokens/step` and the share of drafts the model accepted (MTP speculation). More accepted drafts mean faster decode. |
 | `done` | The result and the average speeds. |
 | `cancelled` | The client left. Shows the stage and the time. |
@@ -217,6 +218,18 @@ During prefill, the engine saves a checkpoint at these positions:
 - At every multiple of 16384 positions.
 
 A background thread writes the files. When the total size is more than the limit, the least recently used checkpoint is deleted, and then the KV chunks that no checkpoint uses. The use order is kept in the file times, so it is not lost when the server restarts. Each file has a checksum; a damaged file is deleted, and the request reads the full prompt.
+
+### RAM tier
+
+There are three levels for a prompt prefix:
+
+| Level | Where | Restore cost |
+|---|---|---|
+| `HIT` | The state the engine holds now | None |
+| `RAM` | Checkpoint buffers in system memory (`--ram-kv-checkpoint-size`, default 4G) | Memory copy |
+| `DISK` | Checkpoint files | Disk read and checksum |
+
+The RAM tier keeps KV chunks and recurrent states. All writes go to disk as before. The buffer that the writer thread reads from becomes the RAM copy, so there is no extra copy. One LRU clock orders the RAM tier and the disk. When the RAM tier is over its budget, it frees its oldest buffers. The data stays on disk. It never frees a buffer that the writer still reads. A disk restore puts its data back into the RAM tier. RAM buffers have no checksum: they never left the process. A restart empties the RAM tier.
 
 ## Decode
 

@@ -410,6 +410,22 @@ At HEAD, the decode speed is equal to or a few percent higher than in the table 
 
 The older measurements in [server.md](server.md#long-context) (2.54 tok/s at 262k with `--kv-window 8192` and exact attention; 7.5 tok/s at 229k with exact attention) use other flags and earlier commits. This run does not say how much each change gave: no run changed one flag at a time.
 
+### Checkpoint restore: RAM tier against disk (2026-11-13)
+
+Server with `--use-disk-kv-checkpoints --ram-kv-checkpoint-size 16G`, uncommitted tree on top of e8e7688. Data: `eval-data/ram-tier/2026-11-13/` (`client.log`, `server.log`). Each request has `max_tokens 1` and reasoning off. A short unrelated request between two runs of a prompt replaces the held state, so the prompt cannot be a `HIT`. The restore time is the `restore of N tokens took X ms` value in the server log. It includes the copy of the 157 MB recurrent state to the GPU.
+
+| Prompt | Full prefill | RAM restore (3 runs) | DISK restore (1 run) | Time to first token: RAM / DISK |
+|---|---|---|---|---|
+| 7,537 tokens | 3.4 s | 100, 105, 102 ms | 1,836 ms | 0.23 s / 1.97 s |
+| 62,387 tokens | 38.9 s | 306, 309, 307 ms | 5,616 ms | 0.57 s / 5.89 s |
+| 74 tokens (checkpoint at 66) | 0.2 s | 76 to 114 ms (5 runs) | none | 0.19 s |
+
+- A RAM restore is 18 times faster than a disk restore at both lengths. It is 34 (7.5k) and 127 (62k) times faster than the full prefill.
+- The RAM restore has a floor of about 75 ms, the recurrent state. The KV adds about 3.7 ms per 1,000 tokens.
+- The disk run came after 8 prompts of 62k tokens (about 24 GiB of new checkpoint data) pushed the two prompts out of the 16 GiB tier. The log then shows `DISK`, and the next restore of the short system-prompt checkpoint is `RAM` again.
+- Limit: one disk run for each length. The machine had about 30 GiB of OS file cache, and the run did not clear it. Some file reads can come from that cache, so a cold-disk restore can be slower. The disk path also checks a checksum of all bytes it reads.
+- The disk tier was at its 32 GiB limit, with 131 older checkpoints, during the whole run.
+
 ### Memory
 
 | Peak over the speed run | engine Q4_K | llama.cpp Q4_K_M (262k ctx) |

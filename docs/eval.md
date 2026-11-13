@@ -22,6 +22,7 @@ Older data is in the same folder:
 |---|---|
 | `runs/` | Logs and `.tsv` files of the depth, needle, soak, speed and quantize runs in `benchmarks.md` |
 | `runs/tasks/` | IFEval, GSM8K (seeds 1 to 3) and MMLU-Pro outputs of the first runs, and the server logs of those runs |
+| `ram-tier/2026-11-13/` | Client output and server log of the checkpoint restore run (RAM tier against disk) in `benchmarks.md`. The client is `client.py` in the same folder (a one-off, not a tool): per prompt length, one cold request, three RAM restores, eight 62k fill prompts, then one disk restore. |
 | `articles/`, `wikitext-2-raw/`, `w2.zip` | Text inputs for the fidelity and speed runs |
 | `gguf-headers/` | Headers of the GGUF files used for the llama.cpp comparison |
 | `venv/lmeval/` | Copy of the first harness venv. Its scripts point to `/mnt/warehouse/eval-data/venv/lmeval`, so it does not run from here. Use `lm-eval-venv`. |

@@ -22,8 +22,9 @@ struct EngineStats {
 struct DiskCheckpointOptions {
   std::string dir;
   uint64_t max_bytes = 32ull << 30;
-  int boundary_token = -1;  // <|im_end|>: checkpoint after the first and the last one of a prompt; -1 disables
-  int interval = 16384;     // also checkpoint at every multiple of this many positions
+  uint64_t ram_bytes = 4ull << 30;  // system-memory tier in front of the disk; 0 is disk only
+  int boundary_token = -1;          // <|im_end|>: checkpoint after the first and the last one of a prompt; -1 disables
+  int interval = 16384;             // also checkpoint at every multiple of this many positions
 };
 
 struct EngineOptions {

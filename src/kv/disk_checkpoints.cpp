@@ -128,8 +128,8 @@ std::vector<int> checkpoint_plan(const std::vector<int>& prompt, int from, int l
   return out;
 }
 
-DiskCheckpoints::DiskCheckpoints(std::string dir, uint64_t max_bytes, CheckpointLayout layout)
-    : dir_(std::move(dir)), max_bytes_(max_bytes), layout_(layout) {
+DiskCheckpoints::DiskCheckpoints(std::string dir, uint64_t max_bytes, CheckpointLayout layout, uint64_t ram_budget)
+    : dir_(std::move(dir)), max_bytes_(max_bytes), layout_(layout), ram_budget_(ram_budget) {
   if (layout_.layers <= 0 || layout_.position_bytes == 0) throw std::invalid_argument("disk checkpoints: empty layout");
   std::error_code ec;
   fs::create_directories(dir_ + "/chunks", ec);
@@ -176,7 +176,11 @@ void DiskCheckpoints::scan() {
       remove_quietly(path);
       continue;
     }
-    chunks_[h.key] = Chunk{entry.file_size(), 0, false};
+    struct stat st{};
+    stat(path.c_str(), &st);
+    const uint64_t written = (uint64_t)st.st_mtim.tv_sec * 1000000000ull + (uint64_t)st.st_mtim.tv_nsec;
+    chunks_[h.key] = Chunk{entry.file_size(), 0, false, written};
+    clock_ = std::max(clock_, written);
   }
   for (const auto& entry : fs::directory_iterator(dir_ + "/checkpoints")) {
     const std::string path = entry.path().string();
@@ -243,6 +247,20 @@ int DiskCheckpoints::longest_prefix(const std::vector<int>& prompt, int limit) c
   return best;
 }
 
+bool DiskCheckpoints::resident(const std::vector<int>& prompt, int c) const {
+  if (ram_budget_ == 0 || c < 1 || c > static_cast<int>(prompt.size())) return false;
+  const auto hashes = prefix_hashes(prompt, c);
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto cp_it = checkpoints_.find(hashes[c]);
+  if (cp_it == checkpoints_.end() || cp_it->second.ram.empty()) return false;
+  if (!std::equal(cp_it->second.tokens.begin(), cp_it->second.tokens.end(), prompt.begin())) return false;
+  for (const uint64_t key : chunk_keys(hashes, c)) {
+    const auto ch = chunks_.find(key);
+    if (ch == chunks_.end() || ch->second.ram.empty()) return false;
+  }
+  return true;
+}
+
 bool DiskCheckpoints::load(const std::vector<int>& prompt, int c, char* const layer_store[], std::vector<char>& recurrent) {
   if (c < 1 || c > static_cast<int>(prompt.size())) return false;
   flush();  // a checkpoint still in the queue has no file yet
@@ -251,40 +269,76 @@ bool DiskCheckpoints::load(const std::vector<int>& prompt, int c, char* const la
   if (!find(prompt, c, hashes[c])) return false;
 
   bool ok = true;
-  for (const uint64_t key : chunk_keys(hashes, c)) {
-    File f(fopen(chunk_path(key).c_str(), "rb"));
-    FileHeader h{};
-    ok = f && read_header(f.get(), h) && h.magic == kChunkMagic && h.key == key && h.layers == static_cast<uint32_t>(layout_.layers) &&
-         h.position_bytes == layout_.position_bytes && h.first + h.count <= static_cast<uint32_t>(c) && h.count > 0;
-    Checksum sum;
-    for (int l = 0; ok && l < layout_.layers; ++l) {
-      char* dst = layer_store[l] + (size_t)h.first * layout_.position_bytes;
-      const size_t n = (size_t)h.count * layout_.position_bytes;
-      ok = fread(dst, 1, n, f.get()) == n;
-      if (ok) sum.add(dst, n);
+  const auto keys = chunk_keys(hashes, c);
+  for (size_t i = 0; ok && i < keys.size(); ++i) {
+    const uint64_t key = keys[i];
+    Chunk& ch = chunks_[key];
+    if (ch.ram.empty()) {
+      File f(fopen(chunk_path(key).c_str(), "rb"));
+      FileHeader h{};
+      ok = f && read_header(f.get(), h) && h.magic == kChunkMagic && h.key == key && h.layers == static_cast<uint32_t>(layout_.layers) &&
+           h.position_bytes == layout_.position_bytes && h.first + h.count <= static_cast<uint32_t>(c) && h.count > 0;
+      Checksum sum;
+      for (int l = 0; ok && l < layout_.layers; ++l) {
+        char* dst = layer_store[l] + (size_t)h.first * layout_.position_bytes;
+        const size_t n = (size_t)h.count * layout_.position_bytes;
+        ok = fread(dst, 1, n, f.get()) == n;
+        if (ok) sum.add(dst, n);
+      }
+      if (!(ok && sum.value() == h.checksum)) {
+        std::fprintf(stderr, "[kv-disk] damaged chunk %s, dropping it\n", chunk_path(key).c_str());
+        drop_chunk(key);
+        ok = false;
+        break;
+      }
+      if (ram_budget_ > 0 && (size_t)layout_.layers * h.count * layout_.position_bytes <= ram_budget_) {
+        // Keep a copy in the RAM tier so the next hit does no disk I/O.
+        ch.ram.resize((size_t)layout_.layers * h.count * layout_.position_bytes);
+        size_t off = 0;
+        for (int l = 0; l < layout_.layers; ++l) {
+          const size_t n = (size_t)h.count * layout_.position_bytes;
+          std::memcpy(ch.ram.data() + off, layer_store[l] + (size_t)h.first * layout_.position_bytes, n);
+          off += n;
+        }
+        ram_bytes_ += ch.ram.size();
+      }
+    } else {
+      // Resident. The buffer holds every layer of this chunk, in file order.
+      // Chunk key i covers [i * kChunk, i * kChunk + kChunk) or the tail, as in save().
+      const int first = static_cast<int>(i) * kChunk;
+      const size_t n = (size_t)std::min(kChunk, c - first) * layout_.position_bytes;
+      size_t off = 0;
+      for (int l = 0; l < layout_.layers; ++l) {
+        std::memcpy(layer_store[l] + (size_t)first * layout_.position_bytes, ch.ram.data() + off, n);
+        off += n;
+      }
     }
-    if (!(ok && sum.value() == h.checksum)) {
-      std::fprintf(stderr, "[kv-disk] damaged chunk %s, dropping it\n", chunk_path(key).c_str());
-      drop_chunk(key);
-      ok = false;
-      break;
-    }
+    ch.last_use = clock_ = std::max(clock_ + 1, now_ns());
   }
   if (ok) {
-    File f(fopen(checkpoint_path(hashes[c]).c_str(), "rb"));
-    FileHeader h{};
-    std::vector<int> tokens(c);
-    recurrent.resize(layout_.recurrent_bytes);
-    ok = f && read_header(f.get(), h) && h.count == static_cast<uint32_t>(c) && h.recurrent_bytes == layout_.recurrent_bytes &&
-         fread(tokens.data(), sizeof(int), c, f.get()) == static_cast<size_t>(c) &&
-         fread(recurrent.data(), 1, recurrent.size(), f.get()) == recurrent.size();
-    if (ok) {
-      Checksum sum;
-      sum.add(reinterpret_cast<const char*>(tokens.data()), tokens.size() * sizeof(int));
-      sum.add(recurrent.data(), recurrent.size());
-      ok = sum.value() == h.checksum && std::equal(tokens.begin(), tokens.end(), prompt.begin());
+    Checkpoint& cp = checkpoints_[hashes[c]];
+    if (cp.ram.empty()) {
+      File f(fopen(checkpoint_path(hashes[c]).c_str(), "rb"));
+      FileHeader h{};
+      std::vector<int> tokens(c);
+      recurrent.resize(layout_.recurrent_bytes);
+      ok = f && read_header(f.get(), h) && h.count == static_cast<uint32_t>(c) && h.recurrent_bytes == layout_.recurrent_bytes &&
+           fread(tokens.data(), sizeof(int), c, f.get()) == static_cast<size_t>(c) &&
+           fread(recurrent.data(), 1, recurrent.size(), f.get()) == recurrent.size();
+      if (ok) {
+        Checksum sum;
+        sum.add(reinterpret_cast<const char*>(tokens.data()), tokens.size() * sizeof(int));
+        sum.add(recurrent.data(), recurrent.size());
+        ok = sum.value() == h.checksum && std::equal(tokens.begin(), tokens.end(), prompt.begin());
+      }
+      if (ok && ram_budget_ > 0 && layout_.recurrent_bytes <= ram_budget_) {
+        cp.ram = recurrent;  // keep a copy in the RAM tier for the next hit
+        ram_bytes_ += cp.ram.size();
+      }
+      if (!ok) std::fprintf(stderr, "[kv-disk] damaged checkpoint %s, dropping it\n", checkpoint_path(hashes[c]).c_str());
+    } else {
+      recurrent.assign(cp.ram.begin(), cp.ram.end());
     }
-    if (!ok) std::fprintf(stderr, "[kv-disk] damaged checkpoint %s, dropping it\n", checkpoint_path(hashes[c]).c_str());
   }
   if (!ok) {
     if (checkpoints_.count(hashes[c])) drop_checkpoint(hashes[c]);
@@ -293,6 +347,7 @@ bool DiskCheckpoints::load(const std::vector<int>& prompt, int c, char* const la
   Checkpoint& cp = checkpoints_[hashes[c]];
   cp.last_use = clock_ = std::max(clock_ + 1, now_ns());
   utimensat(AT_FDCWD, checkpoint_path(hashes[c]).c_str(), nullptr, 0);  // LRU order survives a restart
+  shrink_ram();                                                         // promotions above may have pushed the tier past its budget
   return true;
 }
 
@@ -324,6 +379,7 @@ void DiskCheckpoints::save(const std::vector<int>& tokens, int c, const char* co
   for (size_t i = 0; i < keys.size(); ++i) {
     Chunk& chunk = chunks_[keys[i]];
     ++chunk.refs;
+    chunk.last_use = clock_ = std::max(clock_ + 1, now_ns());
     if (chunk.bytes != 0) continue;
     Job job;
     job.chunk = true;
@@ -331,32 +387,39 @@ void DiskCheckpoints::save(const std::vector<int>& tokens, int c, const char* co
     job.first = static_cast<uint32_t>(i) * kChunk;
     job.count = static_cast<uint32_t>(std::min(c, static_cast<int>(job.first) + kChunk)) - job.first;
     const size_t n = (size_t)job.count * layout_.position_bytes;
+    // One contiguous buffer holds every layer of the chunk, in file order. It is the
+    // writer's read source and, while resident, the RAM tier's copy of the chunk.
+    chunk.ram.resize((size_t)layout_.layers * n);
     for (int l = 0; l < layout_.layers; ++l) {
       const char* src = layer_store[l] + (size_t)job.first * layout_.position_bytes;
-      job.parts.emplace_back(src, src + n);
+      std::memcpy(chunk.ram.data() + (size_t)l * n, src, n);
+      job.parts.push_back({chunk.ram.data() + (size_t)l * n, n});
     }
     chunk.bytes = header_and((uint64_t)layout_.layers * n);
     chunk.pending = true;
     bytes_ += chunk.bytes;
     queued_bytes_ += chunk.bytes;
+    ram_bytes_ += chunk.ram.size();
     queue_.push_back(std::move(job));
   }
 
   Checkpoint cp;
   cp.tokens.assign(tokens.begin(), tokens.begin() + c);
-  cp.bytes = header_and((uint64_t)c * sizeof(int) + recurrent.size());
+  cp.ram = std::move(recurrent);
+  cp.bytes = header_and((uint64_t)c * sizeof(int) + cp.ram.size());
   cp.last_use = clock_ = std::max(clock_ + 1, now_ns());
   cp.pending = true;
   bytes_ += cp.bytes;
   queued_bytes_ += cp.bytes;
+  ram_bytes_ += cp.ram.size();
   Job job;
   job.key = key;
   job.count = static_cast<uint32_t>(c);
-  const char* tok = reinterpret_cast<const char*>(cp.tokens.data());
-  job.parts.emplace_back(tok, tok + (size_t)c * sizeof(int));
-  job.parts.push_back(std::move(recurrent));
-  checkpoints_[key] = std::move(cp);
+  job.parts.push_back({reinterpret_cast<const char*>(cp.tokens.data()), cp.tokens.size() * sizeof(int)});
+  job.parts.push_back({cp.ram.data(), cp.ram.size()});
+  checkpoints_[key] = std::move(cp);  // the vectors move their buffers, the part pointers stay valid
   queue_.push_back(std::move(job));
+  shrink_ram();  // the new buffers may push the tier past its budget; pending writes are never freed
   lock.unlock();
   changed_.notify_all();
 }
@@ -374,7 +437,7 @@ void DiskCheckpoints::writer_loop() {
     lock.lock();
     writing_ = false;
     uint64_t job_bytes = sizeof(FileHeader);
-    for (const auto& p : job.parts) job_bytes += p.size();
+    for (const auto& p : job.parts) job_bytes += p.second;
     queued_bytes_ -= job_bytes;
     if (job.chunk) {
       if (auto it = chunks_.find(job.key); it != chunks_.end()) it->second.pending = false;
@@ -382,6 +445,7 @@ void DiskCheckpoints::writer_loop() {
       it->second.pending = false;
     }
     evict();
+    shrink_ram();  // the write is done: the tier may now free its over-budget buffers
     changed_.notify_all();
   }
 }
@@ -398,7 +462,7 @@ void DiskCheckpoints::write_job(Job& job) {
   h.recurrent_bytes = job.chunk ? 0 : layout_.recurrent_bytes;
   h.key = job.key;
   Checksum sum;
-  for (const auto& p : job.parts) sum.add(p.data(), p.size());
+  for (const auto& p : job.parts) sum.add(p.first, p.second);
   h.checksum = sum.value();
 
   const std::string path = job.chunk ? chunk_path(job.key) : checkpoint_path(job.key);
@@ -407,7 +471,7 @@ void DiskCheckpoints::write_job(Job& job) {
   {
     File f(fopen(tmp.c_str(), "wb"));
     ok = f && fwrite(&h, sizeof h, 1, f.get()) == 1;
-    for (const auto& p : job.parts) ok = ok && fwrite(p.data(), 1, p.size(), f.get()) == p.size();
+    for (const auto& p : job.parts) ok = ok && fwrite(p.first, 1, p.second, f.get()) == p.second;
     ok = f && fflush(f.get()) == 0 && ok;
   }
   if (ok) ok = std::rename(tmp.c_str(), path.c_str()) == 0;
@@ -423,6 +487,7 @@ void DiskCheckpoints::drop_chunk(uint64_t key) {
   if (it == chunks_.end()) return;
   remove_quietly(chunk_path(key));
   bytes_ -= it->second.bytes;
+  if (!it->second.ram.empty()) ram_bytes_ -= it->second.ram.size();
   chunks_.erase(it);
 }
 
@@ -436,6 +501,7 @@ void DiskCheckpoints::drop_checkpoint(uint64_t key) {
   }
   remove_quietly(checkpoint_path(key));
   bytes_ -= it->second.bytes;
+  if (!it->second.ram.empty()) ram_bytes_ -= it->second.ram.size();
   checkpoints_.erase(it);
 }
 
@@ -460,6 +526,26 @@ void DiskCheckpoints::evict() {
   }
 }
 
+void DiskCheckpoints::shrink_ram() {
+  while (ram_bytes_ > ram_budget_) {
+    auto cp = checkpoints_.end();
+    for (auto it = checkpoints_.begin(); it != checkpoints_.end(); ++it)
+      if (!it->second.ram.empty() && !it->second.pending && (cp == checkpoints_.end() || it->second.last_use < cp->second.last_use))
+        cp = it;
+    auto ch = chunks_.end();
+    for (auto it = chunks_.begin(); it != chunks_.end(); ++it)
+      if (!it->second.ram.empty() && !it->second.pending && (ch == chunks_.end() || it->second.last_use < ch->second.last_use)) ch = it;
+    if (cp == checkpoints_.end() && ch == chunks_.end()) return;  // only pending writes remain
+    if (cp != checkpoints_.end() && (ch == chunks_.end() || cp->second.last_use <= ch->second.last_use)) {
+      ram_bytes_ -= cp->second.ram.size();
+      std::vector<char>().swap(cp->second.ram);
+    } else {
+      ram_bytes_ -= ch->second.ram.size();
+      std::vector<char>().swap(ch->second.ram);
+    }
+  }
+}
+
 void DiskCheckpoints::flush() {
   std::unique_lock<std::mutex> lock(mutex_);
   changed_.wait(lock, [&] { return queue_.empty() && !writing_; });
@@ -468,6 +554,11 @@ void DiskCheckpoints::flush() {
 uint64_t DiskCheckpoints::bytes() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return bytes_;
+}
+
+uint64_t DiskCheckpoints::ram_bytes() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return ram_bytes_;
 }
 
 size_t DiskCheckpoints::checkpoints() const {

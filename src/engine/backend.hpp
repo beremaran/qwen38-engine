@@ -22,6 +22,7 @@ struct PrefixMatch {
   int common_tokens = 0;  // leading tokens the state and the prompt share
   bool reusable = false;  // the whole state is a prefix of the prompt, so prepare() keeps it
   int disk_tokens = 0;    // prompt tokens the longest stored disk checkpoint covers; 0 when none
+  bool disk_ram = false;  // that checkpoint is resident in the RAM tier, at match time
   int held_tokens() const { return reusable ? state_tokens - 1 : 0; }  // the pending token is not a processed one
   bool from_disk() const { return disk_tokens > held_tokens(); }
   // Prompt tokens prepare() skips.
@@ -43,6 +44,8 @@ struct PrepareResult {
   int reused_tokens = 0;     // prompt tokens already in model state or restored from disk (prefix cache hit)
   int prefilled_tokens = 0;  // prompt tokens run through the model by this call
   bool completed = false;    // false when the progress callback aborted prefill
+  bool restored = false;     // the state came back from a stored checkpoint (RAM tier or disk)
+  long long restore_ns = 0;  // wall time of that restore, including the recurrent state copies
 };
 
 // Return false to abort. Called after every prefill batch; the batch just run stays committed.

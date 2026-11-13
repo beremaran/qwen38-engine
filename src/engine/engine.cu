@@ -805,7 +805,10 @@ void Engine::Impl::restore_deltanet_snapshot(int slot) {
 // The held state is committed + anchor.
 PrefixMatch Engine::Impl::match_prefix(const std::vector<int>& prompt) const {
   PrefixMatch match;
-  if (disk) match.disk_tokens = disk->longest_prefix(prompt, static_cast<int>(prompt.size()) - 1);
+  if (disk) {
+    match.disk_tokens = disk->longest_prefix(prompt, static_cast<int>(prompt.size()) - 1);
+    if (match.disk_tokens > 0) match.disk_ram = disk->resident(prompt, match.disk_tokens);
+  }
   if (!has_anchor) return match;
   match.state_tokens = static_cast<int>(committed.size()) + 1;
   const size_t limit = std::min(committed.size(), prompt.size());
@@ -833,7 +836,13 @@ PrepareResult Engine::Impl::prepare(const std::vector<int>& prompt, const Prefil
   // DeltaNet state cannot be rewound, so any state that is not a prefix of the prompt resets.
   // A longer disk checkpoint replaces the held state.
   const PrefixMatch match = match_prefix(prompt);
-  const bool restored = match.from_disk() && restore_checkpoint(prompt, match.disk_tokens);
+  long long restore_ns = 0;
+  const bool restored = match.from_disk() && [&] {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = restore_checkpoint(prompt, match.disk_tokens);
+    restore_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    return ok;
+  }();
   if (!restored && (!match.reusable || match.from_disk())) {  // a failed restore has overwritten the held KV
     reset_sequence();
     has_anchor = true;
@@ -842,6 +851,8 @@ PrepareResult Engine::Impl::prepare(const std::vector<int>& prompt, const Prefil
 
   PrepareResult result;
   result.reused_tokens = static_cast<int>(committed.size());
+  result.restored = restored;
+  result.restore_ns = restored ? restore_ns : 0;
   const int total = n - 1 - result.reused_tokens;
   const std::vector<int> stops = disk ? checkpoint_plan(prompt, result.reused_tokens, n - 1, options.disk_checkpoints->boundary_token,
                                                         options.disk_checkpoints->interval)
@@ -1039,10 +1050,10 @@ std::unique_ptr<Engine> Engine::load(const std::string& repacked_dir, const Engi
                   impl->deltanet.hist};
   impl->prefiller = std::make_unique<Prefiller>(pm, *impl->kv, std::min(options.prefill_batch, impl->kv->window()));
   if (const auto& dc = options.disk_checkpoints) {
-    impl->disk =
-        std::make_unique<DiskCheckpoints>(dc->dir, dc->max_bytes, CheckpointLayout{KV_LAYERS, sizeof(KvPos), kCheckpointRecurrentBytes});
-    fprintf(stderr, "[engine] disk KV checkpoints: %s, %zu checkpoints, %.1f of %.1f GiB\n", dc->dir.c_str(), impl->disk->checkpoints(),
-            impl->disk->bytes() / 1073741824.0, dc->max_bytes / 1073741824.0);
+    impl->disk = std::make_unique<DiskCheckpoints>(dc->dir, dc->max_bytes,
+                                                   CheckpointLayout{KV_LAYERS, sizeof(KvPos), kCheckpointRecurrentBytes}, dc->ram_bytes);
+    fprintf(stderr, "[engine] disk KV checkpoints: %s, %zu checkpoints, %.1f of %.1f GiB on disk, RAM tier %.1f GiB\n", dc->dir.c_str(),
+            impl->disk->checkpoints(), impl->disk->bytes() / 1073741824.0, dc->max_bytes / 1073741824.0, dc->ram_bytes / 1073741824.0);
   }
   size_t free_b = 0, total_b = 0;
   cudaMemGetInfo(&free_b, &total_b);

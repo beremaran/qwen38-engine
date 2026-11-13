@@ -117,6 +117,10 @@ void print_usage(std::FILE* out) {
       {"--disk-kv-checkpoint-size SIZE",
        "Disk limit for the checkpoints. Bytes with an optional K, M, G or T suffix (powers of 1024). Needs "
        "--use-disk-kv-checkpoints. Default: 32G."},
+      {"--ram-kv-checkpoint-size SIZE",
+       "System-memory tier in front of the disk: the newest checkpoint data stays in RAM and a restore of it "
+       "does no disk I/O. Data leaves the tier by LRU and stays on disk. Bytes with an optional K, M, G or T "
+       "suffix (powers of 1024); 0 is disk only. Needs --use-disk-kv-checkpoints. Default: 4G."},
       {"--disk-kv-checkpoint-dir DIR",
        "Where the checkpoints go. Needs --use-disk-kv-checkpoints. Default: $XDG_CACHE_HOME/qwen38/kv-checkpoints, or "
        "~/.cache/qwen38/kv-checkpoints."},
@@ -141,8 +145,8 @@ void print_usage(std::FILE* out) {
   std::exit(2);
 }
 
-// "32G" -> 32 << 30. Nothing may follow the suffix; zero is refused.
-std::optional<uint64_t> parse_size(const std::string& v) {
+// "32G" -> 32 << 30. Nothing may follow the suffix; zero is refused unless allowed.
+std::optional<uint64_t> parse_size(const std::string& v, bool allow_zero = false) {
   uint64_t n = 0;
   const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
   if (ec != std::errc() || end == v.data()) return std::nullopt;
@@ -158,7 +162,7 @@ std::optional<uint64_t> parse_size(const std::string& v) {
     shift = 40;
   else if (!suffix.empty())
     return std::nullopt;
-  if (n == 0 || n > (UINT64_MAX >> shift)) return std::nullopt;
+  if ((n == 0 && !allow_zero) || n > (UINT64_MAX >> shift)) return std::nullopt;
   return n << shift;
 }
 
@@ -178,6 +182,7 @@ int main(int argc, char** argv) {
   EngineOptions engine_options;
   bool use_disk_checkpoints = false;
   std::optional<uint64_t> checkpoint_size;
+  std::optional<uint64_t> ram_size;
   std::optional<std::string> checkpoint_dir;
 
   for (int i = 1; i < argc; ++i) {
@@ -220,6 +225,10 @@ int main(int argc, char** argv) {
       const std::string v = value();
       checkpoint_size = parse_size(v);
       if (!checkpoint_size) usage(("bad size for --disk-kv-checkpoint-size: " + v).c_str());
+    } else if (arg == "--ram-kv-checkpoint-size") {
+      const std::string v = value();
+      ram_size = parse_size(v, true);
+      if (!ram_size) usage(("bad size for --ram-kv-checkpoint-size: " + v).c_str());
     } else if (arg == "--disk-kv-checkpoint-dir")
       checkpoint_dir = value();
     else if (arg == "--reasoning") {
@@ -238,8 +247,8 @@ int main(int argc, char** argv) {
       usage(("unknown argument " + arg).c_str());
   }
   if (port < 1 || port > 65535) usage("--port out of range");
-  if (!use_disk_checkpoints && (checkpoint_size || checkpoint_dir))
-    usage("--disk-kv-checkpoint-size and --disk-kv-checkpoint-dir need --use-disk-kv-checkpoints");
+  if (!use_disk_checkpoints && (checkpoint_size || ram_size || checkpoint_dir))
+    usage("--disk-kv-checkpoint-size, --ram-kv-checkpoint-size and --disk-kv-checkpoint-dir need --use-disk-kv-checkpoints");
 
   const sigset_t signals = shutdown_signals();
   pthread_sigmask(SIG_BLOCK, &signals, nullptr);
@@ -251,6 +260,7 @@ int main(int argc, char** argv) {
       DiskCheckpointOptions disk;
       disk.dir = checkpoint_dir.value_or(default_checkpoint_dir());
       if (checkpoint_size) disk.max_bytes = *checkpoint_size;
+      if (ram_size) disk.ram_bytes = *ram_size;
       disk.boundary_token = tokenizer->added_token_id("<|im_end|>");
       engine_options.disk_checkpoints = disk;
     }

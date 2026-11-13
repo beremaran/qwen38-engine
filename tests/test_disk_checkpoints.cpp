@@ -1,10 +1,12 @@
 // DiskCheckpoints on a temporary directory with a small fake layout.
 #include <unistd.h>
 
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <thread>
 
 #include "src/kv/disk_checkpoints.hpp"
 #include "tests/check.hpp"
@@ -274,6 +276,133 @@ void test_shutdown_drains() {
   CHECK(load_ok(d, a, 3700));
 }
 
+void remove_files(const std::string& dir) {
+  for (const char* sub : {"/chunks", "/checkpoints"})
+    for (const auto& e : fs::directory_iterator(dir + sub)) fs::remove(e.path());
+}
+
+// A resident checkpoint loads with every file gone: the RAM tier does no disk I/O,
+// and it trusts its buffers over the disk. Shared chunks count once in the tier.
+void test_ram_hit_without_disk() {
+  TempDir dir;
+  const auto a = tokens(2500, 11);
+  auto b = a;
+  b[2200] += 1;  // shares the first two chunks with a
+  DiskCheckpoints d(dir.path, 1ull << 30, kLayout, 1ull << 30);
+  save(d, a, 2400);
+  save(d, b, 2300);
+  d.flush();
+  CHECK(d.resident(a, 2400) && d.resident(b, 2300));
+  CHECK(!d.resident(a, 2300));  // no checkpoint at that length
+  CHECK(!d.resident(a, 0) && !d.resident(a, 2501));
+  CHECK(d.ram_bytes() == 2 * kRecBytes + chunk_bytes(1024) * 2 - 2 * kHeader + (chunk_bytes(352) - kHeader) + (chunk_bytes(252) - kHeader));
+  remove_files(dir.path);
+  CHECK(load_ok(d, a, 2400));
+  CHECK(load_ok(d, b, 2300));
+}
+
+// Budget 0 keeps nothing in RAM once the writes are done; a load reads the disk.
+void test_ram_disabled() {
+  TempDir dir;
+  const auto a = tokens(1500, 12);
+  DiskCheckpoints d(dir.path, 1ull << 30, kLayout, 0);
+  save(d, a, 1300);
+  d.flush();
+  CHECK(d.ram_bytes() == 0);
+  CHECK(!d.resident(a, 1300));
+  CHECK(load_ok(d, a, 1300));
+  CHECK(d.ram_bytes() == 0 && !d.resident(a, 1300));  // a disk load does not promote
+}
+
+// The tier stays in its budget by LRU. An evicted entry still loads from disk and comes
+// back into the tier; a restart starts with an empty tier.
+void test_ram_budget_and_promotion() {
+  TempDir dir;
+  const auto a = tokens(1100, 13);
+  const auto b = tokens(1100, 14);  // shares nothing with a
+  const uint64_t one = kRecBytes + chunk_bytes(1024) + chunk_bytes(76) - 2 * kHeader;
+  {
+    DiskCheckpoints d(dir.path, 1ull << 30, kLayout, one + one / 2);  // room for one checkpoint
+    save(d, a, 1100);
+    d.flush();
+    save(d, b, 1100);
+    d.flush();
+    CHECK(d.ram_bytes() <= one + one / 2);
+    CHECK(!d.resident(a, 1100) && d.resident(b, 1100));
+    CHECK(load_ok(d, a, 1100));  // from disk, then promoted; b leaves
+    CHECK(d.resident(a, 1100) && !d.resident(b, 1100));
+    CHECK(d.ram_bytes() <= one + one / 2);
+    CHECK(load_ok(d, b, 1100));
+  }
+  DiskCheckpoints d(dir.path, 1ull << 30, kLayout, 1ull << 30);
+  CHECK(d.ram_bytes() == 0 && !d.resident(a, 1100) && !d.resident(b, 1100));
+  CHECK(load_ok(d, a, 1100));
+  CHECK(d.resident(a, 1100));
+}
+
+// A budget smaller than one buffer never holds it, and pending writes still land.
+void test_ram_budget_below_one_buffer() {
+  TempDir dir;
+  const auto a = tokens(3000, 15);
+  {
+    DiskCheckpoints d(dir.path, 1ull << 30, kLayout, kRecBytes - 1);
+    for (int c = 500; c <= 3000; c += 500) save(d, a, c);
+    d.flush();
+    CHECK(d.ram_bytes() == 0);
+    CHECK(!d.resident(a, 3000));
+  }
+  DiskCheckpoints d(dir.path, 1ull << 30, kLayout);
+  CHECK(d.checkpoints() == 6);
+  CHECK(load_ok(d, a, 3000));
+}
+
+// The writer thread reads a pending entry's RAM buffer while other calls save, load and
+// shrink the tier. Under tight budgets every file must still land byte for byte, and the
+// tier must end inside its budget. Run under -fsanitize=thread as well.
+void test_ram_pending_writes_race() {
+  const uint64_t one = kRecBytes + chunk_bytes(1024) - kHeader;
+  for (const uint64_t budget : {uint64_t{0}, kRecBytes - 1, one, 4 * one}) {
+    TempDir dir;
+    constexpr int kPrompts = 24;
+    std::vector<std::vector<int>> prompts;
+    for (int i = 0; i < kPrompts; ++i) {
+      auto t = tokens(3000, 20);  // all share chunk 0 and part of chunk 1
+      for (int p = 1500 + 50 * i; p < 3000; ++p) t[p] = (p * 13 + i) % 50000;
+      prompts.push_back(t);
+    }
+    const auto len = [](int i) { return 1100 + 70 * i; };
+    {
+      DiskCheckpoints d(dir.path, 1ull << 30, kLayout, budget);
+      std::atomic<int> saved{0};
+      std::atomic<bool> bad{false};
+      std::atomic<bool> flushed{false};
+      std::thread reader([&] {
+        while (!flushed.load()) {
+          const int n = saved.load();
+          for (int i = 0; i < n; ++i) {
+            if (!load_ok(d, prompts[i], len(i))) bad = true;
+            d.resident(prompts[i], len(i));
+            d.ram_bytes();
+          }
+        }
+      });
+      for (int i = 0; i < kPrompts; ++i) {
+        save(d, prompts[i], len(i));
+        saved = i + 1;
+      }
+      d.flush();
+      flushed = true;
+      reader.join();
+      CHECK_MSG(!bad, "a load failed while writes were pending, budget " << budget);
+      CHECK_MSG(d.ram_bytes() <= budget, "tier " << d.ram_bytes() << " over budget " << budget);
+      for (int i = 0; i < kPrompts; ++i) CHECK(load_ok(d, prompts[i], len(i)));
+    }
+    DiskCheckpoints d(dir.path, 1ull << 30, kLayout);  // only the files count now
+    CHECK(d.checkpoints() == kPrompts);
+    for (int i = 0; i < kPrompts; ++i) CHECK_MSG(load_ok(d, prompts[i], len(i)), "file of prompt " << i << ", budget " << budget);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -285,5 +414,10 @@ int main() {
   test_damage();
   test_bad_arguments();
   test_shutdown_drains();
+  test_ram_hit_without_disk();
+  test_ram_disabled();
+  test_ram_budget_and_promotion();
+  test_ram_budget_below_one_buffer();
+  test_ram_pending_writes_race();
   return qwen38_test::finish();
 }

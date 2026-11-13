@@ -15,7 +15,8 @@ StartLimitBurst=5
 Type=simple
 WorkingDirectory=%h/projects/qwen38-engine
 ExecStart=%h/projects/qwen38-engine/bin/qwen38_server \
-  --host 0.0.0.0 --port 8338 --max-context 262144 --use-disk-kv-checkpoints
+  --host 0.0.0.0 --port 8338 --max-context 262144 --use-disk-kv-checkpoints \
+  --ram-kv-checkpoint-size 16G
 Restart=on-failure
 RestartSec=10
 
