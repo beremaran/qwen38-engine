@@ -257,6 +257,38 @@ python3 -I tools/toolcall_client.py http://127.0.0.1:8338 eval-data/toolcall/run
 pkill -x qwen38_server
 ```
 
+### Tool calling, run 2 (after the parser fixes)
+
+Date: 2026-11-13. Engine source at `aa2d823` (HEAD `10f3cb2` changed only `Makefile` and a test). Same client, same 39 cases, seeds 1, 2 and 3, same server flags (defaults and `--reasoning low`) as run 1. The GPU was idle before the run. Data: `eval-data/toolcall/run2/` (git ignores it). The run repeats run 1 after two fixes: `582397b` (#42, `True`/`False`/`None`) and `aa2d823` (#43, a literal `</parameter>` stays in the value).
+
+Result: **95 of 99 results passed** (run 1: 93 of 99). No server error. The server log has 109 requests received, 100 `done` lines, 9 `rejected` lines, no line with error or warning (the same counts as run 1). The 90 generating requests took 91.7 s (run 1: 91.7 s).
+
+| Group | Run 1 | Run 2 |
+|---|---|---|
+| Single call | 16 of 18 | 18 of 18 |
+| Tool choice among several | 9 of 9 | 9 of 9 |
+| Nested object, array | 6 of 6 | 6 of 6 |
+| Escapes | 11 of 15 | 11 of 15 |
+| `tool_choice` `auto` and `none` | 6 of 6 | 6 of 6 |
+| No tool needed | 6 of 6 | 6 of 6 |
+| Parallel calls | 6 of 6 | 6 of 6 |
+| Tool result follow-up | 6 of 6 | 6 of 6 |
+| Streaming | 18 of 18 | 18 of 18 |
+| Rejections in `docs/server.md` | 4 of 4 | 4 of 4 |
+| Rejections from the server code | 5 of 5 | 5 of 5 |
+| Total | 93 of 99 | 95 of 99 |
+
+What changed:
+
+- **Fixed: `set_flag` booleans.** `flag-boolean` passed 3 of 3 (run 1: 2 of 3 failed with `"False"`).
+- **Fixed in the engine: literal `</parameter>`.** In `escape-call-markup` the server now returns `a </parameter> b  c` and not `a `. The case still fails 3 of 3, for a different cause (next point).
+- **New failure: none.** The 4 failing results are the 3 results of `escape-call-markup` and 1 result of `escape-quotes`; both cases failed in run 1 too.
+- **`escape-call-markup`, new cause: the model.** I replayed seed 1 with a temporary print of each token id before the parser (the print was removed; `src/` is unchanged). The model wrote `a`, ` </`, `parameter`, `>`, ` b`, ` `, ` c`. It did not write the token `<tool_call>` (id 248058) that was in the prompt text. The parser has no part in this: the output has two spaces between `b` and `c` because the model skipped the token. So the case cannot pass with this model, and the server does not lose data any more. The client does not tell the two causes apart.
+- **`escape-quotes` seed 2: same model refusal as run 1** ("I'm not able to send that message ..."), same seed, same result. It did not flip. Other seeds pass. It is a model behavior with sampling noise, so it may flip in another run.
+
+Limits of run 2: the same as run 1 (short single-step cases, thinking off, 3 seeds). Seeds 1 to 3 are fixed, so a repeat of the same seed on the same build is a repeat, not a new sample. The 2 fixed results are 2 results; the `</parameter>` fix is also covered by the unit tests in `tests/test_output_parser.cpp`.
+
+
 ## MTP speculative sampling
 
 The engine drafts 3 tokens with the model's MTP head and verifies them with speculative sampling: keep a draft with probability min(1, p/q), else sample from the residual max(p − q, 0). This keeps the output distribution exact in theory. Two checks test it:

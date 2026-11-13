@@ -63,3 +63,17 @@ History note: the two parser failures of section 3 were fixed after run1. The te
 - `docs/benchmarks.md`, `docs/eval.md`, `docs/server.md`
 - `docs/wiki/eval-coverage-gaps.md`
 - `eval-data/toolcall/run1/` (git ignores it)
+
+## 6. Run 2 (2026-11-13, engine at `aa2d823`)
+
+History note: this section adds a result. Sections 1 to 5 are not changed.
+
+Run 2 used the same client, cases, seeds and server flags as run 1 (data: `eval-data/toolcall/run2/`). Result: 95 of 99 passed (run 1: 93 of 99). Details and the group table are in `docs/benchmarks.md`, "Tool calling, run 2".
+
+| Item | Result |
+|---|---|
+| `flag-boolean` (#42, `582397b`) | Fixed: 3 of 3 pass. |
+| `escape-call-markup` (#43, `aa2d823`) | The engine keeps `</parameter>` now. The case still fails 3 of 3: a token trace of seed 1 shows that the model itself skipped the `<tool_call>` token when it copied the text. Model behavior, not the parser. |
+| `escape-quotes` seed 2 | The model refused again (same as run 1). Not an engine fault. |
+| New failures | None. |
+
