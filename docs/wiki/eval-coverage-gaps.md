@@ -45,6 +45,24 @@ Plan step 2 is done: see [toolcall-quality.md](toolcall-quality.md) (2026-11-12,
 
 Plan step 3 is done as a pilot: see [gpqa-xhigh-pilot.md](gpqa-xhigh-pilot.md) (2026-11-12, repo commit `74ba08f`). Result: 20 items at `xhigh`, mean 12,075 output tokens and 286 s for each item, 3 of 20 items cut at the 32,768-token cap, 12 of 20 right by the harness and 15 of 20 by my reading. Gap 1 is closed for thinking length and time only. There is still no full GPQA score. The dataset dependency above is solved: the venv downloads it with `HF_TOKEN`.
 
+## 5. Owner decision on the full GPQA run (2026-11-12)
+
+History note: this section adds a claim. Sections 1 to 4 are not changed.
+
+On 2026-11-12 the owner declined the full run of 198 GPQA Diamond items at `xhigh`. The numbers come from the pilot page ([gpqa-xhigh-pilot.md](gpqa-xhigh-pilot.md), section 3, repo commit `86d380d`): estimate 15.8 hours, 95% bootstrap interval 9.2 to 23.0 hours, about 15% of items (3 of 20) cut at the 32,768-token cap. Gap 1 stays closed for thinking length and time only.
+
+## 6. Status of the five gaps (2026-11-13, repo commit `b3ab97c`)
+
+History note: this table supersedes the statements of section 2 about what is open, and the "closed" wording of section 4 where the table is narrower. Those sections are not edited.
+
+| Gap | Status on 2026-11-13 | Evidence |
+|---|---|---|
+| 1. No task eval at `xhigh` | Pilot only (20 items). Full run declined on 2026-11-12 (section 5). | [gpqa-xhigh-pilot.md](gpqa-xhigh-pilot.md), `86d380d` |
+| 2. Long-context quality not tested | Done for the easy case: needle test, 21 of 21 passed, one sample per cell. | [longctx-quality.md](longctx-quality.md), `41c0ac1` |
+| 3. Tool calling not tested | Done for single-step cases: 98 of 99 passed in run 3. Two parser bugs found and fixed. Chains, long context and thinking on are not tested. | [toolcall-quality.md](toolcall-quality.md), [tool-call-parser-fixes.md](tool-call-parser-fixes.md), `d8c82d7` |
+| 4. Small sample size | Untouched. | No commit |
+| 5. No unquantized baseline from the same harness | Untouched. | No commit |
+
 ## Sources
 
 - `docs/wiki/model-card-evals.md`

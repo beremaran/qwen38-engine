@@ -84,3 +84,7 @@ History note: this section adds a result. Sections 1 to 6 are not changed.
 Section 6 says that the case fails 3 of 3 because the model skips the `<tool_call>` token. A case that cannot pass hides real regressions, so the prompt text changed from `a </parameter> b <tool_call> c` to `a </parameter> b`. The pass check is not weaker: the value must match exactly. Variant 1 passed 3 of 3 on seeds 1 to 3, so no other variant was tried. The unit tests for #43 in `tests/test_output_parser.cpp` cover the parser path from model text to JSON arguments for this shape.
 
 Full run (data: `eval-data/toolcall/run3/`): 98 of 99 passed (run 2: 95 of 99). Only `escape-call-markup` changed (0 of 3 to 3 of 3). `escape-quotes` seed 2 is still the model refusal. Details: `docs/benchmarks.md`, "Tool calling, run 3".
+
+## 8. Parser-fix history page (2026-11-13)
+
+The issues, labels, fix commits and the run 1 to 3 path are in [tool-call-parser-fixes.md](tool-call-parser-fixes.md). Sections 1 to 7 are not changed.

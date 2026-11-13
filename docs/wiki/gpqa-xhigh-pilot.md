@@ -41,3 +41,17 @@ Date of this page: 2026-11-12. Repo commit for code claims: `74ba08f` (engine an
 - `docs/benchmarks.md`, section "GPQA Diamond pilot at xhigh (thinking on)"
 - `docs/eval.md`, section "Run the GPQA Diamond pilot"
 - `eval-data/gpqa/` (git ignores it)
+
+## 5. Owner decision on the full run (2026-11-12)
+
+History note: this section adds a claim. Sections 1 to 4 are not changed.
+
+On 2026-11-12 the owner declined the full run of 198 items at `xhigh`. The numbers behind the decision are in section 3 (repo commit `86d380d`):
+
+| Quantity | Value |
+|---|---|
+| Measured estimate for 198 items | 15.8 hours |
+| Bootstrap 95% interval | 9.2 to 23.0 hours |
+| Items cut at the 32,768-token cap | 3 of 20 (15%) |
+
+No full GPQA Diamond score exists as of 2026-11-13 (repo commit `b3ab97c`). The pilot stays the only GPQA evidence.
