@@ -223,14 +223,17 @@ __global__ void cuda_matvec_qw_kernel(const block_q4_K* __restrict__ W, const bl
   }
 }
 
-// Rows each warp of cuda_matvec_qw_batch_kernel dots at once (see cuda_warp_dot_qw_rows).
-constexpr int kBatchRowsPerWarp = 4;
+// Rows each warp of cuda_matvec_qw_batch_kernel dots at once (see cuda_warp_dot_qw_rows). Long
+// rows need more warps in flight: at 62 blocks, 4 rows per warp leave only 160 thread blocks and
+// reach 476 GB/s, 2 rows reach 566 GB/s. Short rows share each activation load over 4 rows.
+template <int N_BLOCKS>
+constexpr int kBatchRowsPerWarp = N_BLOCKS > 20 ? 2 : 4;
 
 // Launch through launch_matvec_qw_batch.
 template <int N_BLOCKS>
 __global__ void cuda_matvec_qw_batch_kernel(const block_q4_K* __restrict__ W, SlotPtrs<block_q8_K> x, SlotPtrs<float> out, int n_rows,
                                             bool add_residual = false) {
-  constexpr int R = kBatchRowsPerWarp;
+  constexpr int R = kBatchRowsPerWarp<N_BLOCKS>;
   const int row0 = (blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32)) * R;
   const int lane_id = threadIdx.x % 32;
   if (row0 >= n_rows) return;
@@ -253,7 +256,8 @@ __global__ void cuda_matvec_qw_batch_kernel(const block_q4_K* __restrict__ W, Sl
 template <int N_BLOCKS>
 void launch_matvec_qw_batch(cudaStream_t stream, const block_q4_K* W, SlotPtrs<block_q8_K> x, SlotPtrs<float> out, int n_rows,
                             bool add_residual = false) {
-  const unsigned blocks = (unsigned)((n_rows + 8 * kBatchRowsPerWarp - 1) / (8 * kBatchRowsPerWarp));
+  constexpr int R = kBatchRowsPerWarp<N_BLOCKS>;
+  const unsigned blocks = (unsigned)((n_rows + 8 * R - 1) / (8 * R));
   cuda_matvec_qw_batch_kernel<N_BLOCKS><<<blocks, 256, 0, stream>>>(W, x, out, n_rows, add_residual);
 }
 

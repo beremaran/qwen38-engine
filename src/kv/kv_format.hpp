@@ -26,8 +26,8 @@ static_assert(sizeof(KvPos) == 2176 && sizeof(KvPos) % 16 == 0, "KvPos must stay
 constexpr int ATTN_PART_STRIDE = 264;  // 256 acc + m + l, padded to 8 floats
 constexpr int ATTN_PART_M = ATTN_HEAD_DIM;
 constexpr int ATTN_PART_L = ATTN_HEAD_DIM + 1;
-constexpr int KV_MAX_HOT_SPLITS = 64;  // GPU partials over the VRAM window
-constexpr int KV_CPU_PARTS = 8;        // one CPU partial per pinned worker core
+constexpr int KV_MAX_HOT_SPLITS = 256;  // GPU partials over the VRAM window
+constexpr int KV_CPU_PARTS = 8;         // one CPU partial per pinned worker core
 constexpr int KV_PART_SLOTS = KV_MAX_HOT_SPLITS + KV_CPU_PARTS;
 
 // Sparse cold attention selects whole pages of KV_PAGE positions. A page summary holds

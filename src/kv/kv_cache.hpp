@@ -66,6 +66,9 @@ class KvCache {
   void attend_cold_sparse(CpuAttnJob job, int layer);
 
   int window_, max_pos_, ring_size_;
+  // Positions per GPU attention split. Fixed for the cache, and the splits start at the cold
+  // boundary, so a token's sums do not depend on the other tokens of its batch.
+  int split_len_;
   // Sparse path. summarized_[layer] pages of pages_ are valid; a write before their end
   // invalidates the rest.
   int budget_pages_ = 0, page_stride_ = 0;

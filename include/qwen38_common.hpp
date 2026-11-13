@@ -25,7 +25,7 @@ constexpr int D_FFN_GPU_SLICE = 12800;
 // the CPU's Infinity Fabric link (about 53 GB/s), so together they read the slice faster than the
 // cores alone, and the copy runs during the whole layer, not only beside the FFN.
 constexpr int D_FFN_CPU_SLICE = D_FFN - D_FFN_GPU_SLICE;
-constexpr int D_FFN_STREAM_SLICE = 2048;
+constexpr int D_FFN_STREAM_SLICE = 2560;
 constexpr int NEURONS_PER_CORE = (D_FFN_CPU_SLICE - D_FFN_STREAM_SLICE) / 8;
 static_assert(NEURONS_PER_CORE * 8 + D_FFN_STREAM_SLICE == D_FFN_CPU_SLICE, "the cores split their part evenly");
 
@@ -161,6 +161,20 @@ inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
     *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
     *m = (q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4);
   }
+}
+
+// All 8 scales and mins of a Q4_K block at once, the same values as get_scale_min_k4(0..7).
+inline void unpack_scales_mins_k4(const uint8_t* q, uint8_t sc[8], uint8_t mn[8]) {
+  uint32_t u[3];
+  std::memcpy(u, q, 12);
+  const uint32_t lo6 = 0x3f3f3f3fu, lo4 = 0x0f0f0f0fu, lo2 = 0x03030303u;
+  const uint32_t sc_lo = u[0] & lo6, mn_lo = u[1] & lo6;
+  const uint32_t sc_hi = (u[2] & lo4) | (((u[0] >> 6) & lo2) << 4);
+  const uint32_t mn_hi = ((u[2] >> 4) & lo4) | (((u[1] >> 6) & lo2) << 4);
+  std::memcpy(sc, &sc_lo, 4);
+  std::memcpy(sc + 4, &sc_hi, 4);
+  std::memcpy(mn, &mn_lo, 4);
+  std::memcpy(mn + 4, &mn_hi, 4);
 }
 
 inline uint16_t fp32_to_fp16(float f) {

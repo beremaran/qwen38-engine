@@ -319,12 +319,12 @@ struct Engine::Impl {
   bool restore_checkpoint(const std::vector<int>& prompt, int c);
 
   void embed_to_device(int token_id, float* d_target);
-  void compute_logits(float* d_hidden, const float* d_norm_w);
+  void compute_draft_logits(float* d_hidden, const float* d_norm_w);
   void compute_slot_logits();
-  int argmax_logits(const float* d_l);
+  int argmax_logits(const float* d_l, int limit);
   struct History;
-  Distribution distribution(float* d_hidden, const float* d_norm_w, const SamplingParams& params, const History* history);
-  Distribution distribution_from_logits(float* d_l, const SamplingParams& params, const History* history);
+  Distribution draft_distribution(float* d_hidden, const float* d_norm_w, const SamplingParams& params);
+  Distribution distribution_from_logits(float* d_l, int limit, const SamplingParams& params, const History* history);
   void mtp_draft_at_pos(const float* d_hidden_prev, int next_token_id, int mtp_pos, float* d_hidden_out);
   void run_speculative_batch(const int pos[N_SPEC_DRAFT], const int tok_ids[N_SPEC_DRAFT]);
   void restore_deltanet_snapshot(int slot);
@@ -595,9 +595,16 @@ void Engine::Impl::embed_to_device(int token_id, float* d_target) {
   CUDA_CHECK(cudaMemcpy(d_target, h_x_stage.data(), D_MODEL * sizeof(float), cudaMemcpyHostToDevice));
 }
 
-void Engine::Impl::compute_logits(float* d_hidden, const float* d_norm_w) {
+// The MTP draft's logits over the first kDraftVocab token ids only. Any proposal keeps the
+// output exact (verify_draft); BPE ids are in merge order, so this prefix holds the frequent
+// tokens: ids below 98304 are 99.1 to 99.4% of the tokens of model outputs, wiki text and code
+// (2026-11-13 count), for 40% of the LM head reads.
+constexpr int kDraftVocab = 98304;
+static_assert(kDraftVocab % 8 == 0 && kDraftVocab <= VOCAB_SIZE, "whole blocks of 8 rows");
+
+void Engine::Impl::compute_draft_logits(float* d_hidden, const float* d_norm_w) {
   cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, stream_main>>>(d_hidden, d_norm_w, d_x_norm, d_x_q8);
-  cuda_matvec_qw_kernel<BLOCKS_PER_COL><<<VOCAB_SIZE / 8, 256, 0, stream_main>>>(d_lm_head_qw, d_x_q8, d_logits, VOCAB_SIZE, false);
+  cuda_matvec_qw_kernel<BLOCKS_PER_COL><<<kDraftVocab / 8, 256, 0, stream_main>>>(d_lm_head_qw, d_x_q8, d_logits, kDraftVocab, false);
 }
 
 // Logits of every slot of the batch just run, reading the LM head once. Each slot's values are
@@ -607,8 +614,8 @@ void Engine::Impl::compute_slot_logits() {
   launch_matvec_qw_batch<BLOCKS_PER_COL>(stream_main, d_lm_head_qw, spec.x_q8, slot_logits, VOCAB_SIZE);
 }
 
-int Engine::Impl::argmax_logits(const float* d_l) {
-  cuda_argmax_kernel<<<1, 256, 0, stream_main>>>(d_l, options.vocab_limit, d_best_id);
+int Engine::Impl::argmax_logits(const float* d_l, int limit) {
+  cuda_argmax_kernel<<<1, 256, 0, stream_main>>>(d_l, limit, d_best_id);
   int best_id = 0;
   CUDA_CHECK(cudaMemcpyAsync(&best_id, d_best_id, sizeof(int), cudaMemcpyDeviceToHost, stream_main));
   CUDA_CHECK(cudaStreamSynchronize(stream_main));
@@ -622,14 +629,16 @@ struct Engine::Impl::History {
   std::unordered_set<int> output;
 };
 
-// The distribution the next token is drawn from. Penalties apply only with a history.
-Distribution Engine::Impl::distribution(float* d_hidden, const float* d_norm_w, const SamplingParams& params, const History* history) {
-  compute_logits(d_hidden, d_norm_w);
-  return distribution_from_logits(d_logits, params, history);
+// The MTP head's proposal for the next draft: its distribution under the same sampling
+// parameters, over the draft vocabulary, with no penalties.
+Distribution Engine::Impl::draft_distribution(float* d_hidden, const float* d_norm_w, const SamplingParams& params) {
+  compute_draft_logits(d_hidden, d_norm_w);
+  return distribution_from_logits(d_logits, std::min(kDraftVocab, options.vocab_limit), params, nullptr);
 }
 
-// Same, from logits already on the GPU (penalties change them in place).
-Distribution Engine::Impl::distribution_from_logits(float* d_l, const SamplingParams& params, const History* history) {
+// The distribution the next token is drawn from, from logits [0, limit) already on the GPU.
+// Penalties apply only with a history (they change the logits in place).
+Distribution Engine::Impl::distribution_from_logits(float* d_l, int limit, const SamplingParams& params, const History* history) {
   auto penalize = [&](const std::unordered_set<int>& ids, int mode, float amount) {
     if (ids.empty()) return;
     const std::vector<int> flat(ids.begin(), ids.end());
@@ -641,10 +650,10 @@ Distribution Engine::Impl::distribution_from_logits(float* d_l, const SamplingPa
   if (history && params.repetition_penalty != 1.0f) penalize(history->all, 0, params.repetition_penalty);
   if (history && params.presence_penalty != 0.0f) penalize(history->output, 1, params.presence_penalty);
 
-  if (params.greedy()) return {{argmax_logits(d_l), 1.0}};
+  if (params.greedy()) return {{argmax_logits(d_l, limit), 1.0}};
 
   const int k = params.candidate_count();
-  cuda_topk_slices_kernel<<<kTopkSlices, 256, 0, stream_main>>>(d_l, options.vocab_limit, k, d_topk_cand_vals, d_topk_cand_ids);
+  cuda_topk_slices_kernel<<<kTopkSlices, 256, 0, stream_main>>>(d_l, limit, k, d_topk_cand_vals, d_topk_cand_ids);
   cuda_topk_merge_kernel<<<1, 256, 0, stream_main>>>(d_topk_cand_vals, d_topk_cand_ids, k, d_topk_vals, d_topk_ids);
   std::vector<float> vals(k);
   std::vector<int> ids(k);
@@ -837,7 +846,7 @@ EndReason Engine::Impl::generate(int max_new_tokens, const SamplingParams& sampl
       if (options.mtp && i > 0) {
         float* d_hidden_out = d_mtp_hidden_chain[(i + 1) % 2];
         mtp_draft_at_pos(i == 1 ? d_x : d_mtp_hidden_chain[i % 2], fed[i - 1], cur_pos + i - 2, d_hidden_out);
-        proposal[i] = distribution(d_hidden_out, d_mtp_norm_1pw, sampling, nullptr);
+        proposal[i] = draft_distribution(d_hidden_out, d_mtp_norm_1pw, sampling);
         fed[i] = draw(proposal[i], rng);
       }
     }
@@ -850,7 +859,7 @@ EndReason Engine::Impl::generate(int max_new_tokens, const SamplingParams& sampl
     std::array<int, N_SPEC_DRAFT> real_next{};
     int verified = 0;
     for (int slot = 0; slot < N_SPEC_DRAFT; ++slot) {
-      const Distribution target = distribution_from_logits(slot_logits[slot], sampling, &history);
+      const Distribution target = distribution_from_logits(slot_logits[slot], options.vocab_limit, sampling, &history);
       const bool last = !options.mtp || slot + 1 == N_SPEC_DRAFT;
       const Verdict verdict = last ? Verdict{draw(target, rng), false} : verify_draft(target, proposal[slot + 1], fed[slot + 1], rng);
       real_next[slot] = verdict.token;

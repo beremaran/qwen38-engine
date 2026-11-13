@@ -3,6 +3,7 @@
 // small for the fp16 super-block scale, one huge outlier, sub-blocks of very different
 // range, all-negative, and normal weights. Every block must round-trip to finite
 // values, zero must stay exactly zero, and the error must stay under a bound.
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <random>
@@ -102,7 +103,42 @@ void check_format(const char* name, double normal_bound) {
 
 }  // namespace
 
+// unpack_scales_mins_k4 must give get_scale_min_k4's values for every 6-bit code layout:
+// all-zero, all-one and alternating bytes, each single bit set, and random bytes.
+void check_scale_unpack() {
+  std::vector<std::array<uint8_t, 12>> cases;
+  for (uint8_t fill : {0x00, 0xFF, 0xAA, 0x55, 0xC0, 0x3F})
+    cases.push_back([&] {
+      std::array<uint8_t, 12> q;
+      q.fill(fill);
+      return q;
+    }());
+  for (int bit = 0; bit < 96; ++bit) {
+    std::array<uint8_t, 12> q{};
+    q[bit / 8] = uint8_t(1u << (bit % 8));
+    cases.push_back(q);
+  }
+  std::mt19937 rng(7);
+  for (int i = 0; i < 100000; ++i) {
+    std::array<uint8_t, 12> q;
+    for (auto& v : q) v = uint8_t(rng());
+    cases.push_back(q);
+  }
+  int bad = 0;
+  for (const auto& q : cases) {
+    uint8_t sc[8], mn[8];
+    unpack_scales_mins_k4(q.data(), sc, mn);
+    for (int j = 0; j < 8; ++j) {
+      uint8_t d, m;
+      get_scale_min_k4(j, q.data(), &d, &m);
+      bad += (d != sc[j]) + (m != mn[j]);
+    }
+  }
+  CHECK(bad == 0);
+}
+
 int main() {
+  check_scale_unpack();
   // A plain min/max Q4_K fit gives 0.0785 here and the scale search 0.0715, so this
   // bound fails when the search stops working.
   check_format("Q4_K", 0.075);

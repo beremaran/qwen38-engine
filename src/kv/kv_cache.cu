@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "src/kv/attn_mma.cuh"
 #include "src/kv/kv_cache.hpp"
 
 namespace qwen38 {
@@ -23,98 +24,216 @@ namespace {
   } while (0)
 
 constexpr int kPartFloats = ATTN_Q_HEADS * ATTN_PART_STRIDE;
-constexpr int kPositionsPerHotSplit = 512;
+constexpr int kMinSplitLen = 64;  // positions per GPU attention split, at least
+constexpr int kSplitAlign = 32;   // whole MMA tiles per split
 constexpr int kGroup = ATTN_Q_HEADS / ATTN_KV_HEADS;
 
-__device__ __forceinline__ float warp_allreduce_sum(float v) {
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_xor_sync(0xffffffff, v, offset);
-  return v;
-}
+// The tokens of one attend() call: query+gate rows, last attended position, partials.
+struct AttnTokens {
+  const float* qz[N_SPEC_DRAFT];
+  int hi[N_SPEC_DRAFT];  // ascending: the tokens are consecutive
+  float* part[N_SPEC_DRAFT];
+  int n;
+};
 
-__device__ __forceinline__ void load8(const int8_t* p, float out[8]) {
-  const int2 raw = *reinterpret_cast<const int2*>(p);
-  const int8_t* b = reinterpret_cast<const int8_t*>(&raw);
-#pragma unroll
-  for (int j = 0; j < 8; ++j) out[j] = (float)b[j];
-}
+namespace mma_attn {
+using namespace attn_mma;
+constexpr int kTile = 32;                     // positions per shared-memory tile
+constexpr int kRows = kGroup * N_SPEC_DRAFT;  // query rows: token r / kGroup, head r % kGroup
+constexpr int kMTiles = (kRows + 15) / 16;    // m16 tiles of rows
+constexpr int kHalfDim = ATTN_HEAD_DIM / 2;
+constexpr int kThreads = 64 * kMTiles;  // a warp pair per m-tile, splitting the head dims
+constexpr int kTileBytes = kTile * kKvRow;
+static_assert(kMTiles == 2 && kTile % 16 == 0, "the layout below assumes 2 m-tiles");
+}  // namespace mma_attn
 
-// Partial attention of one query head over absolute positions [lo, hi], one block per
-// (head, split). Each warp walks positions and keeps an online softmax; lane l owns
-// dims [8l, 8l+8) of the head.
-__global__ void cuda_kv_attn_hot_kernel(const float* __restrict__ d_qz, const KvPos* __restrict__ ring, int ring_size, int lo, int hi,
-                                        float* __restrict__ part) {
-  const int head = blockIdx.x;
+// Partial attention of every query of one KV head over positions [lo + split * per, ...), one
+// block per (KV head, split), on tensor cores: the rows of S = Q K^T are the kGroup heads of the
+// group for each token (fp16 Q, fp32 sums). Each 32-position tile of K and V is dequantized once
+// into shared memory (int8 * fp16 scale rounded once to fp16, as prefill does), so each position is
+// read from VRAM once for all heads and tokens. The warps of a pair split the 256 head dims and add
+// their halves of S through shared memory, as in cuda_prefill_attn_kernel. Token t sees positions
+// up to hi[t]; a row that sees none writes an empty partial (m = -inf).
+__global__ void __launch_bounds__(mma_attn::kThreads)
+    cuda_kv_attn_mma_kernel(AttnTokens tk, const KvPos* __restrict__ ring, int ring_size, int lo, int per) {
+  using namespace mma_attn;
+  __shared__ __align__(128) uint8_t s_k[kTileBytes];
+  __shared__ __align__(128) uint8_t s_v[kTileBytes];
+  __shared__ __align__(16) float s_x[2 * kMTiles][16 * 32];  // each warp's half of S
+
+  const int kv_head = blockIdx.x;
   const int split = blockIdx.y;
-  const int kv_head = head / kGroup;
-  const int warp = threadIdx.x / 32;
-  const int lane = threadIdx.x % 32;
-
-  const int n = hi - lo + 1;
-  const int per = (n + gridDim.y - 1) / gridDim.y;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int g = lane / 4, t4 = lane % 4;
+  const int mt = warp / 2, half = warp % 2;
   const int begin = lo + split * per;
-  const int end = min(hi + 1, begin + per);
-
-  float q[8];
+  const int end = min(tk.hi[tk.n - 1] + 1, begin + per);
+  const int n_rows = tk.n * kGroup;
+  const int row[2] = {mt * 16 + g, mt * 16 + g + 8};
+  int row_hi[2];  // last position the row sees; begin - 1 for a padding row
 #pragma unroll
-  for (int j = 0; j < 8; ++j) q[j] = d_qz[head * 512 + lane * 8 + j] * 0.0625f;  // head_dim^-1/2
+  for (int h2 = 0; h2 < 2; ++h2) row_hi[h2] = row[h2] < n_rows ? tk.hi[row[h2] / kGroup] : begin - 1;
 
-  float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-  float m = -INFINITY, l = 0.0f;
-  for (int p = begin + warp; p < end; p += 8) {
-    const KvPos* kp = ring + (p % ring_size);
-    float k[8];
-    load8(kp->k_q + kv_head * ATTN_HEAD_DIM + lane * 8, k);
-    const float ks = __half2float(__ushort_as_half(kp->k_s[kv_head * (ATTN_HEAD_DIM / KV_QBLOCK) + lane / 4]));
-    float dot = 0.0f;
+  // This warp's 128 dims of Q as A fragments, pre-scaled by head_dim^-1/2.
+  uint32_t qa[kHalfDim / 16][4];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) dot += q[j] * k[j];
-    const float s = warp_allreduce_sum(dot * ks);
-
-    const float m_new = fmaxf(m, s);
-    const float resc = expf(m - m_new);
-    const float pr = expf(s - m_new);
-    l = l * resc + pr;
-    float v[8];
-    load8(kp->v_q + kv_head * ATTN_HEAD_DIM + lane * 8, v);
-    const float vs = __half2float(__ushort_as_half(kp->v_s[kv_head * (ATTN_HEAD_DIM / KV_QBLOCK) + lane / 4])) * pr;
+  for (int kc = 0; kc < kHalfDim / 16; ++kc) {
+    const int d0 = half * kHalfDim + kc * 16 + 2 * t4;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) acc[j] = acc[j] * resc + vs * v[j];
-    m = m_new;
-  }
-
-  __shared__ float s_acc[8][ATTN_HEAD_DIM];
-  __shared__ float s_m[8], s_l[8];
-#pragma unroll
-  for (int j = 0; j < 8; ++j) s_acc[warp][lane * 8 + j] = acc[j];
-  if (lane == 0) {
-    s_m[warp] = m;
-    s_l[warp] = l;
-  }
-  __syncthreads();
-
-  float M = -INFINITY;
-  for (int w = 0; w < 8; ++w) M = fmaxf(M, s_m[w]);
-  float* dst = part + ((size_t)split * ATTN_Q_HEADS + head) * ATTN_PART_STRIDE;
-  const int d = threadIdx.x;
-  if (M == -INFINITY) {
-    dst[d] = 0.0f;
-    if (d == 0) {
-      dst[ATTN_PART_M] = -INFINITY;
-      dst[ATTN_PART_L] = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+      const int r = row[i % 2], d = d0 + (i / 2) * 8;
+      float2 v = make_float2(0.0f, 0.0f);
+      if (r < n_rows) v = *reinterpret_cast<const float2*>(tk.qz[r / kGroup] + (kv_head * kGroup + r % kGroup) * 512 + d);
+      qa[kc][i] = pack_half2(v.x * 0.0625f, v.y * 0.0625f);
     }
-    return;
   }
-  float out = 0.0f, L = 0.0f;
-  for (int w = 0; w < 8; ++w) {
-    const float scale = expf(s_m[w] - M);  // empty warps have m = -inf and weigh 0
-    out += s_acc[w][d] * scale;
-    L += s_l[w] * scale;
+
+  float o[kHalfDim / 8][4];
+  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};  // rows g and g+8; l is this lane's partial
+#pragma unroll
+  for (int nd = 0; nd < kHalfDim / 8; ++nd) o[nd][0] = o[nd][1] = o[nd][2] = o[nd][3] = 0.0f;
+
+  // Tile staging, software-pipelined: the raw int8 values and scales of the next tile are loaded
+  // into registers (all loads in flight at once) while the current tile computes.
+  constexpr int kChunks = 2 * kTile * 32 / kThreads;  // 8-value chunks per thread and tile
+  static_assert(kChunks * kThreads == 2 * kTile * 32, "whole chunks per thread");
+  uint2 raw[kChunks];
+  uint16_t raw_sc[kChunks];
+  const auto fetch = [&](int tile_base) {
+    const int slot0 = tile_base % ring_size;
+#pragma unroll
+    for (int j = 0; j < kChunks; ++j) {
+      const int i = threadIdx.x + j * kThreads;
+      const int tensor = i / (kTile * 32), key = (i % (kTile * 32)) / 32, c = i % 32;
+      raw[j] = make_uint2(0, 0);
+      raw_sc[j] = 0;
+      if (tile_base + key < end) {
+        const int slot = slot0 + key < ring_size ? slot0 + key : slot0 + key - ring_size;
+        const KvPos& kp = ring[slot];
+        const int idx = kv_head * ATTN_HEAD_DIM + c * 8;
+        raw[j] = *reinterpret_cast<const uint2*>((tensor ? kp.v_q : kp.k_q) + idx);
+        raw_sc[j] = (tensor ? kp.v_s : kp.k_s)[idx / KV_QBLOCK];
+      }
+    }
+  };
+  if (begin < end) fetch(begin);
+  for (int base = begin; base < end; base += kTile) {
+    __syncthreads();  // every warp is done with the previous tile
+                      // Positions past the range have zero values and scales, so they dequantize to zeros.
+#pragma unroll
+    for (int j = 0; j < kChunks; ++j) {
+      const int i = threadIdx.x + j * kThreads;
+      const int tensor = i / (kTile * 32), key = (i % (kTile * 32)) / 32, c = i % 32;
+      *reinterpret_cast<uint4*>((tensor ? s_v : s_k) + swz(key, c * 16)) = dequant8(raw[j], __ushort_as_half(raw_sc[j]));
+    }
+    __syncthreads();
+    if (base + kTile < end) fetch(base + kTile);  // lands while this tile computes
+
+    // This half's part of S for 16 rows x kTile positions.
+    float s[kTile / 8][4];
+#pragma unroll
+    for (int nt = 0; nt < kTile / 8; ++nt) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
+#pragma unroll
+    for (int kc = 0; kc < kHalfDim / 16; ++kc) {
+#pragma unroll
+      for (int p = 0; p < kTile / 16; ++p) {
+        uint32_t b[4];
+        ldsm_x4(b, s_k + swz(p * 16 + lane % 8 + (lane / 16) * 8, (half * kHalfDim + kc * 16 + ((lane / 8) % 2) * 8) * 2));
+        const uint32_t b0[2] = {b[0], b[1]}, b1[2] = {b[2], b[3]};
+        mma16816(s[2 * p], qa[kc], b0);
+        mma16816(s[2 * p + 1], qa[kc], b1);
+      }
+    }
+    // Add the partner's half: both warps of the pair end with the same full S.
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+      reinterpret_cast<float4*>(s_x[warp])[nt * 32 + lane] = make_float4(s[nt][0], s[nt][1], s[nt][2], s[nt][3]);
+    asm volatile("bar.sync %0, 64;\n" ::"r"(1 + mt));
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+      const float4 o4 = reinterpret_cast<const float4*>(s_x[warp ^ 1])[nt * 32 + lane];
+      s[nt][0] += o4.x;
+      s[nt][1] += o4.y;
+      s[nt][2] += o4.z;
+      s[nt][3] += o4.w;
+    }
+
+    // Mask, then update the running max and rescale.
+    float mx[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+    for (int nt = 0; nt < kTile / 8; ++nt) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int p = base + nt * 8 + t4 * 2 + (i & 1);
+        if (p >= end || p > row_hi[i >> 1]) s[nt][i] = -INFINITY;
+        mx[i >> 1] = fmaxf(mx[i >> 1], s[nt][i]);
+      }
+    }
+    float scale[2];
+#pragma unroll
+    for (int h2 = 0; h2 < 2; ++h2) {
+      mx[h2] = fmaxf(mx[h2], __shfl_xor_sync(0xffffffff, mx[h2], 1));
+      mx[h2] = fmaxf(mx[h2], __shfl_xor_sync(0xffffffff, mx[h2], 2));
+      const float m_new = fmaxf(m[h2], mx[h2]);
+      scale[h2] = (m_new == -INFINITY || m_new == m[h2]) ? 1.0f : __expf(m[h2] - m_new);  // m == -inf gives 0 below
+      m[h2] = m_new;
+      l[h2] *= scale[h2];
+    }
+    if (!__all_sync(0xffffffff, scale[0] == 1.0f && scale[1] == 1.0f)) {
+#pragma unroll
+      for (int nd = 0; nd < kHalfDim / 8; ++nd) {
+        o[nd][0] *= scale[0];
+        o[nd][1] *= scale[0];
+        o[nd][2] *= scale[1];
+        o[nd][3] *= scale[1];
+      }
+    }
+#pragma unroll
+    for (int nt = 0; nt < kTile / 8; ++nt) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float mrow = m[i >> 1];
+        const float pr = (mrow == -INFINITY || s[nt][i] == -INFINITY) ? 0.0f : __expf(s[nt][i] - mrow);
+        s[nt][i] = pr;
+        l[i >> 1] += pr;
+      }
+    }
+
+    // This half's O += P V.
+#pragma unroll
+    for (int kc = 0; kc < kTile / 16; ++kc) {
+      uint32_t a[4];
+      a[0] = pack_half2(s[2 * kc][0], s[2 * kc][1]);
+      a[1] = pack_half2(s[2 * kc][2], s[2 * kc][3]);
+      a[2] = pack_half2(s[2 * kc + 1][0], s[2 * kc + 1][1]);
+      a[3] = pack_half2(s[2 * kc + 1][2], s[2 * kc + 1][3]);
+#pragma unroll
+      for (int q = 0; q < kHalfDim / 16; ++q) {
+        uint32_t b[4];
+        ldsm_x4_trans(b, s_v + swz(kc * 16 + lane % 8 + ((lane / 8) % 2) * 8, (half * kHalfDim + q * 16 + (lane / 16) * 8) * 2));
+        const uint32_t b0[2] = {b[0], b[1]}, b1[2] = {b[2], b[3]};
+        mma16816(o[2 * q], a, b0);
+        mma16816(o[2 * q + 1], a, b1);
+      }
+    }
   }
-  dst[d] = out;
-  if (d == 0) {
-    dst[ATTN_PART_M] = M;
-    dst[ATTN_PART_L] = L;
+
+  // The partials: l is summed over the 4 lanes that share a row; both warps of a pair hold the
+  // same m and l, the first writes them.
+#pragma unroll
+  for (int h2 = 0; h2 < 2; ++h2) {
+    l[h2] += __shfl_xor_sync(0xffffffff, l[h2], 1);
+    l[h2] += __shfl_xor_sync(0xffffffff, l[h2], 2);
+    const int r = row[h2];
+    if (r >= n_rows) continue;
+    float* dst = tk.part[r / kGroup] + ((size_t)split * ATTN_Q_HEADS + kv_head * kGroup + r % kGroup) * ATTN_PART_STRIDE;
+    if (t4 == 0 && half == 0) {
+      dst[ATTN_PART_M] = m[h2];
+      dst[ATTN_PART_L] = l[h2];
+    }
+#pragma unroll
+    for (int nd = 0; nd < kHalfDim / 8; ++nd)
+      *reinterpret_cast<float2*>(dst + half * kHalfDim + nd * 8 + t4 * 2) = make_float2(o[nd][h2 * 2], o[nd][h2 * 2 + 1]);
   }
 }
 
@@ -151,6 +270,8 @@ KvCache::KvCache(const KvConfig& config, CpuRunner run_cpu)
   if (window_ < 2 * N_SPEC_DRAFT) throw std::invalid_argument("kv window too small: " + std::to_string(window_));
   if (max_pos_ < window_) window_ = max_pos_;
   ring_size_ = std::min(max_pos_, window_ + N_SPEC_DRAFT);
+  split_len_ = (ring_size_ + KV_MAX_HOT_SPLITS - 1) / KV_MAX_HOT_SPLITS;
+  split_len_ = std::max(kMinSplitLen, (split_len_ + kSplitAlign - 1) / kSplitAlign * kSplitAlign);
   if (config.sparse_budget < 0 || (config.sparse_budget > 0 && config.sparse_budget < 2 * KV_PAGE))
     throw std::invalid_argument("kv sparse budget must be 0 or at least " + std::to_string(2 * KV_PAGE));
   if (config.sparse_budget > 0) {
@@ -233,14 +354,20 @@ void KvCache::attend(cudaStream_t stream, int layer, int n, const int pos[], flo
     KV_CUDA_CHECK(cudaEventRecord(q_ready_, stream));
   }
 
+  // One launch for all tokens, over the last token's range; earlier tokens mask the positions
+  // after their own, and their trailing splits are empty partials.
   const KvPos* ring_layer = ring_ + (size_t)layer * ring_size_;
-  int n_hot[N_SPEC_DRAFT];
+  const int len = pos[n - 1] - cold + 1;
+  const int splits = (len + split_len_ - 1) / split_len_;
+  const int per = split_len_;
+  AttnTokens tk{};
+  tk.n = n;
   for (int t = 0; t < n; ++t) {
-    const int len = pos[t] - cold + 1;
-    n_hot[t] = std::clamp((len + kPositionsPerHotSplit - 1) / kPositionsPerHotSplit, 1, KV_MAX_HOT_SPLITS);
-    cuda_kv_attn_hot_kernel<<<dim3(ATTN_Q_HEADS, n_hot[t]), 256, 0, stream>>>(d_qz[t], ring_layer, ring_size_, cold, pos[t],
-                                                                              d_part_ + (size_t)t * KV_PART_SLOTS * kPartFloats);
+    tk.qz[t] = d_qz[t];
+    tk.hi[t] = pos[t];
+    tk.part[t] = d_part_ + (size_t)t * KV_PART_SLOTS * kPartFloats;
   }
+  cuda_kv_attn_mma_kernel<<<dim3(ATTN_KV_HEADS, splits), mma_attn::kThreads, 0, stream>>>(tk, ring_layer, ring_size_, cold, per);
 
   if (cold > 0) {
     KV_CUDA_CHECK(cudaEventSynchronize(q_ready_));
@@ -262,7 +389,7 @@ void KvCache::attend(cudaStream_t stream, int layer, int n, const int pos[], flo
   }
 
   for (int t = 0; t < n; ++t) {
-    cuda_kv_attn_merge_kernel<<<ATTN_Q_HEADS, ATTN_HEAD_DIM, 0, stream>>>(d_part_ + (size_t)t * KV_PART_SLOTS * kPartFloats, n_hot[t],
+    cuda_kv_attn_merge_kernel<<<ATTN_Q_HEADS, ATTN_HEAD_DIM, 0, stream>>>(d_part_ + (size_t)t * KV_PART_SLOTS * kPartFloats, splits,
                                                                           cold > 0 ? 1 : 0, d_qz[t], d_out[t]);
   }
 }

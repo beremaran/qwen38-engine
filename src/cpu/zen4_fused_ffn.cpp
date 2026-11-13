@@ -50,14 +50,13 @@ static inline void avx512_up_qw_5120(const NeuronPacket& pkt, const NeuronPacket
     const float d_w = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(blk.d)));
     const float min_w = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(blk.dmin)));
     const uint8_t* ql = blk.qs;
-    alignas(8) uint8_t mins[8];
+    alignas(8) uint8_t scs[8], mins[8];
+    unpack_scales_mins_k4(blk.scales, scs, mins);
     __m512 blk_acc[N_SPEC_DRAFT];
     for (int t = 0; t < N_SPEC_DRAFT; ++t) blk_acc[t] = _mm512_setzero_ps();
 
     for (int c = 0; c < QK_K / 64; ++c) {
-      uint8_t sc1, sc2;
-      get_scale_min_k4(2 * c + 0, blk.scales, &sc1, &mins[2 * c + 0]);
-      get_scale_min_k4(2 * c + 1, blk.scales, &sc2, &mins[2 * c + 1]);
+      const uint8_t sc1 = scs[2 * c + 0], sc2 = scs[2 * c + 1];
 
       __m256i q_lo, q_hi;
       unpack_64(_mm256_loadu_si256((const __m256i*)ql), q_lo, q_hi);
@@ -107,7 +106,7 @@ static inline void avx512_down_tile_qw_5120(const NeuronPacket* __restrict__ pac
         _mm_prefetch(next + 128, _MM_HINT_T0);
       }
       alignas(8) uint8_t sc[8], mn[8];
-      for (int s = 0; s < 8; ++s) get_scale_min_k4(s, blk.scales, &sc[s], &mn[s]);
+      unpack_scales_mins_k4(blk.scales, sc, mn);
       const __m256 sc8 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)sc))),
                                        _mm256_set1_ps(_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(blk.d)))));
       const __m256 mn8 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)mn))),
