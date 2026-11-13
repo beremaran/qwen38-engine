@@ -63,9 +63,14 @@ format-check:
 
 # clang-tidy runs on C++ sources only: it cannot parse the CUDA files with nvcc's flags.
 # ruff covers the Python files.
+# The build compiler is gcc and the -fopenmp flag in compile_commands.json means gcc's libgomp.
+# This clang-tidy has no omp.h in its own resource dir, so omp.h comes from the gcc include dir.
+# -idirafter puts that dir last: clang's own builtin headers still win over the gcc ones.
+GCC_INCLUDE_DIR = $(shell c++ -print-file-name=include)
+
 lint:
 	$(CMAKE_CONFIGURE) >/dev/null
-	run-clang-tidy.py -p $(BUILD_DIR) -quiet $(shell git ls-files 'src/*.cpp' 'tests/*.cpp')
+	run-clang-tidy.py -p $(BUILD_DIR) -quiet -extra-arg=-idirafter$(GCC_INCLUDE_DIR) $(shell git ls-files 'src/*.cpp' 'tests/*.cpp')
 	ruff check $(PY_SOURCES)
 
 clean:

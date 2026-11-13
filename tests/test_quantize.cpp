@@ -85,8 +85,12 @@ void check_format(const char* name, double normal_bound) {
   }
 
   // Sub-block ranges from 1e-4 to 1: each sub-block gets its own 6-bit scale.
-  const Err ranges =
-      round_trip(block_of([](int i, std::mt19937& r) { return normal(i, r) * std::pow(10.0f, float(i / 32) / 2.0f - 3.0f); }, rng, 16));
+  const Err ranges = round_trip(block_of(
+      [](int i, std::mt19937& r) {
+        const int sub_block = i / 32;
+        return normal(i, r) * std::pow(10.0f, float(sub_block) / 2.0f - 3.0f);
+      },
+      rng, 16));
   CHECK(ranges.finite && ranges.rel_rms < 2 * normal_bound);
 
   // Typical weights.
