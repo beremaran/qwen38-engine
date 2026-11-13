@@ -199,19 +199,36 @@ void read_exact(FILE* f, void* dst, size_t elem_size, size_t count, const std::s
 constexpr size_t kDeltaNetStateFloats = (size_t)DELTANET_LAYERS * DELTANET_V_HEADS * DELTANET_HEAD_DIM * DELTANET_HEAD_DIM;
 constexpr size_t kDeltaNetHistFloats = (size_t)DELTANET_LAYERS * DELTANET_QKV_DIM * (CONV_KERNEL - 1);
 
-// VRAM buffers with the streamed cold packets of the next kBuffers layers, filled from pinned host
-// RAM by a copy engine. Layers are staged in decode order; ensure(l) reuses the buffer of the
-// oldest staged layer, so the caller must not stage more than kBuffers - 1 layers ahead of a
-// stream kernel that is not done.
+// Where decode's stream kernel reads the streamed cold packets of a layer (the last
+// D_FFN_STREAM_SLICE of its cold slice) from:
+// - resident: all 64 layers' packets sit in the tail of the KV ring (the slots that only positions
+//   >= tail_pos() use), loaded once; no copies and no host-DRAM reads while the context is short;
+// - staged: kBuffers VRAM buffers that a copy engine fills from pinned host RAM, two layers ahead.
+// Layers are staged in decode order; a new layer takes the buffer of the oldest staged one, so the
+// caller must not stage more than kBuffers - 1 layers ahead of a stream kernel that is not done.
+// Both read the same packets with the same kernel, so the results are the same.
 struct StreamStage {
   static constexpr int kBuffers = 3;
   static constexpr size_t kBytes = (size_t)D_FFN_STREAM_SLICE * sizeof(NeuronPacket);
+  static constexpr int kPerKvLayer = 4;  // layers' packets in one KV layer's tail
+  static_assert(N_LAYERS % kPerKvLayer == 0 && N_LAYERS / kPerKvLayer <= KV_LAYERS, "the tails hold every layer");
+  static constexpr int kTailSlots = (int)((kPerKvLayer * kBytes + sizeof(KvPos) - 1) / sizeof(KvPos));
+
+  struct Source {
+    const NeuronPacket* packets;
+    cudaEvent_t ready;
+  };
+
   NeuronPacket* buf[kBuffers] = {};
   const NeuronPacket* host = nullptr;  // all layers' cold packets
   cudaStream_t stream = nullptr;
   cudaEvent_t ready[kBuffers] = {};
   int layer[kBuffers] = {-1, -1, -1};
   int next = 0;  // the buffer the next new layer takes
+  const KvCache* kv = nullptr;
+  bool enabled = false;  // the tails may be used at all
+  bool resident = false;
+  cudaEvent_t resident_ready = nullptr;
 
   void init(const NeuronPacket* ram_cpu_neurons) {
     host = ram_cpu_neurons;
@@ -220,18 +237,48 @@ struct StreamStage {
       CUDA_CHECK(cudaMalloc(&buf[b], kBytes));
       CUDA_CHECK(cudaEventCreateWithFlags(&ready[b], cudaEventDisableTiming));
     }
+    CUDA_CHECK(cudaEventCreateWithFlags(&resident_ready, cudaEventDisableTiming));
   }
-  // Starts the copy of layer l unless a buffer has it; returns that buffer.
-  int ensure(int l) {
+  void attach(const KvCache* cache, bool use_tail) {
+    kv = cache;
+    enabled = use_tail;
+  }
+
+  // Positions at and after this one write KV into the tails; INT_MIN when the ring is too small.
+  int tail_pos() const { return kv->ring_size() > 2 * kTailSlots ? kv->ring_size() - kTailSlots : INT_MIN; }
+
+  // KV positions [0, end) are about to be live: release the tails if the KV needs them, or
+  // load the packets into them if it does not and they are not there yet. Only between steps:
+  // a KV write inside a step would destroy packets that later layers of the step still read.
+  void prepare_for(int end) {
+    if (!enabled || end > tail_pos()) {
+      resident = false;
+      return;
+    }
+    if (resident) return;
+    for (int l = 0; l < N_LAYERS; ++l) CUDA_CHECK(cudaMemcpyAsync(tail_packets(l), layer_src(l), kBytes, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaEventRecord(resident_ready, stream));
+    resident = true;
+  }
+
+  // The packets of layer l, starting their copy unless they are resident or staged.
+  Source ensure(int l) {
+    if (resident) return {tail_packets(l), resident_ready};
     for (int b = 0; b < kBuffers; ++b)
-      if (layer[b] == l) return b;
+      if (layer[b] == l) return {buf[b], ready[b]};
     const int b = next;
     next = (next + 1) % kBuffers;
-    const NeuronPacket* src = host + (size_t)l * D_FFN_CPU_SLICE + (D_FFN_CPU_SLICE - D_FFN_STREAM_SLICE);
-    CUDA_CHECK(cudaMemcpyAsync(buf[b], src, kBytes, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(buf[b], layer_src(l), kBytes, cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaEventRecord(ready[b], stream));
     layer[b] = l;
-    return b;
+    return {buf[b], ready[b]};
+  }
+
+ private:
+  const NeuronPacket* layer_src(int l) const { return host + (size_t)l * D_FFN_CPU_SLICE + (D_FFN_CPU_SLICE - D_FFN_STREAM_SLICE); }
+  NeuronPacket* tail_packets(int l) const {
+    char* tail = reinterpret_cast<char*>(kv->ring_layer(l / kPerKvLayer) + tail_pos());
+    return reinterpret_cast<NeuronPacket*>(tail + (size_t)(l % kPerKvLayer) * kBytes);
   }
 };
 
@@ -698,9 +745,9 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
     CUDA_CHECK(cudaEventRecord(ev_x_on_host, stream_main));
     // The streamed cold neurons need only x: they start first and run beside everything below.
     CUDA_CHECK(cudaStreamWaitEvent(stream_cold, ev_x_on_host));
-    const int staged = stage.ensure(l);
-    CUDA_CHECK(cudaStreamWaitEvent(stream_cold, stage.ready[staged]));
-    launch_cold_stream_ffn(stream_cold, stage.buf[staged], w_ffn->w_gate_cpu, spec.x_q8, d_stream_partials);
+    const StreamStage::Source src = stage.ensure(l);
+    CUDA_CHECK(cudaStreamWaitEvent(stream_cold, src.ready));
+    launch_cold_stream_ffn(stream_cold, src.packets, w_ffn->w_gate_cpu, spec.x_q8, d_stream_partials);
     CUDA_CHECK(cudaEventRecord(ev_stream_done, stream_cold));
 
     // The CPU starts its up pass as soon as x is on the host; the gate follows while it runs.
@@ -781,6 +828,8 @@ PrepareResult Engine::Impl::prepare(const std::vector<int>& prompt, const Prefil
     if (id < 0 || id >= VOCAB_SIZE) throw std::invalid_argument("token id out of range: " + std::to_string(id));
   }
 
+  stage.prepare_for(n);  // before any KV write of this prompt, the restore's included
+
   // DeltaNet state cannot be rewound, so any state that is not a prefix of the prompt resets.
   // A longer disk checkpoint replaces the held state.
   const PrefixMatch match = match_prefix(prompt);
@@ -831,6 +880,7 @@ EndReason Engine::Impl::generate(int max_new_tokens, const SamplingParams& sampl
   while (emitted < max_new_tokens) {
     const int cur_pos = static_cast<int>(committed.size());
     if (cur_pos + N_SPEC_DRAFT > kv->max_pos()) return EndReason::ContextFull;
+    stage.prepare_for(cur_pos + N_SPEC_DRAFT);  // the drafts and the batch write up to here
 
     // fed[0] is the anchor, fed[i] the MTP draft for the position after fed[i - 1]. Without
     // MTP the trailing slots carry the anchor as filler. They are never verified, and the
@@ -929,6 +979,7 @@ std::vector<TokenScore> Engine::Impl::score(const std::vector<int>& continuation
   for (int i = 0; i < n;) {
     const int cur_pos = static_cast<int>(committed.size());
     if (cur_pos + N_SPEC_DRAFT > kv->max_pos()) throw std::length_error("score(): continuation exceeds the context");
+    stage.prepare_for(cur_pos + N_SPEC_DRAFT);
     // Slot s predicts continuation[i + s]; the true tokens stand in for the drafts.
     const int valid = std::min(N_SPEC_DRAFT, n - i);
     int fed[N_SPEC_DRAFT];
@@ -976,6 +1027,7 @@ std::unique_ptr<Engine> Engine::load(const std::string& repacked_dir, const Engi
   kv_config.sparse_budget = options.kv_sparse_budget;
   Engine::Impl* raw = impl.get();
   impl->kv = std::make_unique<KvCache>(kv_config, [raw](const CpuAttnJob& job) { raw->run_cpu_attention(job); });
+  impl->stage.attach(impl->kv.get(), options.stream_cache);
   PrefillModel pm{impl->d_deltanet_layers.data(),
                   impl->d_fullattn_layers.data(),
                   impl->d_ffn_layers.data(),

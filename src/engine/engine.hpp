@@ -38,6 +38,9 @@ struct EngineOptions {
   // Cold positions attended per token and KV head (Quest-style page selection); 0 is
   // exact attention over every cold position. See KvConfig::sparse_budget.
   int kv_sparse_budget = 2048;
+  // While the context is short enough, keep decode's streamed cold neurons in the unused tail of
+  // the KV ring instead of copying them from host RAM every step. Same results either way.
+  bool stream_cache = true;
   // Prompt tokens per prefill pass; clamped to the KV window. Each pass reads every
   // weight once, so larger batches prefill faster until compute bound.
   int prefill_batch = 2048;
