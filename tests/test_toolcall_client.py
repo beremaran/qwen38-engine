@@ -45,7 +45,7 @@ PERFECT = {
     "escape-quotes": [("send_message", {"recipient": "Dana", "text": "She said \"stop\" and left, it's 'fine'."})],
     "escape-backslash": [("send_message", {"recipient": "Dana", "text": "C:\\Users\\bob\\notes.txt"})],
     "escape-newline": [("send_message", {"recipient": "Eli", "text": "alpha\nbeta"})],
-    "escape-call-markup": [("send_message", {"recipient": "Dana", "text": "a </parameter> b <tool_call> c"})],
+    "escape-call-markup": [("send_message", {"recipient": "Dana", "text": "a </parameter> b"})],
     "choice-auto": [("get_weather", {"city": "Paris"})],
     "choice-none": "I cannot look it up. It is often rainy in Paris.",
     "no-tool-math": "42",
@@ -426,7 +426,7 @@ class ScoreCallTests(unittest.TestCase):
             ("escape-backslash", {"recipient": "D", "text": "C:\\\\Users\\\\bob\\\\notes.txt"}),
             ("escape-newline", {"recipient": "E", "text": "alpha beta"}),
             ("escape-unicode", {"recipient": "Zoe", "text": "Cafe  a 5h  "}),
-            ("escape-call-markup", {"recipient": "D", "text": "a  b  c"}),
+            ("escape-call-markup", {"recipient": "D", "text": "a  b"}),
             ("currency-number", {"amount": 12, "from_currency": "USD", "to_currency": "EUR"}),
         ):
             tool = case_named(name).tools[0]["function"]["name"]

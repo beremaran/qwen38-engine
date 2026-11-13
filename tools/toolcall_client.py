@@ -448,7 +448,7 @@ def make_cases():
             tuple(send),
             Calls((Want("send_message", lambda a: fail_value(a, "text", "alpha\nbeta")),)),
         ),
-        text_case("escape-call-markup", "a </parameter> b <tool_call> c", "text", "a </parameter> b <tool_call> c"),
+        text_case("escape-call-markup", "a </parameter> b", "text", "a </parameter> b"),
         Case(
             "choice-auto",
             "tool_choice parameter",

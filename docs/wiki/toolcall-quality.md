@@ -77,3 +77,10 @@ Run 2 used the same client, cases, seeds and server flags as run 1 (data: `eval-
 | `escape-quotes` seed 2 | The model refused again (same as run 1). Not an engine fault. |
 | New failures | None. |
 
+## 7. Run 3 (2026-11-13, engine at `aa2d823`): case `escape-call-markup` rewritten
+
+History note: this section adds a result. Sections 1 to 6 are not changed.
+
+Section 6 says that the case fails 3 of 3 because the model skips the `<tool_call>` token. A case that cannot pass hides real regressions, so the prompt text changed from `a </parameter> b <tool_call> c` to `a </parameter> b`. The pass check is not weaker: the value must match exactly. Variant 1 passed 3 of 3 on seeds 1 to 3, so no other variant was tried. The unit tests for #43 in `tests/test_output_parser.cpp` cover the parser path from model text to JSON arguments for this shape.
+
+Full run (data: `eval-data/toolcall/run3/`): 98 of 99 passed (run 2: 95 of 99). Only `escape-call-markup` changed (0 of 3 to 3 of 3). `escape-quotes` seed 2 is still the model refusal. Details: `docs/benchmarks.md`, "Tool calling, run 3".

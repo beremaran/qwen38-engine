@@ -289,6 +289,34 @@ What changed:
 Limits of run 2: the same as run 1 (short single-step cases, thinking off, 3 seeds). Seeds 1 to 3 are fixed, so a repeat of the same seed on the same build is a repeat, not a new sample. The 2 fixed results are 2 results; the `</parameter>` fix is also covered by the unit tests in `tests/test_output_parser.cpp`.
 
 
+### Tool calling, run 3 (case `escape-call-markup` rewritten)
+
+Date: 2026-11-13. Engine source at `aa2d823` (HEAD `ffad530` changed only docs). History note: this section adds a result; the run 2 section is not changed. Same server flags (defaults and `--reasoning low`), same 39 cases, seeds 1, 2 and 3. The GPU was idle before the run. Data: `eval-data/toolcall/run3/` (git ignores it). The server log has no line with error or warning.
+
+Why the case changed: in run 2 the prompt text had the literal `a </parameter> b <tool_call> c`. The model skipped the token `<tool_call>` when it copied the text (see run 2), so the case tested the model and could not pass. A case that cannot pass hides real regressions. The case keeps its purpose (a literal `</parameter>` in a value must reach the caller) and the check is as strict as before: the value must match exactly.
+
+Prompt trials (seeds 1 to 3, one request each, data in `eval-data/toolcall/run3/trial-N/`):
+
+| Variant | Text between `[[` and `]]` | Result |
+|---|---|---|
+| 1 (kept) | `a </parameter> b` | 3 of 3 |
+| 2, 3 | not run | variant 1 passed 3 of 3 |
+
+New case: `escape-call-markup` wants the text `a </parameter> b` exactly. The unit tests in `tests/test_output_parser.cpp` (#43) already cover the path from model text to the JSON arguments for this shape (`head </parameter> tail` and the 11 other shapes, with the real call end after them), so no unit test was added. The model-skips-a-control-token behavior is no longer tested; it is a model property, not an engine property.
+
+Result: **98 of 99 results passed** (run 2: 95 of 99). No server error. The 90 generating requests took 91.4 s (run 2: 91.7 s).
+
+| Case | Run 2 | Run 3 |
+|---|---|---|
+| `escape-call-markup` | 0 of 3 | 3 of 3 |
+| `escape-quotes` | 2 of 3 | 2 of 3 (seed 2 is the same model refusal as in runs 1 and 2) |
+| All other cases | same | same, all pass |
+| Group "Escapes" | 11 of 15 | 14 of 15 |
+| Total | 95 of 99 | 98 of 99 |
+
+The cases are not the same in run 2 and run 3 for `escape-call-markup`, so the 3 new passes are not a gain of the engine. Limits: one fixed prompt, 3 fixed seeds, thinking off.
+
+
 ## MTP speculative sampling
 
 The engine drafts 3 tokens with the model's MTP head and verifies them with speculative sampling: keep a draft with probability min(1, p/q), else sample from the residual max(p − q, 0). This keeps the output distribution exact in theory. Two checks test it:
