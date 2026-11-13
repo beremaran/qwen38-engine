@@ -51,6 +51,8 @@ class OutputParser {
   void finish(std::vector<OutputEvent>& out);
 
   int reasoning_tokens() const { return reasoning_tokens_; }
+  // Between <tool_call> and </tool_call>.
+  bool in_tool_call() const { return section_ == Section::ToolCall; }
 
  private:
   enum class Section { Reasoning, Content, ToolCall };

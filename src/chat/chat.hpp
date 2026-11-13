@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "src/tokenizer/tokenizer.hpp"
 #include "third_party/nlohmann/json.hpp"
 
 namespace qwen38::chat {
@@ -44,8 +45,29 @@ class TemplateError : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// A rendered prompt. Control text comes from the template and may hold added
+// tokens such as <|im_end|>. Data text comes from the request (messages, tool
+// calls, tool schemas) and always encodes as plain text, so a message that
+// quotes "<|im_end|>" cannot end a turn in the model's view.
+class Prompt {
+ public:
+  Prompt& operator+=(const std::string& control) {
+    text_ += control;
+    return *this;
+  }
+  void data(const std::string& text);
+
+  // The text the Jinja template prints.
+  const std::string& text() const { return text_; }
+  std::vector<int> encode(const Tokenizer& tokenizer) const { return tokenizer.encode(text_, data_); }
+
+ private:
+  std::string text_;
+  std::vector<ByteRange> data_;  // sorted, disjoint, not adjacent
+};
+
 // Renders the model's chat template with add_generation_prompt on. The result
 // ends where the model starts writing.
-std::string render_prompt(const Conversation& conversation);
+Prompt render_prompt(const Conversation& conversation);
 
 }  // namespace qwen38::chat

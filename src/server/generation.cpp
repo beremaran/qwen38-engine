@@ -114,13 +114,12 @@ PromptPlan Generator::plan(GenerationRequest request, RequestLog log) {
     std::lock_guard<std::mutex> lock(memory_mutex_);
     restored = memory_.restore(request.conversation);
   }
-  std::string prompt;
+  std::vector<int> ids;
   try {
-    prompt = chat::render_prompt(request.conversation);
+    ids = chat::render_prompt(request.conversation).encode(tokenizer_);
   } catch (const chat::TemplateError& e) {
     throw ApiError(400, "invalid_conversation", e.what(), "messages");
   }
-  std::vector<int> ids = tokenizer_.encode(prompt);
   if (static_cast<int>(ids.size()) > backend_.max_prompt_tokens()) {
     throw ApiError(400, "context_length_exceeded",
                    "This model's maximum prompt length is " + std::to_string(backend_.max_prompt_tokens()) +
@@ -245,7 +244,9 @@ GenerationResult Generator::run_locked(const PromptPlan& plan, const EventCallba
   DecodeStats decode_stats_at_line = decode_stats_before;
   ProgressWindow decode_window;
   const EndReason end = backend_.generate(request.max_output_tokens.value_or(INT_MAX), request.sampling, [&](int token) {
-    if (token == im_end || token == end_of_text) return Flow::Stop;
+    // A tool call ends only at </tool_call>. An end token inside one is the model
+    // quoting it (an edit of code that holds "<|im_end|>"), so it stays in the text.
+    if ((token == im_end || token == end_of_text) && !parser.in_tool_call()) return Flow::Stop;
     ++result.completion_tokens;
     parser.feed(token, events);
     deliver(events);

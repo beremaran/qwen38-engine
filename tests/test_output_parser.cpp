@@ -265,7 +265,7 @@ int main() {
         one.messages = {Message{Role::User, "q", "", {}}, m};
         one.preserve_thinking = true;
         one.reasoning = Reasoning::XHigh;
-        const std::string prompt = render_prompt(one);
+        const std::string prompt = render_prompt(one).text();
         const size_t start = prompt.find("<|im_start|>assistant\n<think>\n", prompt.find("q<|im_end|>"));
         const size_t body = start + std::string("<|im_start|>assistant\n<think>\n").size();
         const size_t end = prompt.find("<|im_end|>", body);

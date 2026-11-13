@@ -60,7 +60,7 @@ int last_query_index(const std::vector<Message>& messages) {
   throw TemplateError("No user query found in messages.");
 }
 
-void render_system(const Conversation& conv, std::string& out) {
+void render_system(const Conversation& conv, Prompt& out) {
   const std::string reasoning = reasoning_instructions(conv.reasoning);
   const bool has_system = conv.messages[0].role == Role::System;
   const std::string system_content = has_system ? py_strip(conv.messages[0].content) : "";
@@ -69,25 +69,34 @@ void render_system(const Conversation& conv, std::string& out) {
     out += "<|im_start|>system\n";
     if (!reasoning.empty()) out += reasoning + "\n\n";
     out += kToolsHeader;
-    for (const Json& tool : conv.tools) out += "\n" + py_json_dumps(tool);
+    for (const Json& tool : conv.tools) {
+      out += "\n";
+      out.data(py_json_dumps(tool));
+    }
     out += kToolsFooter;
-    if (!system_content.empty()) out += "\n\n" + system_content;
+    if (!system_content.empty()) {
+      out += "\n\n";
+      out.data(system_content);
+    }
     out += "<|im_end|>\n";
   } else if (!system_content.empty()) {
-    out += "<|im_start|>system\n" + (reasoning.empty() ? "" : reasoning + "\n\n") + system_content + "<|im_end|>\n";
+    out += "<|im_start|>system\n" + (reasoning.empty() ? "" : reasoning + "\n\n");
+    out.data(system_content);
+    out += "<|im_end|>\n";
   } else if (!reasoning.empty()) {
     out += "<|im_start|>system\n" + reasoning + "<|im_end|>\n";
   }
 }
 
-void render_assistant(const Message& m, bool with_thinking, std::string& out) {
+void render_assistant(const Message& m, bool with_thinking, Prompt& out) {
   const std::string content = py_strip(m.content);
   out += "<|im_start|>assistant\n";
   if (with_thinking) {
-    out += "<think>\n" + py_strip(m.reasoning) + "\n</think>\n\n" + content;
-  } else {
-    out += content;
+    out += "<think>\n";
+    out.data(py_strip(m.reasoning));
+    out += "\n</think>\n\n";
   }
+  out.data(content);
   bool first = true;
   for (const ToolCall& call : m.tool_calls) {
     if (first) {
@@ -96,10 +105,13 @@ void render_assistant(const Message& m, bool with_thinking, std::string& out) {
       out += "\n<tool_call>\n<function=";
     }
     first = false;
-    out += call.name + ">\n";
+    out.data(call.name);
+    out += ">\n";
     for (const auto& [name, value] : call.arguments.items()) {
-      out += "<parameter=" + name + ">\n";
-      out += value.is_string() ? value.get<std::string>() : py_json_dumps(value);
+      out += "<parameter=";
+      out.data(name);
+      out += ">\n";
+      out.data(value.is_string() ? value.get<std::string>() : py_json_dumps(value));
       out += "\n</parameter>\n";
     }
     out += "</function>\n</tool_call>";
@@ -109,11 +121,21 @@ void render_assistant(const Message& m, bool with_thinking, std::string& out) {
 
 }  // namespace
 
-std::string render_prompt(const Conversation& conv) {
+void Prompt::data(const std::string& text) {
+  if (text.empty()) return;
+  if (!data_.empty() && data_.back().end == text_.size()) {
+    data_.back().end += text.size();
+  } else {
+    data_.push_back({text_.size(), text_.size() + text.size()});
+  }
+  text_ += text;
+}
+
+Prompt render_prompt(const Conversation& conv) {
   if (conv.messages.empty()) throw TemplateError("No messages provided.");
   const int query_index = last_query_index(conv.messages);
 
-  std::string out;
+  Prompt out;
   render_system(conv, out);
 
   const auto& messages = conv.messages;
@@ -124,14 +146,18 @@ std::string render_prompt(const Conversation& conv) {
         if (i != 0) throw TemplateError("System message must be at the beginning.");
         break;
       case Role::User:
-        out += "<|im_start|>user\n" + py_strip(m.content) + "<|im_end|>\n";
+        out += "<|im_start|>user\n";
+        out.data(py_strip(m.content));
+        out += "<|im_end|>\n";
         break;
       case Role::Assistant:
         render_assistant(m, conv.preserve_thinking || static_cast<int>(i) > query_index, out);
         break;
       case Role::Tool: {
         if (i > 0 && messages[i - 1].role != Role::Tool) out += "<|im_start|>user";
-        out += "\n<tool_response>\n" + py_strip(m.content) + "\n</tool_response>";
+        out += "\n<tool_response>\n";
+        out.data(py_strip(m.content));
+        out += "\n</tool_response>";
         const bool last = i + 1 == messages.size();
         if (last || messages[i + 1].role != Role::Tool) out += "<|im_end|>\n";
         break;

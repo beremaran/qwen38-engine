@@ -154,6 +154,14 @@ Where a value ends (decision for issue #43): a `</parameter>` ends a value only 
 
 The rule also needs the call to be well formed: after the blanks that follow `<function=NAME>` and each end tag, the next text must be `<parameter=` or `</function>`. Other text between parameters makes the call malformed.
 
+### Control tokens in request text
+
+Text from the request (messages, reasoning, tool-call names and arguments, tool results, tool schemas) never becomes a control token. A message that holds the text `<|im_end|>` or `<tool_call>` goes to the model as plain text. Only the markers that the template adds become added tokens (`chat::Prompt` keeps the data ranges, `Tokenizer::encode` skips them). The Jinja template with a Hugging Face tokenizer does not do this, so the token ids can differ from the reference for such text. The rendered text is the same.
+
+The model can also write `<|im_end|>` or `<|endoftext|>` as one token where it means the text, for example in an edit of code that holds the string. Between `<tool_call>` and `</tool_call>`, these tokens are text of the call and do not end the turn. Outside a tool call, they end the turn.
+
+Before this fix, an edit call on such code stopped in the middle of the arguments: the client got a call with a cut value and no other arguments, and the model failed again on each retry.
+
 ## Reasoning memory
 
 Most chat clients do not send `reasoning_content` back. Then the history differs from what the model wrote, and the engine must read the whole prompt again.

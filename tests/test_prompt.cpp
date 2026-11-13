@@ -37,7 +37,7 @@ int main() {
       continue;
     }
     const std::string want = fx.at("prompt").get<std::string>();
-    const std::string got = render_prompt(conv);
+    const std::string got = render_prompt(conv).text();
     CHECK_MSG(got == want, name << ": first difference at byte " << first_diff(got, want) << "\n--- got\n"
                                 << got << "\n--- want\n"
                                 << want);

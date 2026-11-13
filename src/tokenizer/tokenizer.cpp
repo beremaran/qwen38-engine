@@ -295,14 +295,21 @@ std::unique_ptr<Tokenizer> Tokenizer::load(const std::string& path) {
   return std::unique_ptr<Tokenizer>(new Tokenizer(std::move(impl)));
 }
 
-std::vector<int> Tokenizer::encode(const std::string& text) const {
+std::vector<int> Tokenizer::encode(const std::string& text, const std::vector<ByteRange>& plain) const {
   std::vector<int> out;
   size_t plain_start = 0;
   size_t i = 0;
+  auto next_plain = plain.begin();
   while (i < text.size()) {
+    while (next_plain != plain.end() && next_plain->end <= i) ++next_plain;
+    if (next_plain != plain.end() && next_plain->begin <= i) {
+      i = next_plain->end;  // inside data text: no added token starts here
+      continue;
+    }
+    const size_t room = next_plain == plain.end() ? text.size() - i : next_plain->begin - i;
     const AddedToken* hit = nullptr;
     for (const AddedToken& candidate : impl_->added_by_first_byte[static_cast<uint8_t>(text[i])]) {
-      if (text.compare(i, candidate.content.size(), candidate.content) == 0) {
+      if (candidate.content.size() <= room && text.compare(i, candidate.content.size(), candidate.content) == 0) {
         hit = &candidate;
         break;
       }

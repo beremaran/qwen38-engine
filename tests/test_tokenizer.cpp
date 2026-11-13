@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 
@@ -52,6 +53,26 @@ int main() {
   CHECK(tok->added_token_id("<think>") == 248068);
   CHECK(tok->added_token_id("<|im_end|>") == 248046);
   CHECK_THROWS(tok->added_token_id("<not-a-token>"));
+
+  // Plain ranges: an added token is matched only where it overlaps none of them.
+  {
+    const std::string text = "a<|im_end|>b<|im_end|>";
+    auto bytes = [&](const std::vector<int>& ids) {
+      std::string s;
+      for (int id : ids) s += tok->token_bytes(id);
+      return s;
+    };
+    auto count = [](const std::vector<int>& ids) { return std::count(ids.begin(), ids.end(), 248046); };
+    CHECK(count(tok->encode(text)) == 2);
+    const auto inside = tok->encode(text, {{1, 11}});
+    CHECK(count(inside) == 1 && inside.back() == 248046 && bytes(inside) == text);
+    CHECK(count(tok->encode(text, {{5, 6}})) == 1);            // overlaps the token's middle byte
+    CHECK(count(tok->encode(text, {{10, 11}})) == 1);          // overlaps its last byte
+    CHECK(count(tok->encode(text, {{0, 1}, {11, 12}})) == 2);  // touching ranges do not block
+    CHECK(count(tok->encode(text, {{0, text.size()}})) == 0);
+    // The plain text between two control tokens is one BPE run, as without ranges.
+    CHECK(tok->encode("<think>\nhello world\n</think>", {{8, 13}}) == tok->encode("<think>\nhello world\n</think>"));
+  }
 
   CHECK(tok->token_bytes(-1).empty());
   CHECK(tok->token_bytes(10'000'000).empty());
