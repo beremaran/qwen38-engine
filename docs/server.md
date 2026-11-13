@@ -36,7 +36,7 @@ The unit file holds the flags. To change them, edit `systemd/qwen38.service` and
 
 ### Weight quant
 
-The weights are Q4_K. Each layer keeps 12800 hot FFN neurons in VRAM (GPU). The other 4608 cold neurons per layer are in host RAM: 2560 are computed by the CPU cores and 2048 are streamed to the GPU over PCIe.
+The weights are Q4_K. Each layer keeps 12800 hot FFN neurons in VRAM (GPU). The other 4608 cold neurons per layer are in host RAM: 2048 are computed by the CPU cores and 2560 are computed by the GPU (see [Decode](#decode)).
 
 Q4_K with `--kv-window 65536 --prefill-batch 2048 --kv-sparse-budget 2048`, measured on 2026-11-10 (RTX 4070 Ti SUPER, Ryzen 7 7800X3D):
 
@@ -212,15 +212,24 @@ A background thread writes the files. When the total size is more than the limit
 
 ## Decode
 
-Each step runs N_SPEC_DRAFT = 4 tokens (the anchor and 3 MTP drafts) through every layer, then verifies the drafts with one LM-head pass for all 4 slots. In each layer's FFN, three parts run at the same time:
+Each step runs N_SPEC_DRAFT = 4 tokens (the anchor and 3 MTP drafts) through every layer, then verifies the drafts with one LM-head pass for all 4 slots. The drafts come from the MTP head's distribution over the first 98,304 token ids only (99.1 to 99.4% of the tokens of text and code). The verification uses the full vocabulary, so the output distribution is exact for any draft. In each layer's FFN, three parts run at the same time:
 
 | Part | Where | Reads |
 |---|---|---|
 | Hot neurons | GPU | VRAM |
-| Cold neurons 0 .. 8 * NEURONS_PER_CORE | 8 CPU cores | DDR5 through the CPU's Infinity Fabric link (about 53 GB/s) |
-| The last D_FFN_STREAM_SLICE cold neurons | GPU, 32 blocks | the same pinned host RAM, over PCIe (about 24 GB/s) |
+| Cold neurons 0 .. 8 * NEURONS_PER_CORE (2048) | 8 CPU cores | DDR5 through the CPU's Infinity Fabric link (about 53 GB/s) |
+| The last D_FFN_STREAM_SLICE cold neurons (2560) | GPU | VRAM: see the table below |
 
-The GPU's DMA reads do not pass the CPU's link, so together they read the cold slice faster than the cores alone. Each core's partial goes to the GPU as soon as that core is done. A token's sum does not depend on its batch companions: the CPU sums fixed tiles and the GPU fixed neuron groups, in a fixed order.
+Where the GPU reads the last 2560 cold neurons from:
+
+| Context | Source | Cost |
+|---|---|---|
+| All KV positions below 38,434 | The unused tail of the KV ring. The packets of all 64 layers (944 MB) are copied there once. | No per-step copy, no host RAM reads |
+| Longer | Three VRAM buffers that a copy engine fills from pinned host RAM, two layers ahead (about 26 GB/s over PCIe) | The copy shares the DDR5 bandwidth with the CPU cores |
+
+The engine changes the source only between steps and prefill batches, because a KV write in an attention layer would overwrite packets that later layers of the same step read. Both sources hold the same packets for the same kernel, so the results are bit-identical (`test_engine_stream_cache`). `EngineOptions::stream_cache = false` always uses the copy buffers.
+
+Each core's partial goes to the GPU as soon as that core is done. A token's sum does not depend on its batch companions: the CPU sums fixed tiles and the GPU fixed neuron groups, in a fixed order. Decode attention over the VRAM window runs on tensor cores (fp16 K/V tiles, fp32 sums, as prefill) with a fixed split length per cache, for the same reason.
 
 ## Long context
 

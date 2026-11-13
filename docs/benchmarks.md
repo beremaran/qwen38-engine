@@ -461,6 +461,35 @@ What the numbers show:
 - The `worker` path is 1.37 times slower than the pure DRAM read (0.363 against 0.265 ms). So DRAM bandwidth is the main limit, but not the only one. The `down` pass takes 0.205 ms even when its data is in L2 (`down-L2`), so compute limits the down pass. The `up` pass is limited by DRAM (0.110 ms in L2, 0.207 ms from DRAM).
 - The share is not measured in one decode step. The bench has no GPU work. The share is a bench time divided by a step time from a different run. The time that the GPU stream over PCIe needs (11.8 MB per layer) is not measured here.
 
+### Exact-kernel speed work (2026-11-13)
+
+Commits `faef474`, `58058fa` and `df2ba94` against `8ff1710`, at the server defaults (window 65536, sparse budget 2048, prefill batch 2048). Prompts from wikitext-2 with sampling (temperature 1.0, top-p 0.95, top-k 20, thinking off, 256 output tokens). One request per row; the qemu VM ran during the runs, so single rows can differ by a few percent. Raw logs: `eval-data/speed-opt/final-ab/` (ref = `8ff1710`, new = `df2ba94`).
+
+| Prompt tokens | Decode `8ff1710` | Decode `df2ba94` | Step `8ff1710` | Step `df2ba94` | Prefill `8ff1710` | Prefill `df2ba94` |
+|---|---|---|---|---|---|---|
+| 4,056 | 36.3 tok/s | 56.1 tok/s | 62.8 ms | 40.8 ms | 2,181 tok/s | 2,091 tok/s (with the 944 MB cache upload) |
+| 3,977 / 3,979 | 37.7 | 51.0 | 62.1 | 41.6 | 2,154 | 2,131 |
+| 29,058 / 29,062 | 30.1 | 49.7 | 76.4 | 43.7 | 1,950 | 1,933 |
+| 124,343 | 23.9 | 29.4 | 95.8 | 76.2 | 1,192 | 1,190 |
+| 233,278 | 18.4 | 27.9 | 114.7 | 106.5 | 821 | 821 |
+
+Decode tokens per second also depend on the share of accepted drafts per request; the step time does not. Prefill at 4k, interleaved A/B (2 rounds x 8 requests per build, `eval-data/speed-opt/prefill-ab/`): 2,140 against 2,134 tok/s mean (ranges 2,103 to 2,177 and 2,093 to 2,172), equal within the noise.
+
+Quality, `eval_nll` against `8ff1710` (`eval-data/speed-opt/quality/`):
+
+| Scored at | Tokens | NLL shift | Same top-1 |
+|---|---|---|---|
+| Short (README, server.md, routes.cpp), split change | 2,094 | +0.0002 ± 0.0017 | 98.2% |
+| 28k prefill, split change | 1,921 | +0.0010 ± 0.0015 | 98.0% |
+| 124k prefill, `df2ba94` | 2,500 | −0.0008 ± 0.0013 | 97.8% |
+
+The MMA decode attention was checked with the 15,872-neuron build (short −0.0005 ± 0.0020, 28k −0.0009 ± 0.0018). The ± is one standard error. The draft-vocabulary change does not enter `eval_nll`; it keeps the output distribution exact by construction (paired A/B, 16 requests: accepted drafts 41.9% against 41.5%, step −2.2 ms).
+
+Measured limits found on the way:
+
+- Host DRAM is shared. The 8 cores read about 29.5 GB/s while the copy engine reads 26.6 GB/s, about 56 GB/s together, the same as the cores alone. With the per-layer copy turned off (wrong output, timing only) the step fell from 50.4 to 43.3 ms. This is why the stream cache in the KV ring tail gives most at short context.
+- Prefill attention runs at 51 to 63% of the fp16 tensor-core peak (`bench_depth`). The int8 GEMM runs at about 184 TOPS in the server; cuBLASLt reaches 311 TOPS for plain int8 at 2048 x 10240 x 5120. The GEMM loop has about 14 integer instructions per int8 MMA (4 of them the Q4_K sub-block scales) and 254 registers, so it is issue-bound; a faster prefill needs a new GEMM design.
+
 ## Task evals
 
 To run these evals again, and for the place of the raw samples and logs (`eval-data/`), see [eval.md](eval.md).
