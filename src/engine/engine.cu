@@ -199,6 +199,42 @@ void read_exact(FILE* f, void* dst, size_t elem_size, size_t count, const std::s
 constexpr size_t kDeltaNetStateFloats = (size_t)DELTANET_LAYERS * DELTANET_V_HEADS * DELTANET_HEAD_DIM * DELTANET_HEAD_DIM;
 constexpr size_t kDeltaNetHistFloats = (size_t)DELTANET_LAYERS * DELTANET_QKV_DIM * (CONV_KERNEL - 1);
 
+// VRAM buffers with the streamed cold packets of the next kBuffers layers, filled from pinned host
+// RAM by a copy engine. Layers are staged in decode order; ensure(l) reuses the buffer of the
+// oldest staged layer, so the caller must not stage more than kBuffers - 1 layers ahead of a
+// stream kernel that is not done.
+struct StreamStage {
+  static constexpr int kBuffers = 3;
+  static constexpr size_t kBytes = (size_t)D_FFN_STREAM_SLICE * sizeof(NeuronPacket);
+  NeuronPacket* buf[kBuffers] = {};
+  const NeuronPacket* host = nullptr;  // all layers' cold packets
+  cudaStream_t stream = nullptr;
+  cudaEvent_t ready[kBuffers] = {};
+  int layer[kBuffers] = {-1, -1, -1};
+  int next = 0;  // the buffer the next new layer takes
+
+  void init(const NeuronPacket* ram_cpu_neurons) {
+    host = ram_cpu_neurons;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    for (int b = 0; b < kBuffers; ++b) {
+      CUDA_CHECK(cudaMalloc(&buf[b], kBytes));
+      CUDA_CHECK(cudaEventCreateWithFlags(&ready[b], cudaEventDisableTiming));
+    }
+  }
+  // Starts the copy of layer l unless a buffer has it; returns that buffer.
+  int ensure(int l) {
+    for (int b = 0; b < kBuffers; ++b)
+      if (layer[b] == l) return b;
+    const int b = next;
+    next = (next + 1) % kBuffers;
+    const NeuronPacket* src = host + (size_t)l * D_FFN_CPU_SLICE + (D_FFN_CPU_SLICE - D_FFN_STREAM_SLICE);
+    CUDA_CHECK(cudaMemcpyAsync(buf[b], src, kBytes, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaEventRecord(ready[b], stream));
+    layer[b] = l;
+    return b;
+  }
+};
+
 }  // namespace
 
 struct Engine::Impl {
@@ -256,6 +292,9 @@ struct Engine::Impl {
   cudaStream_t stream_copy = nullptr;  // CPU partials to the GPU, one core at a time
   cudaEvent_t ev_partials_on_gpu = nullptr;
   cudaEvent_t ev_x_on_host = nullptr, ev_gate_on_host = nullptr;
+  // Decode's streamed cold neurons, staged in VRAM by a copy engine two layers ahead, so the
+  // stream kernel does not hold SMs while it waits on PCIe.
+  StreamStage stage;
   int global_step = 0;
 
   std::vector<float> h_x_stage = std::vector<float>(D_MODEL);
@@ -479,6 +518,7 @@ void Engine::Impl::allocate_state() {
   CUDA_CHECK(cudaEventCreateWithFlags(&ev_partials_on_gpu, cudaEventDisableTiming));
   CUDA_CHECK(cudaEventCreateWithFlags(&ev_x_on_host, cudaEventDisableTiming));
   CUDA_CHECK(cudaEventCreateWithFlags(&ev_gate_on_host, cudaEventDisableTiming));
+  stage.init(ram_cpu_neurons);
 }
 
 void Engine::Impl::run_cpu_attention(const CpuAttnJob& job) {
@@ -649,7 +689,9 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
     CUDA_CHECK(cudaEventRecord(ev_x_on_host, stream_main));
     // The streamed cold neurons need only x: they start first and run beside everything below.
     CUDA_CHECK(cudaStreamWaitEvent(stream_cold, ev_x_on_host));
-    launch_cold_stream_ffn(stream_cold, ram_cpu_neurons + (size_t)l * D_FFN_CPU_SLICE, w_ffn->w_gate_cpu, spec.x_q8, d_stream_partials);
+    const int staged = stage.ensure(l);
+    CUDA_CHECK(cudaStreamWaitEvent(stream_cold, stage.ready[staged]));
+    launch_cold_stream_ffn(stream_cold, stage.buf[staged], w_ffn->w_gate_cpu, spec.x_q8, d_stream_partials);
     CUDA_CHECK(cudaEventRecord(ev_stream_done, stream_cold));
 
     // The CPU starts its up pass as soon as x is on the host; the gate follows while it runs.
@@ -688,6 +730,9 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
     CUDA_CHECK(cudaStreamWaitEvent(stream_main, ev_stream_done));
     cuda_add_cold_partials_batch_kernel<<<D_MODEL / 256, 256, 0, stream_main>>>(spec.x, d_cpu_partials_spec, d_stream_partials);
     CUDA_CHECK(cudaStreamSynchronize(stream_main));
+    // The sync above waited for this layer's stream kernel, so its buffer is free for layer l + 2.
+    stage.ensure((l + 1) % N_LAYERS);
+    stage.ensure((l + 2) % N_LAYERS);
 
     stats.layer_dispatches++;
   }

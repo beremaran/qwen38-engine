@@ -72,12 +72,12 @@ void launch_ffn_gpu_hot_batch_kernel(cudaStream_t stream, const block_q4_K* w_ga
 }
 
 // --- Streamed cold neurons: the last D_FFN_STREAM_SLICE of the cold slice, computed on the GPU
-// from their packets in pinned host RAM (read over PCIe while the CPU cores read the rest).
+// from their packets, which a copy engine brings over PCIe while the CPU cores read the rest.
 
 constexpr int kFirstStreamNeuron = kCpuNeurons;  // index in the cold slice
 
-// Over PCIe, few large reads beat many small ones: each kernel first copies whole blocks into
-// shared memory with 16-byte loads, then computes from there.
+// Each kernel first copies whole blocks into shared memory with 16-byte loads, then computes from
+// there (from host RAM over PCIe, few large reads beat many small ones).
 template <int N16>
 __device__ __forceinline__ void copy16(uint4* dst, const uint4* src, int lane, int lanes) {
   for (int i = lane; i < N16; i += lanes) dst[i] = src[i];
@@ -143,10 +143,10 @@ static __global__ void __launch_bounds__(256)
   }
 }
 
-void launch_cold_stream_ffn(cudaStream_t stream, const NeuronPacket* layer_packets, const block_q4_K* w_gate_cpu, SlotPtrs<block_q8_K> x_q8,
-                            float* d_partials) {
+void launch_cold_stream_ffn(cudaStream_t stream, const NeuronPacket* stream_packets, const block_q4_K* w_gate_cpu,
+                            SlotPtrs<block_q8_K> x_q8, float* d_partials) {
   cuda_cold_stream_ffn_kernel<<<kColdStreamGroups, 256, 0, stream>>>(
-      layer_packets + kFirstStreamNeuron, w_gate_cpu + (size_t)kFirstStreamNeuron * BLOCKS_PER_COL, x_q8, d_partials);
+      stream_packets, w_gate_cpu + (size_t)kFirstStreamNeuron * BLOCKS_PER_COL, x_q8, d_partials);
 }
 
 }  // namespace qwen38

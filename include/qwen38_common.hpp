@@ -20,9 +20,10 @@ constexpr int D_FFN_GPU_SLICE = 12800;
 
 // Hot neurons live in VRAM and run on the GPU. Cold neurons (the "CPU slice") live in host RAM
 // as NeuronPackets. In decode, 8 CPU cores compute the first 8 * NEURONS_PER_CORE of them from
-// DDR5, and the GPU computes the last D_FFN_STREAM_SLICE, reading their packets from the same
-// pinned RAM over PCIe. The GPU's DMA reads do not pass the CPU's Infinity Fabric link (about
-// 53 GB/s), so together they read the slice faster than the cores alone.
+// DDR5, and the GPU computes the last D_FFN_STREAM_SLICE, after a copy engine brings their packets
+// from the same pinned RAM over PCIe into VRAM, two layers ahead. The GPU's DMA reads do not pass
+// the CPU's Infinity Fabric link (about 53 GB/s), so together they read the slice faster than the
+// cores alone, and the copy runs during the whole layer, not only beside the FFN.
 constexpr int D_FFN_CPU_SLICE = D_FFN - D_FFN_GPU_SLICE;
 constexpr int D_FFN_STREAM_SLICE = 2048;
 constexpr int NEURONS_PER_CORE = (D_FFN_CPU_SLICE - D_FFN_STREAM_SLICE) / 8;

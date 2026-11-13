@@ -101,16 +101,18 @@ static __global__ void cuda_rmsnorm_and_quant_q8K_batch_kernel(SlotPtrs<float> x
 }
 
 // One warp dots R Q4_K rows against NT Q8_K vectors, reading each weight once.
-// Lane l owns 4 bytes of every block: sub-block pair c = l / 8, offset 4 * (l % 8),
-// so qs and the activations load as 32-bit words and multiply with dp4a. Each
-// activation word is loaded once for all R rows: with NT tokens, re-reading the activations
-// per row limits the batch kernels to about half of the VRAM bandwidth. A row's result does
+// The warp takes 4 blocks at a time: lane l works on block b0 + l / 8, sub-block pair
+// c = (l % 8) / 2 and qs half h = l % 2, so it reads the block header (d, dmin, scales) and
+// its 16 qs bytes as two 16-byte loads; with 4-byte loads the kernels reach only about 60% of
+// the VRAM bandwidth. Each activation word is loaded once for all R rows: with NT tokens,
+// re-reading the activations per row limits the batch kernels to about half of the VRAM
+// bandwidth. The rows may be in global or shared memory (16-byte aligned). A row's result does
 // not depend on R. out[r][t] is the full dot product on every lane.
 template <int N_BLOCKS, int NT, int R, typename Q8Ptr>
 __device__ __forceinline__ void cuda_warp_dot_qw_rows(const block_q4_K* const (&w_rows)[R], const Q8Ptr (&x)[NT], int lane_id,
                                                       float (&out)[R][NT]) {
-  const int c = lane_id >> 3;
-  const int o = (lane_id & 7) * 4;
+  static_assert(sizeof(block_q4_K) == 9 * sizeof(uint4), "a block is a 16-byte header and 8 x 16 qs bytes");
+  const int sub = lane_id & 7, c = sub >> 1, h = sub & 1, bl = lane_id >> 3;
   const int is = 2 * c;
   float acc[R][NT];
 #pragma unroll
@@ -119,40 +121,63 @@ __device__ __forceinline__ void cuda_warp_dot_qw_rows(const block_q4_K* const (&
     for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
 
 #pragma unroll
-  for (int b = 0; b < N_BLOCKS; ++b) {
-    int x_lo[NT], x_hi[NT], xsum_lo[NT], xsum_hi[NT];
+  for (int b0 = 0; b0 < N_BLOCKS; b0 += 4) {
+    const int b = b0 + bl;
+    if (N_BLOCKS % 4 != 0 && b >= N_BLOCKS) break;
+    uint4 hdr[R], q[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const uint4* p = reinterpret_cast<const uint4*>(w_rows[r] + b);
+      hdr[r] = p[0];
+      q[r] = p[1 + 2 * c + h];
+    }
+    // Activations: 16 low-nibble and 16 high-nibble partners of this lane's qs bytes.
+    int x_lo[NT][4], x_hi[NT][4], xsum_lo[NT], xsum_hi[NT];
     float xd[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
       const block_q8_K& xb = x[t][b];
-      x_lo[t] = *reinterpret_cast<const int*>(xb.qs + 64 * c + o);
-      x_hi[t] = *reinterpret_cast<const int*>(xb.qs + 64 * c + 32 + o);
-      xsum_lo[t] = __dp4a(0x01010101, x_lo[t], 0);
-      xsum_hi[t] = __dp4a(0x01010101, x_hi[t], 0);
+      const int* lo = reinterpret_cast<const int*>(xb.qs + 64 * c + 16 * h);
+      const int* hi = reinterpret_cast<const int*>(xb.qs + 64 * c + 32 + 16 * h);
+      int s_lo = 0, s_hi = 0;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        x_lo[t][i] = lo[i];
+        x_hi[t][i] = hi[i];
+        s_lo = __dp4a(0x01010101, x_lo[t][i], s_lo);
+        s_hi = __dp4a(0x01010101, x_hi[t][i], s_hi);
+      }
+      xsum_lo[t] = s_lo;
+      xsum_hi[t] = s_hi;
       xd[t] = xb.d;
     }
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-      const block_q4_K& w = w_rows[r][b];
-      const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&w.d));
+      const uint32_t hw[4] = {hdr[r].x, hdr[r].y, hdr[r].z, hdr[r].w};
+      const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&hw[0]));
+      const uint8_t* scales = reinterpret_cast<const uint8_t*>(&hw[1]);
       int sc1, m1, sc2, m2;
       if (c < 2) {
-        sc1 = w.scales[is] & 63;
-        m1 = w.scales[is + 4] & 63;
-        sc2 = w.scales[is + 1] & 63;
-        m2 = w.scales[is + 5] & 63;
+        sc1 = scales[is] & 63;
+        m1 = scales[is + 4] & 63;
+        sc2 = scales[is + 1] & 63;
+        m2 = scales[is + 5] & 63;
       } else {
-        sc1 = (w.scales[is + 4] & 0xF) | ((w.scales[is - 4] >> 6) << 4);
-        m1 = (w.scales[is + 4] >> 4) | ((w.scales[is - 0] >> 6) << 4);
-        sc2 = (w.scales[is + 5] & 0xF) | ((w.scales[is - 3] >> 6) << 4);
-        m2 = (w.scales[is + 5] >> 4) | ((w.scales[is + 1] >> 6) << 4);
+        sc1 = (scales[is + 4] & 0xF) | ((scales[is - 4] >> 6) << 4);
+        m1 = (scales[is + 4] >> 4) | ((scales[is - 0] >> 6) << 4);
+        sc2 = (scales[is + 5] & 0xF) | ((scales[is - 3] >> 6) << 4);
+        m2 = (scales[is + 5] >> 4) | ((scales[is + 1] >> 6) << 4);
       }
-      const uint32_t qs = *reinterpret_cast<const uint32_t*>(w.qs + 32 * c + o);
-      const int q_lo = int(qs & 0x0F0F0F0Fu);
-      const int q_hi = int((qs >> 4) & 0x0F0F0F0Fu);
+      const uint32_t qw[4] = {q[r].x, q[r].y, q[r].z, q[r].w};
 #pragma unroll
       for (int t = 0; t < NT; ++t) {
-        const int dot = sc1 * __dp4a(q_lo, x_lo[t], 0) + sc2 * __dp4a(q_hi, x_hi[t], 0);
+        int dot_lo = 0, dot_hi = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          dot_lo = __dp4a(int(qw[i] & 0x0F0F0F0Fu), x_lo[t][i], dot_lo);
+          dot_hi = __dp4a(int((qw[i] >> 4) & 0x0F0F0F0Fu), x_hi[t][i], dot_hi);
+        }
+        const int dot = sc1 * dot_lo + sc2 * dot_hi;
         const int mins = m1 * xsum_lo[t] + m2 * xsum_hi[t];
         acc[r][t] += xd[t] * (dm.x * float(dot) - dm.y * float(mins));
       }
@@ -245,7 +270,7 @@ static __global__ void cuda_quantize_vec_to_q8K_batch_kernel(SlotPtrs<float> vec
 
 // x[t] += sum over the 8 CPU workers of their partial FFN output for slot t.
 // Neurons per partial sum of the streamed cold FFN.
-constexpr int kColdStreamGroup = 64;
+constexpr int kColdStreamGroup = 16;
 constexpr int kColdStreamGroups = D_FFN_STREAM_SLICE / kColdStreamGroup;
 static_assert(D_FFN_STREAM_SLICE % kColdStreamGroup == 0, "whole groups");
 
@@ -291,11 +316,12 @@ struct DeltaNetState {
 // SiLU(gate) of the cold neurons the CPU cores compute, into d_gate_vals[t * D_FFN_CPU_SLICE + j].
 void launch_ffn_gate_batch_kernel(cudaStream_t stream, const block_q4_K* w_gate_cpu, SlotPtrs<block_q8_K> x_q8, float* d_gate_vals);
 
-// The streamed cold neurons of one layer (see D_FFN_STREAM_SLICE). layer_packets: the layer's cold
-// packets in pinned, device-mapped host RAM; w_gate_cpu: the layer's cold gate rows (VRAM).
+// The streamed cold neurons of one layer (see D_FFN_STREAM_SLICE). stream_packets: the layer's last
+// D_FFN_STREAM_SLICE cold packets (decode stages them in VRAM; device-mapped host RAM also works);
+// w_gate_cpu: the layer's cold gate rows (VRAM).
 // d_partials: [kColdStreamGroups][N_SPEC_DRAFT][D_MODEL], summed by cuda_add_cold_partials_batch_kernel.
-void launch_cold_stream_ffn(cudaStream_t stream, const NeuronPacket* layer_packets, const block_q4_K* w_gate_cpu, SlotPtrs<block_q8_K> x_q8,
-                            float* d_partials);
+void launch_cold_stream_ffn(cudaStream_t stream, const NeuronPacket* stream_packets, const block_q4_K* w_gate_cpu,
+                            SlotPtrs<block_q8_K> x_q8, float* d_partials);
 
 void launch_ffn_gpu_hot_batch_kernel(cudaStream_t stream, const block_q4_K* w_gate_gpu, const block_q4_K* w_up_gpu,
                                      SlotPtrs<block_q8_K> x_q8, SlotPtrs<float> mid);

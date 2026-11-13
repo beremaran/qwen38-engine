@@ -28,6 +28,8 @@ using namespace qwen38;
 
 namespace {
 
+constexpr int kCpuPart = D_FFN_CPU_SLICE - D_FFN_STREAM_SLICE;  // packets before the streamed ones
+
 constexpr int NT = N_SPEC_DRAFT;
 
 void random_block(std::mt19937& rng, block_q4_K& b) {
@@ -53,7 +55,7 @@ void make_x(std::mt19937& rng, block_q8_K* x, int kind) {
 int run(const NeuronPacket* d_layer, const SlotPtrs<block_q8_K>& d_x, const block_q4_K* d_gate, float* d_part, float* d_zero_cpu,
         const SlotPtrs<float>& d_y, std::vector<float> (&got)[NT]) {
   for (int t = 0; t < NT; ++t) CUDA_OK(cudaMemset(d_y.p[t], 0, D_MODEL * sizeof(float)));
-  launch_cold_stream_ffn(0, d_layer, d_gate, d_x, d_part);
+  launch_cold_stream_ffn(0, d_layer + kCpuPart, d_gate, d_x, d_part);
   cuda_add_cold_partials_batch_kernel<<<D_MODEL / 256, 256>>>(d_y, d_zero_cpu, d_part);
   CUDA_OK(cudaDeviceSynchronize());
   for (int t = 0; t < NT; ++t) {
@@ -158,7 +160,7 @@ int main() {
   cudaEventCreate(&e1);
   cudaEventRecord(e0);
   constexpr int kReps = 50;
-  for (int r = 0; r < kReps; ++r) launch_cold_stream_ffn(0, layer, d_gate, d_x, d_part);
+  for (int r = 0; r < kReps; ++r) launch_cold_stream_ffn(0, layer + kCpuPart, d_gate, d_x, d_part);
   cudaEventRecord(e1);
   CUDA_OK(cudaEventSynchronize(e1));
   float ms;
