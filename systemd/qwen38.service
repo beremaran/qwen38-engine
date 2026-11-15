@@ -20,7 +20,6 @@ ExecStart=%h/projects/qwen38-engine/bin/qwen38_server \
   --reasoning xhigh \
   --max-context 262144 \
   --kv-window 64000 \
-  --kv-sparse-budget 0 \
   --prefill-batch 2048 \
   --use-disk-kv-checkpoints \
   --disk-kv-checkpoint-size 32G \

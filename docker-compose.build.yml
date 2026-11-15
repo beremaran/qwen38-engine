@@ -1,0 +1,7 @@
+services:
+  qwen38:
+    build:
+      context: .
+      additional_contexts:
+        hf_repo: ${QWEN38_ENGINE_HF_REPO_PATH}
+      dockerfile: Dockerfile

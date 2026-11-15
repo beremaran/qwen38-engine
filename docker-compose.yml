@@ -1,0 +1,58 @@
+# qwen38-engine — serve Qwen3.8-27B over an OpenAI-compatible HTTP API.
+#
+# Prereqs (run on the host, outside the image):
+#   make model     # downloads BF16 weights to ./model (resumable; HF_TOKEN for gated repos)
+#   make repack    # quantizes to Q4_K into ./repacked  (needs a GPU)
+# See docs/docker.md for details.
+#
+# Serve:
+#   docker compose up -d --build
+#   curl -fs http://127.0.0.1:8338/health
+#
+# Optional — quantize weights inside a container instead of on the host:
+#   docker compose --profile repack up repack
+#
+# NOTE: the server binds 0.0.0.0:8338 with NO auth. Map to 127.0.0.1 for
+# local-only access:  ports: ["127.0.0.1:8338:8338"].
+
+volumes:
+  qwen38-kv:
+
+networks:
+  qwen38-engine:
+
+services:
+  qwen38:
+    image: ${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_TAG}
+    restart: unless-stopped
+
+    # GPU via the NVIDIA Container Toolkit.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+    volumes:
+      # ~21 GB quantized weights (run `make model` + `make repack` on the host first).
+      - ${QWEN38_ENGINE_REPACKED_WEIGHTS_PATH}:/opt/qwen38/repacked:ro
+      # Persist disk KV checkpoints across restarts (optional but recommended).
+      - qwen38-kv:/var/cache/qwen38
+
+    environment:
+      XDG_CACHE_HOME: /var/cache/qwen38
+
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://127.0.0.1:8338/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 6
+      start_period: 180s
+
+    # Override the image's default flags by uncommenting (flags append after the
+    # image CMD). E.g. free VRAM with a smaller KV window:
+    # command:
+    #   - "--kv-window"
+    #   - "32768"

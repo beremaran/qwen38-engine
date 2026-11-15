@@ -4,7 +4,7 @@ JOBS ?= $(shell nproc)
 PORT ?= 8338
 BUILD_DIR = build
 BIN_DIR = bin
-CMAKE_CONFIGURE = cmake -S . -B $(BUILD_DIR) $(if $(LLAMA_CPP_DIR),-DLLAMA_CPP_DIR=$(LLAMA_CPP_DIR))
+CMAKE_CONFIGURE = cmake -S . -B $(BUILD_DIR) $(if $(LLAMA_CPP_DIR),-DLLAMA_CPP_DIR=$(LLAMA_CPP_DIR)) -Dcuda_static_rt=ON
 
 .PHONY: all server test run clean format format-check lint model repack install-service uninstall
 

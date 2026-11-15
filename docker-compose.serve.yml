@@ -1,0 +1,4 @@
+services:
+  qwen38:
+    ports:
+      - "${QWEN38_ENGINE_HOST}:${QWEN38_ENGINE_PORT}:8338"

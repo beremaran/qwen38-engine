@@ -1,0 +1,19 @@
+.claude/
+.codex/
+.agents/
+systemd/
+
+# Build output (rebuilt inside the image).
+build/
+bin/
+
+# Eval data is large and git-ignored; not needed to build or run.
+eval-data/
+
+# VCS metadata, Python envs and caches.
+.git/
+.venv/
+.ruff_cache/
+__pycache__/
+*.pyc
+.env
