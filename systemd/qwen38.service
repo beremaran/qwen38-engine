@@ -1,29 +1,35 @@
 # qwen38-engine server as a systemd user service.
 #
-# Install:  make install-service
+# Install:  make install-service   (renders @REPO_DIR@ -> current repo path)
 # Use:      qwen38-start  qwen38-stop  qwen38-status  qwen38-logs
 # Remove:   make uninstall
 #
 # Starts on demand only. To also start at login: systemctl --user enable qwen38
 
 [Unit]
-Description=Qwen 3.8-27B inference server (qwen38-engine)
+Description=Qwen3.8-27B inference server (qwen38-engine)
+After=network-online.target
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
 Type=simple
-WorkingDirectory=%h/projects/qwen38-engine
-ExecStart=%h/projects/qwen38-engine/bin/qwen38_server \
+WorkingDirectory=@REPO_DIR@
+EnvironmentFile=-%h/.config/qwen38/server.env
+LimitMEMLOCK=infinity
+TimeoutStopSec=30
+SyslogIdentifier=qwen38
+ExecStart=@REPO_DIR@/bin/qwen38_server \
   --host 0.0.0.0 \
   --port 8338 \
   --reasoning xhigh \
   --max-context 262144 \
-  --kv-window 64000 \
+  --kv-window 0 \
+  --kv-sparse-budget 0 \
   --prefill-batch 2048 \
   --use-disk-kv-checkpoints \
   --disk-kv-checkpoint-size 32G \
-  --ram-kv-checkpoint-size 32G
+  --ram-kv-checkpoint-size 8G
 Restart=on-failure
 RestartSec=10
 

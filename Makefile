@@ -4,7 +4,7 @@ JOBS ?= $(shell nproc)
 PORT ?= 8338
 BUILD_DIR = build
 BIN_DIR = bin
-CMAKE_CONFIGURE = cmake -S . -B $(BUILD_DIR) $(if $(LLAMA_CPP_DIR),-DLLAMA_CPP_DIR=$(LLAMA_CPP_DIR)) -Dcuda_static_rt=ON
+CMAKE_CONFIGURE = cmake -S . -B $(BUILD_DIR) $(if $(QUANT),-DQUANT=$(QUANT)) $(if $(LLAMA_CPP_DIR),-DLLAMA_CPP_DIR=$(LLAMA_CPP_DIR)) -Dcuda_static_rt=ON
 
 .PHONY: all server test run clean format format-check lint model repack install-service uninstall
 
@@ -22,22 +22,27 @@ test: all
 run: server
 	./$(BIN_DIR)/qwen38_server --port $(PORT) $(ARGS)
 
-# --- systemd user service: unit link + helpers in ~/.local/bin (see systemd/) ---
+# --- systemd user service: rendered unit + helpers in ~/.local/bin (see systemd/) ---
 USER_BIN_DIR = $(HOME)/.local/bin
+USER_UNIT_DIR = $(HOME)/.config/systemd/user
 HELPER_SCRIPTS = qwen38-start qwen38-stop qwen38-status qwen38-logs
 
 install-service:
+	mkdir -p $(USER_BIN_DIR) $(USER_UNIT_DIR)
 	install -m755 $(addprefix systemd/,$(HELPER_SCRIPTS)) $(USER_BIN_DIR)/
-	systemctl --user link --force $(CURDIR)/systemd/qwen38.service
+	rm -f $(USER_UNIT_DIR)/qwen38.service
+	sed 's|@REPO_DIR@|$(CURDIR)|g' systemd/qwen38.service > $(USER_UNIT_DIR)/qwen38.service
+	chmod 644 $(USER_UNIT_DIR)/qwen38.service
+	systemctl --user daemon-reload
 
 uninstall:
 	systemctl --user disable qwen38.service 2>/dev/null || true
 	systemctl --user stop qwen38 2>/dev/null || true
-	systemctl --user unlink qwen38.service 2>/dev/null || true
+	rm -f $(USER_UNIT_DIR)/qwen38.service
 	rm -f $(addprefix $(USER_BIN_DIR)/,$(HELPER_SCRIPTS))
 	systemctl --user daemon-reload
 
-# --- weights: HF download -> repack (the repackers quantize BF16 to Q4_K inline) ---
+# --- weights: HF download -> repack (quantizes BF16 to Q5_K by default, or QUANT=Q4_K) ---
 HF_REPO ?= Qwen/Qwen3.8-27B
 MODEL_DIR = model
 REPACKED_DIR = repacked

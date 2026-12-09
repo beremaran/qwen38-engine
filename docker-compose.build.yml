@@ -5,3 +5,5 @@ services:
       additional_contexts:
         hf_repo: ${QWEN38_ENGINE_HF_REPO_PATH}
       dockerfile: Dockerfile
+      args:
+        QUANT: ${QWEN38_QUANT:-Q5_K}

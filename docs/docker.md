@@ -21,6 +21,7 @@ Key variables in `.env`:
 ```env
 DOCKER_IMAGE_NAME=git.kwilabs.net/beremaran/qwen38-engine
 DOCKER_IMAGE_TAG=latest
+QWEN38_QUANT=Q5_K
 QWEN38_ENGINE_HOST=127.0.0.1
 QWEN38_ENGINE_PORT=8338
 QWEN38_ENGINE_HF_REPO_PATH=./model
@@ -46,4 +47,4 @@ curl -fs http://127.0.0.1:8338/health
 
 ## Overriding server flags
 
-To override default `CMD` flags (for example, to use auto-sized `--kv-window 0` or tune `--max-sessions`), uncomment and edit `command:` in `docker-compose.yml`.
+Setting `command:` in `docker-compose.yml` **replaces** the image's default `CMD` (it does not append), so include `--host`, `--model-dir`, and `--repacked` if you override it.

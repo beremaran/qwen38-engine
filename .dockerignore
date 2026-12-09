@@ -2,10 +2,21 @@
 .codex/
 .agents/
 systemd/
+docs/
 
 # Build output (rebuilt inside the image).
 build/
+build_*/
 bin/
+bin_*/
+
+# Heavy model weights & calibration files (mounted at runtime, never in build context).
+model/
+repacked/
+repacked_*/
+*.safetensors
+*.gguf
+imatrix*.bin
 
 # Eval data is large and git-ignored; not needed to build or run.
 eval-data/

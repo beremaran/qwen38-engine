@@ -2,31 +2,30 @@
 #
 # Prereqs (run on the host, outside the image):
 #   make model     # downloads BF16 weights to ./model (resumable; HF_TOKEN for gated repos)
-#   make repack    # quantizes to Q4_K into ./repacked  (needs a GPU)
+#   make repack    # quantizes to Q5_K into ./repacked (see README.md for imatrix + Q8_32 lm_head)
 # See docs/docker.md for details.
 #
-# Serve:
-#   docker compose up -d --build
+# Build & serve:
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml build
+#   docker compose -f docker-compose.yml -f docker-compose.serve.yml up -d
 #   curl -fs http://127.0.0.1:8338/health
 #
-# Optional — quantize weights inside a container instead of on the host:
-#   docker compose --profile repack up repack
-#
-# NOTE: the server binds 0.0.0.0:8338 with NO auth. Map to 127.0.0.1 for
-# local-only access:  ports: ["127.0.0.1:8338:8338"].
+# NOTE: the server binds 0.0.0.0:8338 inside the container with NO auth.
+# Keep QWEN38_ENGINE_HOST=127.0.0.1 in .env for local-only access.
 
 volumes:
   qwen38-kv:
-
-networks:
-  qwen38-engine:
 
 services:
   qwen38:
     image: ${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_TAG}
     restart: unless-stopped
+    stop_grace_period: 30s
+    ipc: host
+    ulimits:
+      memlock: -1
 
-    # GPU via the NVIDIA Container Toolkit.
+    # GPU access via the NVIDIA Container Toolkit.
     deploy:
       resources:
         reservations:
@@ -36,9 +35,9 @@ services:
               capabilities: [gpu]
 
     volumes:
-      # ~21 GB quantized weights (run `make model` + `make repack` on the host first).
+      # ~20-24 GB quantized weights (run `make model` + `make repack` on the host first).
       - ${QWEN38_ENGINE_REPACKED_WEIGHTS_PATH}:/opt/qwen38/repacked:ro
-      # Persist disk KV checkpoints across restarts (optional but recommended).
+      # Persist disk KV checkpoints across restarts.
       - qwen38-kv:/var/cache/qwen38
 
     environment:
@@ -51,8 +50,16 @@ services:
       retries: 6
       start_period: 180s
 
-    # Override the image's default flags by uncommenting (flags append after the
-    # image CMD). E.g. free VRAM with a smaller KV window:
+    # NOTE: setting `command:` REPLACES the image's default CMD (it does not append).
+    # Include --host, --model-dir, and --repacked when overriding:
     # command:
+    #   - "--host"
+    #   - "0.0.0.0"
+    #   - "--port"
+    #   - "8338"
     #   - "--kv-window"
-    #   - "32768"
+    #   - "0"
+    #   - "--model-dir"
+    #   - "/opt/qwen38/model"
+    #   - "--repacked"
+    #   - "/opt/qwen38/repacked"
