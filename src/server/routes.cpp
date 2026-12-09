@@ -6,6 +6,7 @@
 #include <memory>
 #include <random>
 
+#include "include/qwen38_common.hpp"
 #include "src/server/chat_completions.hpp"
 #include "src/server/responses.hpp"
 
@@ -94,14 +95,83 @@ void register_routes(httplib::Server& server, Generator& generator, const Server
   server.Get("/health",
              [](const httplib::Request&, httplib::Response& res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
 
-  server.Get("/v1/models", [&config](const httplib::Request&, httplib::Response& res) {
-    const Json model = {{"id", config.model_name},
-                        {"object", "model"},
-                        {"created", 0},
-                        {"owned_by", "local"},
-                        {"max_model_len", config.context_tokens},
-                        {"context_length", config.context_tokens}};
-    res.set_content(dump_json({{"object", "list"}, {"data", Json::array({model})}}), "application/json");
+  auto build_model_json = [&config]() -> Json {
+    auto reasoning_str = [](chat::Reasoning r) -> const char* {
+      switch (r) {
+        case chat::Reasoning::Off:
+          return "off";
+        case chat::Reasoning::Low:
+          return "low";
+        case chat::Reasoning::Medium:
+          return "medium";
+        case chat::Reasoning::XHigh:
+          return "xhigh";
+      }
+      return "xhigh";
+    };
+    return Json{
+        {"id", config.model_name},
+        {"object", "model"},
+        {"created", config.created},
+        {"owned_by", "local"},
+        {"root", config.model_name},
+        {"max_model_len", config.context_tokens},
+        {"context_length", config.context_tokens},
+        {"context_window", config.context_tokens},
+        {"max_completion_tokens", config.context_tokens},
+        {"capabilities",
+         {{"chat", true},
+          {"responses", true},
+          {"streaming", true},
+          {"tools", true},
+          {"tool_choice", Json::array({"auto", "none"})},
+          {"reasoning", true},
+          {"reasoning_effort", Json::array({"none", "minimal", "low", "medium", "high", "xhigh"})},
+          {"default_reasoning", reasoning_str(config.default_reasoning)},
+          {"vision", false},
+          {"input_modalities", Json::array({"text"})},
+          {"output_modalities", Json::array({"text"})}}},
+        {"architecture",
+         {{"modality", "text->text"},
+          {"input_modalities", Json::array({"text"})},
+          {"output_modalities", Json::array({"text"})},
+          {"n_layers", N_LAYERS},
+          {"deltanet_layers", DELTANET_LAYERS},
+          {"full_attention_layers", FULL_ATTN_LAYERS},
+          {"hidden_size", D_MODEL},
+          {"ffn_size", D_FFN},
+          {"vocab_size", config.vocab_size},
+          {"weight_quant", "Q4_K"},
+          {"kv_quant", "int8"}}},
+        {"meta",
+         {{"n_ctx_train", KV_MAX_POS},
+          {"n_ctx", config.max_context},
+          {"max_prompt_tokens", config.context_tokens},
+          {"max_concurrent_sessions", config.max_concurrent_sessions},
+          {"kv_window", config.kv_window},
+          {"kv_sparse_budget", config.kv_sparse_budget},
+          {"prefill_batch", config.prefill_batch},
+          {"gpus", config.gpus},
+          {"mtp", config.mtp},
+          {"disk_checkpoints", config.disk_checkpoints}}},
+        {"supported_parameters",
+         Json::array({"temperature", "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens",
+                      "max_completion_tokens", "stop", "seed", "stream", "stream_options", "tools", "tool_choice", "reasoning_effort",
+                      "reasoning", "enable_thinking", "preserve_thinking"})},
+    };
+  };
+
+  server.Get("/v1/models", [build_model_json](const httplib::Request&, httplib::Response& res) {
+    res.set_content(dump_json({{"object", "list"}, {"data", Json::array({build_model_json()})}}), "application/json");
+  });
+
+  server.Get("/v1/models/:id", [&config, build_model_json](const httplib::Request& req, httplib::Response& res) {
+    const auto it = req.path_params.find("id");
+    if (it == req.path_params.end() || it->second != config.model_name) {
+      send_error(res, ApiError(404, "model_not_found", "model not found: " + (it == req.path_params.end() ? "" : it->second), "model"));
+      return;
+    }
+    res.set_content(dump_json(build_model_json()), "application/json");
   });
 
   server.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {

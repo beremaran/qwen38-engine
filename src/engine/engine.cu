@@ -2250,5 +2250,18 @@ std::vector<TokenScore> Engine::score(const std::vector<int>& continuation, cons
 const EngineStats& Engine::stats() const {
   return impl_->stats;
 }
+EngineRuntimeInfo Engine::runtime_info() const {
+  EngineRuntimeInfo info;
+  info.gpus = impl_->num_gpus;
+  info.max_sessions = impl_->max_sessions;
+  info.max_context = impl_->kv->max_pos();
+  info.kv_window = impl_->kv->window();
+  info.kv_sparse_budget = impl_->kv->sparse_budget();
+  info.prefill_batch = impl_->prefiller->max_batch();
+  info.vocab_size = impl_->options.vocab_limit;
+  info.mtp = impl_->options.mtp;
+  info.disk_checkpoints = (impl_->disk != nullptr);
+  return info;
+}
 
 }  // namespace qwen38

@@ -153,6 +153,14 @@ int main() {
     const auto m = httplib::Client("127.0.0.1", f.port).Get("/v1/models");
     CHECK(m && parse(m->body)["data"][0]["id"] == "qwen3.8-27b");
     CHECK(m && parse(m->body)["data"][0]["max_model_len"] == f.backend.max_prompt_limit);
+    CHECK(m && parse(m->body)["data"][0]["context_window"] == f.backend.max_prompt_limit);
+    CHECK(m && parse(m->body)["data"][0]["capabilities"]["tools"] == true);
+    CHECK(m && parse(m->body)["data"][0]["capabilities"]["reasoning"] == true);
+    CHECK(m && parse(m->body)["data"][0]["capabilities"]["vision"] == false);
+    const auto m1 = httplib::Client("127.0.0.1", f.port).Get("/v1/models/qwen3.8-27b");
+    CHECK(m1 && m1->status == 200 && parse(m1->body)["id"] == "qwen3.8-27b");
+    const auto m404 = httplib::Client("127.0.0.1", f.port).Get("/v1/models/nonexistent");
+    CHECK(m404 && m404->status == 404 && parse(m404->body)["error"]["code"] == "model_not_found");
   }
 
   // Chat completion, thinking on: reasoning split from content, model-card sampling.

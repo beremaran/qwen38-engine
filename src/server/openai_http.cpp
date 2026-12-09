@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -271,7 +272,18 @@ int main(int argc, char** argv) {
       engine_options.disk_checkpoints = disk;
     }
     const auto engine = Engine::load(repacked, engine_options);
+    const EngineRuntimeInfo rt = engine->runtime_info();
     config.context_tokens = engine->max_prompt_tokens();
+    config.max_context = rt.max_context;
+    config.max_concurrent_sessions = rt.max_sessions;
+    config.kv_window = rt.kv_window;
+    config.kv_sparse_budget = rt.kv_sparse_budget;
+    config.prefill_batch = rt.prefill_batch;
+    config.vocab_size = rt.vocab_size;
+    config.gpus = rt.gpus;
+    config.mtp = rt.mtp;
+    config.disk_checkpoints = rt.disk_checkpoints;
+    config.created = static_cast<int64_t>(std::time(nullptr));
     server::ServerLog log;
     server::Generator generator(*engine, *tokenizer, log);
 

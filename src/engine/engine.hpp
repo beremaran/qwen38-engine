@@ -17,6 +17,18 @@ struct EngineStats {
   long long layer_dispatches = 0;
 };
 
+struct EngineRuntimeInfo {
+  int gpus = 1;
+  int max_sessions = 1;
+  int max_context = 262144;
+  int kv_window = 0;
+  int kv_sparse_budget = 0;
+  int prefill_batch = 0;
+  int vocab_size = 248077;
+  bool mtp = true;
+  bool disk_checkpoints = false;
+};
+
 // Prefix checkpoints on disk (see DiskCheckpoints). Each costs ~157 MB of recurrent state
 // plus 37 KB of KV per position, shared between checkpoints with a common prefix.
 struct DiskCheckpointOptions {
@@ -91,6 +103,7 @@ class Engine final : public InferenceBackend {
   std::vector<TokenScore> score(const std::vector<int>& continuation, const std::vector<std::vector<int>>& probes = {});
 
   const EngineStats& stats() const;
+  EngineRuntimeInfo runtime_info() const;
 
  private:
   struct Impl;
