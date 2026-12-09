@@ -25,8 +25,8 @@ namespace {
 
 // One layer's cold weights as prefill streams them: the up rows (out of the neuron packets) and the
 // down_proj quantized along the cold neurons.
-constexpr size_t kColdUpBytes = (size_t)D_FFN_CPU_SLICE * BLOCKS_PER_COL * sizeof(block_q4_K);
-constexpr size_t kColdDownBytes = (size_t)D_MODEL * BLOCKS_CPU_SLICE * sizeof(block_q4_K);
+constexpr size_t kColdUpBytes = (size_t)D_FFN_CPU_SLICE * BLOCKS_PER_COL * sizeof(block_qw);
+constexpr size_t kColdDownBytes = (size_t)D_MODEL * BLOCKS_CPU_SLICE * sizeof(block_qw);
 constexpr int kAttnChunkPositions = 4096;
 
 template <typename T>
@@ -44,8 +44,27 @@ size_t conv_bounds_floats(int max_batch) {
   return (size_t)((max_batch + kConvChunk - 1) / kConvChunk) * DELTANET_QKV_DIM * (CONV_KERNEL - 1);
 }
 
-QwMatrix standard(const block_q4_K* rows, int k) {
+QwMatrix standard(const block_qw* rows, int k) {
   return {rows, k / QK_K};
+}
+
+__global__ void cuda_accum_imatrix_xq_kernel(const int8_t* __restrict__ q, const float* __restrict__ d, int ld, int n_tokens, int K,
+                                             double* __restrict__ accum) {
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  if (c >= K) return;
+  const int sb = c / QK_K;
+  const int d_stride = ld / QK_K;
+  double sum = 0.0;
+  for (int t = 0; t < n_tokens; ++t) {
+    const double v = static_cast<double>(q[(size_t)t * ld + c]) * static_cast<double>(d[(size_t)t * d_stride + sb]);
+    sum += v * v;
+  }
+  accum[c] += sum;
+}
+
+void accum_imatrix(cudaStream_t s, const XQ& xq, int n, int K, double* dst) {
+  if (!dst) return;
+  cuda_accum_imatrix_xq_kernel<<<(K + 255) / 256, 256, 0, s>>>(xq.q, xq.d, xq.ld, n, K, dst);
 }
 
 }  // namespace
@@ -73,8 +92,8 @@ struct Prefiller::Buffers {
   // The MTP fill runs after the last layer, when qkv is free: both live inside it.
   float* cur;                   // MTP fc output [B][D_MODEL]
   float* hshift;                // hidden states shifted by one position [B][D_MODEL]
-  block_q4_K* cold_up[2] = {};  // [D_FFN_CPU_SLICE][BLOCKS_PER_COL]
-  block_q4_K* cold_down[2] = {};
+  block_qw* cold_up[2] = {};  // [D_FFN_CPU_SLICE][BLOCKS_PER_COL]
+  block_qw* cold_down[2] = {};
   cudaStream_t copy_stream = nullptr;
   cudaEvent_t cold_ready[2] = {};
   cudaEvent_t cold_free[2] = {};
@@ -104,8 +123,8 @@ struct Prefiller::Buffers {
     kv = xn_f + B * D_MODEL;
     if (!full_ffn) {
       for (int i = 0; i < 2; ++i) {
-        cold_up[i] = device_alloc<block_q4_K>(kColdUpBytes / sizeof(block_q4_K));
-        cold_down[i] = device_alloc<block_q4_K>(kColdDownBytes / sizeof(block_q4_K));
+        cold_up[i] = device_alloc<block_qw>(kColdUpBytes / sizeof(block_qw));
+        cold_down[i] = device_alloc<block_qw>(kColdDownBytes / sizeof(block_qw));
         PF_CUDA_CHECK(cudaEventCreateWithFlags(&cold_ready[i], cudaEventDisableTiming));
         PF_CUDA_CHECK(cudaEventCreateWithFlags(&cold_free[i], cudaEventDisableTiming));
       }
@@ -161,7 +180,7 @@ void Prefiller::prefetch_cold(int l) {
   if (model_.full_ffn || l >= model_.layer_hi) return;
   const int buf = l % 2;
   PF_CUDA_CHECK(cudaStreamWaitEvent(b_->copy_stream, b_->cold_free[buf]));
-  constexpr size_t kUpRowBytes = BLOCKS_PER_COL * sizeof(block_q4_K);
+  constexpr size_t kUpRowBytes = BLOCKS_PER_COL * sizeof(block_qw);
   PF_CUDA_CHECK(cudaMemcpy2DAsync(b_->cold_up[buf], kUpRowBytes, model_.host_packets[(size_t)l * D_FFN_CPU_SLICE].w_up_row,
                                   sizeof(NeuronPacket), kUpRowBytes, D_FFN_CPU_SLICE, cudaMemcpyHostToDevice, b_->copy_stream));
   PF_CUDA_CHECK(cudaMemcpyAsync(b_->cold_down[buf], model_.host_cold_down + (size_t)l * D_MODEL * BLOCKS_CPU_SLICE, kColdDownBytes,
@@ -173,8 +192,12 @@ void Prefiller::deltanet_layer(cudaStream_t s, int l, int dn_idx, int n) {
   const GPUDeltaNetWeights* w = model_.deltanet[l];
   Buffers& b = *b_;
   cuda_prefill_rmsnorm_q8_kernel<<<n, 256, 0, s>>>(b.x, w->input_layernorm, b.xn_f, b.xq(D_MODEL), 0);
-  launch_gemm_q8<GemmEpilogue::StoreF32>(s, b.xq(D_MODEL), D_MODEL, n, standard(w->in_proj_qkv, D_MODEL), {}, DELTANET_QKV_DIM, b.qkv,
-                                         DELTANET_QKV_DIM);
+  if (imatrix_) accum_imatrix(s, b.xq(D_MODEL), n, D_MODEL, imatrix_->in_norm + (size_t)(l - imatrix_->layer_lo) * D_MODEL);
+  if (model_.hp_qkv && model_.hp_qkv[l])
+    launch_gemm_q8_32<GemmEpilogue::StoreF32>(s, b.xq(D_MODEL), D_MODEL, n, model_.hp_qkv[l], DELTANET_QKV_DIM, b.qkv, DELTANET_QKV_DIM);
+  else
+    launch_gemm_q8<GemmEpilogue::StoreF32>(s, b.xq(D_MODEL), D_MODEL, n, standard(w->in_proj_qkv, D_MODEL), {}, DELTANET_QKV_DIM, b.qkv,
+                                           DELTANET_QKV_DIM);
   launch_gemm_q8<GemmEpilogue::StoreF32>(s, b.xq(D_MODEL), D_MODEL, n, standard(w->in_proj_z, D_MODEL), {}, DELTANET_Z_DIM, b.z,
                                          DELTANET_Z_DIM);
   cuda_prefill_deltanet_gates_kernel<<<dim3((n + kGateTokens - 1) / kGateTokens, DELTANET_V_HEADS / kGateHeads / kGateWarps),
@@ -187,6 +210,7 @@ void Prefiller::deltanet_layer(cudaStream_t s, int l, int dn_idx, int n) {
   cuda_prefill_deltanet_conv_kernel<<<dim3(DELTANET_QKV_DIM / 128, conv_chunks), 128, 0, s>>>(w->conv1d_weight, b.qkv, b.conv_bounds, n);
   cuda_prefill_deltanet_recurrent_kernel<<<DELTANET_V_HEADS * kRecurSplit, 32, 0, s>>>(b.qkv, b.alpha, b.beta, state, n);
   cuda_prefill_deltanet_out_q8_kernel<<<dim3(DELTANET_V_HEADS / 2, n), 256, 0, s>>>(b.qkv, b.z, w->norm_weight, b.xq(DELTANET_Z_DIM));
+  if (imatrix_) accum_imatrix(s, b.xq(DELTANET_Z_DIM), n, DELTANET_Z_DIM, imatrix_->attn_out + (size_t)(l - imatrix_->layer_lo) * DELTANET_Z_DIM);
   launch_gemm_q8<GemmEpilogue::AddF32>(s, b.xq(DELTANET_Z_DIM), DELTANET_Z_DIM, n, standard(w->out_proj, DELTANET_Z_DIM), {}, D_MODEL, b.x,
                                        D_MODEL);
 }
@@ -195,15 +219,24 @@ void Prefiller::attention_layer(cudaStream_t s, int l, int fa_idx, int n, int p0
   const GPUFullAttnWeights* w = model_.fullattn[l];
   Buffers& b = *b_;
   cuda_prefill_rmsnorm_q8_kernel<<<n, 256, 0, s>>>(b.x, w->input_layernorm, nullptr, b.xq(D_MODEL), 0);
+  if (imatrix_) accum_imatrix(s, b.xq(D_MODEL), n, D_MODEL, imatrix_->in_norm + (size_t)(l - imatrix_->layer_lo) * D_MODEL);
   launch_gemm_q8<GemmEpilogue::StoreF32>(s, b.xq(D_MODEL), D_MODEL, n, standard(w->q_proj, D_MODEL), {}, ATTN_QZ_DIM, b.qkv, ATTN_QZ_DIM);
-  // k_proj and v_proj in one launch: kv rows [t][k | v].
-  launch_gemm_q8<GemmEpilogue::StoreF32>(s, b.xq(D_MODEL), D_MODEL, n, standard(w->k_proj, D_MODEL), standard(w->v_proj, D_MODEL),
-                                         2 * ATTN_KV_DIM, b.kv, 2 * ATTN_KV_DIM, ATTN_KV_DIM);
+  // k_proj and v_proj: when v_proj has a Q8_32 overlay, run k_proj and v_proj separately.
+  if (model_.hp_v && model_.hp_v[l]) {
+    launch_gemm_q8<GemmEpilogue::StoreF32>(s, b.xq(D_MODEL), D_MODEL, n, standard(w->k_proj, D_MODEL), {}, ATTN_KV_DIM, b.kv,
+                                           2 * ATTN_KV_DIM);
+    launch_gemm_q8_32<GemmEpilogue::StoreF32>(s, b.xq(D_MODEL), D_MODEL, n, model_.hp_v[l], ATTN_KV_DIM, b.kv + ATTN_KV_DIM,
+                                              2 * ATTN_KV_DIM);
+  } else {
+    launch_gemm_q8<GemmEpilogue::StoreF32>(s, b.xq(D_MODEL), D_MODEL, n, standard(w->k_proj, D_MODEL), standard(w->v_proj, D_MODEL),
+                                           2 * ATTN_KV_DIM, b.kv, 2 * ATTN_KV_DIM, ATTN_KV_DIM);
+  }
   cuda_attn_process_q_k_kernel<<<dim3(24, n), 256, 0, s>>>(b.qkv, b.kv, b.kv + ATTN_KV_DIM, w->q_norm, w->k_norm, kv_->ring_layer(fa_idx),
                                                            kv_->ring_size(), p0, ATTN_QZ_DIM, 2 * ATTN_KV_DIM, true);
   kv_->write_through(s, fa_idx, p0, n);
   const XQ attn_q8 = b.xq(ATTN_Q_DIM);
   attention_.run(s, *kv_, fa_idx, b.qkv, n, p0, nullptr, &attn_q8);
+  if (imatrix_) accum_imatrix(s, b.xq(ATTN_Q_DIM), n, ATTN_Q_DIM, imatrix_->attn_out + (size_t)(l - imatrix_->layer_lo) * DELTANET_Z_DIM);
   launch_gemm_q8<GemmEpilogue::AddF32>(s, b.xq(ATTN_Q_DIM), ATTN_Q_DIM, n, standard(w->o_proj, ATTN_Q_DIM), {}, D_MODEL, b.x, D_MODEL);
 }
 
@@ -212,13 +245,18 @@ void Prefiller::ffn_layer(cudaStream_t s, int l, int n) {
   const GPUFullAttnWeights* fa = model_.fullattn[l];
   Buffers& b = *b_;
   cuda_prefill_rmsnorm_q8_kernel<<<n, 256, 0, s>>>(b.x, dn ? dn->post_attn_layernorm : fa->post_attn_layernorm, nullptr, b.xq(D_MODEL), 0);
+  if (imatrix_) accum_imatrix(s, b.xq(D_MODEL), n, D_MODEL, imatrix_->post_norm + (size_t)(l - imatrix_->layer_lo) * D_MODEL);
 
   if (model_.full_ffn) {
     const GPUFullFFNWeights* wf = model_.full_ffn[l];
     launch_gemm_q8<GemmEpilogue::SiluMulF16>(s, b.xq(D_MODEL), D_MODEL, n, standard(wf->w_gate, D_MODEL), standard(wf->w_up, D_MODEL),
                                              D_FFN, b.mid, D_FFN);
     launch_quantize_f16(s, b.mid, D_FFN, D_FFN, n, b.xq(D_FFN));
-    launch_gemm_q8<GemmEpilogue::AddF32>(s, b.xq(D_FFN), D_FFN, n, standard(wf->w_down, D_FFN), {}, D_MODEL, b.x, D_MODEL);
+    if (imatrix_) accum_imatrix(s, b.xq(D_FFN), n, D_FFN, imatrix_->mlp_mid + (size_t)(l - imatrix_->layer_lo) * D_FFN);
+    if (model_.hp_down && model_.hp_down[l])
+      launch_gemm_q8_32<GemmEpilogue::AddF32>(s, b.xq(D_FFN), D_FFN, n, model_.hp_down[l], D_MODEL, b.x, D_MODEL);
+    else
+      launch_gemm_q8<GemmEpilogue::AddF32>(s, b.xq(D_FFN), D_FFN, n, standard(wf->w_down, D_FFN), {}, D_MODEL, b.x, D_MODEL);
     return;
   }
 
@@ -233,6 +271,7 @@ void Prefiller::ffn_layer(cudaStream_t s, int l, int n) {
                                            QwMatrix{b.cold_up[buf], BLOCKS_PER_COL}, D_FFN_CPU_SLICE, b.mid + D_FFN_GPU_SLICE, D_FFN);
   // down_proj on int8 activations, hot and cold neurons in one GEMM over the whole mid.
   launch_quantize_f16(s, b.mid, D_FFN, D_FFN, n, b.xq(D_FFN));
+  if (imatrix_) accum_imatrix(s, b.xq(D_FFN), n, D_FFN, imatrix_->mlp_mid + (size_t)(l - imatrix_->layer_lo) * D_FFN);
   launch_gemm_q8<GemmEpilogue::AddF32>(s, b.xq(D_FFN), D_FFN, n, standard(w->w_down_gpu, D_FFN_GPU_SLICE),
                                        QwMatrix{b.cold_down[buf], BLOCKS_CPU_SLICE}, D_MODEL, b.x, D_MODEL, -1, BLOCKS_GPU_SLICE);
   PF_CUDA_CHECK(cudaEventRecord(b.cold_free[buf], s));
@@ -303,6 +342,10 @@ void Prefiller::run_stage(cudaStream_t s, const int* tokens, int n, int p0, cons
     ffn_layer(s, l, n);
   }
   if (model_.has_mtp) {
+    if (imatrix_ && imatrix_->final_norm && imatrix_->d_final_norm_w) {
+      cuda_prefill_rmsnorm_q8_kernel<<<n, 256, 0, s>>>(b.x, imatrix_->d_final_norm_w, nullptr, b.xq(D_MODEL), 0);
+      accum_imatrix(s, b.xq(D_MODEL), n, D_MODEL, imatrix_->final_norm);
+    }
     fill_mtp_kv(s, n, p0, d_prev_hidden);
     if (d_out_hidden) {
       PF_CUDA_CHECK(cudaMemcpyAsync(d_out_hidden, b.x + (size_t)(n - 1) * D_MODEL, D_MODEL * sizeof(float), cudaMemcpyDeviceToDevice, s));

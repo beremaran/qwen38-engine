@@ -141,8 +141,11 @@ void reject_unsupported(const Json& body) {
     throw ApiError(400, "unsupported_value", "frequency_penalty is not supported; use presence_penalty or repetition_penalty",
                    "frequency_penalty");
   }
-  if (body.contains("response_format") && body["response_format"].is_object() && body["response_format"].value("type", "text") != "text") {
-    throw ApiError(400, "unsupported_value", "only response_format text is supported", "response_format");
+  if (body.contains("response_format") && body["response_format"].is_object()) {
+    const std::string fmt = body["response_format"].value("type", "text");
+    if (fmt != "text" && fmt != "json_object") {
+      throw ApiError(400, "unsupported_value", "only response_format 'text' and 'json_object' are supported", "response_format");
+    }
   }
 }
 

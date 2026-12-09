@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 
+#include "include/qwen38_imatrix.hpp"
 #include "include/qwen38_quant.hpp"
 #include "src/engine/backend.hpp"
 
@@ -101,6 +102,9 @@ class Engine final : public InferenceBackend {
   // id list per continuation token; each listed id's log-probability is returned too
   // (a reference model's top tokens, for a KL estimate).
   std::vector<TokenScore> score(const std::vector<int>& continuation, const std::vector<std::vector<int>>& probes = {});
+
+  // Runs prefill over `chunks` and collects per-channel squared activation sums (imatrix).
+  ImatrixData collect_imatrix(const std::vector<std::vector<int>>& chunks);
 
   const EngineStats& stats() const;
   EngineRuntimeInfo runtime_info() const;

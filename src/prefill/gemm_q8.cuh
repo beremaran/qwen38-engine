@@ -30,7 +30,7 @@ enum class GemmEpilogue {
 
 // Where the quantized rows live: row n holds the K values of output n, quantized along K.
 struct QwMatrix {
-  const block_q4_K* rows;
+  const block_qw* rows;
   int row_stride_blocks;  // blocks between consecutive rows
 };
 
@@ -56,11 +56,10 @@ constexpr int kMT = kWarpTokens / 16;
 constexpr int kNT = 4;
 
 // Raw weight rows in shared memory, one per staged row and step: the block header (16 bytes),
-// then the step's 64 qs bytes (chunks 2h, 2h+1 of the superblock).
-// The pitch (80 bytes) keeps the B-fragment reads of 8 rows on distinct banks.
-constexpr int kRowHead = 16;
+// for Q5_K the 32 qh bytes, then the step's 64 qs bytes (chunks 2h, 2h+1 of the superblock).
+constexpr int kRowHead = kHasHighBit<block_qw> ? 48 : 16;
 constexpr int kRowBytes = kRowHead + 64;
-constexpr int kStages = 3;
+constexpr int kStages = kHasHighBit<block_qw> ? 2 : 3;
 
 // One ring stage, in bytes: what cp.async brings for a step. The int8 X tile has 128-byte rows
 // with the 16-byte chunks XOR-swizzled by row % 8, so ldmatrix is conflict-free. xf covers the
@@ -133,8 +132,8 @@ __device__ __forceinline__ void issue_step(const XQ& x, const QwMatrix& w, const
     const int sb = k_second ? kk / 2 - k_split : kk / 2;
     const bool valid = out_row < n_rows;
     const uint8_t* blk = reinterpret_cast<const uint8_t*>(valid ? &m.rows[(size_t)row * m.row_stride_blocks + sb] : m.rows);
-    // Byte offset in the block: the header as it is, then this step's half of qs.
-    const int off = c * 16 < kRowHead ? c * 16 : (int)offsetof(block_q4_K, qs) + (kk % 2) * 64 + (c * 16 - kRowHead);
+    // Byte offset in the block: the header (+ optional qh) as it is, then this step's half of qs.
+    const int off = c * 16 < kRowHead ? c * 16 : (int)offsetof(block_qw, qs) + (kk % 2) * 64 + (c * 16 - kRowHead);
     cp_async16(stage + kOffWr + r * kRowBytes + c * 16, blk + off, valid);
   }
   asm volatile("cp.async.commit_group;\n" ::);
@@ -400,6 +399,16 @@ __global__ void __launch_bounds__(q8_detail::kThreads, 1)
         const uint32_t q1 = *reinterpret_cast<const uint32_t*>(wrow + kRowHead + c * 32 + 16 + 4 * (lane % 4));
         uint32_t blo[2] = {q0 & 0x0F0F0F0Fu, q1 & 0x0F0F0F0Fu};
         uint32_t bhi[2] = {(q0 >> 4) & 0x0F0F0F0Fu, (q1 >> 4) & 0x0F0F0F0Fu};
+        if constexpr (kHasHighBit<block_qw>) {
+          const uint32_t qh0 = *reinterpret_cast<const uint32_t*>(wrow + 16 + 4 * (lane % 4));
+          const uint32_t qh1 = *reinterpret_cast<const uint32_t*>(wrow + 16 + 16 + 4 * (lane % 4));
+          const int sh_lo = 4 * (kk % 2) + 2 * c;
+          const int sh_hi = sh_lo + 1;
+          blo[0] |= ((qh0 >> sh_lo) & 0x01010101u) << 4;
+          blo[1] |= ((qh1 >> sh_lo) & 0x01010101u) << 4;
+          bhi[0] |= ((qh0 >> sh_hi) & 0x01010101u) << 4;
+          bhi[1] |= ((qh1 >> sh_hi) & 0x01010101u) << 4;
+        }
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           const int s = 2 * c + h;
@@ -516,6 +525,150 @@ void launch_gemm_q8(cudaStream_t stream, const XQ& x, int K, int n_tokens, const
   const dim3 grid((n_tokens + q8_detail::kBT - 1) / q8_detail::kBT, (n_rows + kBN - 1) / kBN);
   cuda_gemm_q8_kernel<EPI><<<grid, q8_detail::kThreads, kSmem, stream>>>(x, K, n_tokens, w, w2, n_rows, split < 0 ? n_rows : split,
                                                                          k_split < 0 ? K / QK_K : k_split, out, ldo);
+}
+
+// Prefill int8 Tensor-Core GEMM for block_q8_32 weights (1 fp16 scale per 32 int8 weights).
+// Supports StoreF32 and AddF32 epilogues.
+template <GemmEpilogue EPI>
+__global__ void __launch_bounds__(q8_detail::kThreads, 1)
+    cuda_gemm_q8_32_kernel(XQ x, int K, int n_tokens, const block_q8_32* __restrict__ W, int n_rows, float* __restrict__ out, int ldo) {
+  using namespace q8_detail;
+  constexpr int kRowBytes8 = 16 + 128;  // 16B scales (all 8 fp16) + 128B int8 (half superblock)
+  constexpr int kChunks8 = kRowBytes8 / 16;
+  constexpr int kOffXq8 = 0;
+  constexpr int kOffXd8 = kOffXq8 + kBT * kBK;
+  constexpr int kOffWr8 = kOffXd8 + kBT * 4;
+  constexpr int kStageBytes8 = kOffWr8 + kBW * kRowBytes8;
+  constexpr int kStages8 = 2;
+
+  extern __shared__ uint8_t smem[];
+  auto ring = [&](int st) { return smem + (st % kStages8) * kStageBytes8; };
+
+  const int t0 = blockIdx.x * kBT, n0 = blockIdx.y * kBW;
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  const int wt = warp / 4, wr = warp % 4;
+  const int n_blocks = K / QK_K;
+
+  const auto tile_row = [&](int j) { return wr * 32 + j * 8; };
+  const auto staged_row = [&](int j, int e) { return tile_row(j) + 2 * (lane % 4) + e; };
+  const auto local_token = [&](int i, int hr) { return wt * kWarpTokens + i * 16 + lane / 4 + hr * 8; };
+
+  auto issue8 = [&](int kk, uint8_t* stage) {
+#pragma unroll
+    for (int it = 0; it < kBT * (kBK / 16) / kThreads; ++it) {
+      const int idx = tid + it * kThreads;
+      const int tr = idx / (kBK / 16), c = idx % (kBK / 16);
+      const bool valid = t0 + tr < n_tokens;
+      cp_async16(stage + kOffXq8 + swz(tr, c * 16), valid ? x.q + (size_t)(t0 + tr) * x.ld + kk * kBK + c * 16 : x.q, valid);
+    }
+    if (tid < kBT) {
+      const bool valid = t0 + tid < n_tokens;
+      cp_async4(stage + kOffXd8 + tid * 4, valid ? x.d + (size_t)(t0 + tid) * (x.ld / QK_K) + kk / 2 : x.d, valid);
+    }
+#pragma unroll 1
+    for (int i = tid; i < kBW * kChunks8; i += kThreads) {
+      const int r = i / kChunks8, c = i % kChunks8;
+      const int out_row = n0 + r;
+      const bool valid = out_row < n_rows;
+      const uint8_t* blk = reinterpret_cast<const uint8_t*>(valid ? &W[(size_t)out_row * n_blocks + kk / 2] : W);
+      const int off = c == 0 ? 0 : 16 + (kk % 2) * 128 + (c - 1) * 16;
+      cp_async16(stage + kOffWr8 + r * kRowBytes8 + c * 16, blk + off, valid);
+    }
+    asm volatile("cp.async.commit_group;\n" ::);
+  };
+
+  float acc[kMT][kNT][4];
+#pragma unroll
+  for (int i = 0; i < kMT; ++i)
+#pragma unroll
+    for (int j = 0; j < kNT; ++j)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+
+  const int k_steps = K / kBK;
+  issue8(0, ring(0));
+  asm volatile("cp.async.wait_group 0;\n" ::);
+  __syncthreads();
+
+  for (int kk = 0; kk < k_steps; ++kk) {
+    if (kk + 1 < k_steps)
+      issue8(kk + 1, ring(kk + 1));
+    else
+      asm volatile("cp.async.commit_group;\n" ::);
+    const uint8_t* stage = ring(kk);
+    const int sb_base = (kk % 2) * 4;
+
+    float xd_t[kMT][2];
+#pragma unroll
+    for (int i = 0; i < kMT; ++i)
+#pragma unroll
+      for (int hr = 0; hr < 2; ++hr) xd_t[i][hr] = reinterpret_cast<const float*>(stage + kOffXd8)[local_token(i, hr)];
+
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      uint32_t a[kMT][4];
+#pragma unroll
+      for (int i = 0; i < kMT; ++i)
+        ldmatrix_x4(a[i], stage + kOffXq8 + swz(wt * kWarpTokens + i * 16 + lane % 16, s * 32 + (lane / 16) * 16));
+#pragma unroll
+      for (int j = 0; j < kNT; ++j) {
+        const uint8_t* wrow = stage + kOffWr8 + (tile_row(j) + lane / 4) * kRowBytes8;
+        const uint32_t b_w[2] = {*reinterpret_cast<const uint32_t*>(wrow + 16 + s * 32 + 4 * (lane % 4)),
+                                 *reinterpret_cast<const uint32_t*>(wrow + 16 + s * 32 + 16 + 4 * (lane % 4))};
+        const __half* d0_ptr = reinterpret_cast<const __half*>(stage + kOffWr8 + staged_row(j, 0) * kRowBytes8);
+        const __half* d1_ptr = reinterpret_cast<const __half*>(stage + kOffWr8 + staged_row(j, 1) * kRowBytes8);
+        const float sc0 = __half2float(d0_ptr[sb_base + s]);
+        const float sc1 = __half2float(d1_ptr[sb_base + s]);
+#pragma unroll
+        for (int i = 0; i < kMT; ++i) {
+          int dot[4];
+          mma_s8(dot, a[i], b_w);
+          acc[i][j][0] += float(dot[0]) * (xd_t[i][0] * sc0);
+          acc[i][j][1] += float(dot[1]) * (xd_t[i][0] * sc1);
+          acc[i][j][2] += float(dot[2]) * (xd_t[i][1] * sc0);
+          acc[i][j][3] += float(dot[3]) * (xd_t[i][1] * sc1);
+        }
+      }
+    }
+
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int i = 0; i < kMT; ++i)
+#pragma unroll
+    for (int hr = 0; hr < 2; ++hr) {
+      const int t = t0 + local_token(i, hr);
+      if (t >= n_tokens) continue;
+#pragma unroll
+      for (int j = 0; j < kNT; ++j) {
+        const int n = n0 + wr * 32 + j * 8 + 2 * (lane % 4);
+        if (n >= n_rows) continue;
+        const float v0 = acc[i][j][2 * hr], v1 = acc[i][j][2 * hr + 1];
+        if constexpr (EPI == GemmEpilogue::StoreF32) {
+          *reinterpret_cast<float2*>(out + (size_t)t * ldo + n) = make_float2(v0, v1);
+        } else {
+          float2* p = reinterpret_cast<float2*>(out + (size_t)t * ldo + n);
+          const float2 o = *p;
+          *p = make_float2(o.x + v0, o.y + v1);
+        }
+      }
+    }
+}
+
+template <GemmEpilogue EPI>
+void launch_gemm_q8_32(cudaStream_t stream, const XQ& x, int K, int n_tokens, const block_q8_32* W, int n_rows, float* out, int ldo) {
+  constexpr int kSmem = 2 * (q8_detail::kBT * q8_detail::kBK + q8_detail::kBT * 4 + q8_detail::kBW * (16 + 128));
+  static uint32_t configured_mask = 0;
+  int dev = 0;
+  cudaGetDevice(&dev);
+  if (!(configured_mask & (1u << dev))) {
+    cudaFuncSetAttribute(cuda_gemm_q8_32_kernel<EPI>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+    configured_mask |= (1u << dev);
+  }
+  const dim3 grid((n_tokens + q8_detail::kBT - 1) / q8_detail::kBT, (n_rows + q8_detail::kBW - 1) / q8_detail::kBW);
+  cuda_gemm_q8_32_kernel<EPI><<<grid, q8_detail::kThreads, kSmem, stream>>>(x, K, n_tokens, W, n_rows, out, ldo);
 }
 
 }  // namespace qwen38

@@ -6,6 +6,7 @@
 #include <memory>
 
 #include "include/qwen38_common.hpp"
+#include "include/qwen38_imatrix.hpp"
 #include "src/kv/kv_cache.hpp"
 #include "src/prefill/prefill_attention.hpp"
 
@@ -18,11 +19,15 @@ struct PrefillModel {
   GPUFFNWeights* const* ffn;            // [N_LAYERS], null when full_ffn is used
   const MTPHeadWeights* mtp;            // device (only needed when has_mtp)
   const NeuronPacket* host_packets;     // [N_LAYERS][D_FFN_CPU_SLICE], page-locked by the engine (null when full_ffn)
-  const block_q4_K* host_cold_down;     // [N_LAYERS][D_MODEL][BLOCKS_CPU_SLICE], page-locked by the engine (null when full_ffn)
+  const block_qw* host_cold_down;       // [N_LAYERS][D_MODEL][BLOCKS_CPU_SLICE], page-locked by the engine (null when full_ffn)
   const uint16_t* host_embed;           // [VOCAB_SIZE][D_MODEL] bf16, page-locked and mapped by the engine
   float* deltanet_states;               // device, advanced in place (local to this stage)
   float* deltanet_conv_history;         // device, advanced in place (local to this stage)
   GPUFullFFNWeights* const* full_ffn = nullptr;  // [N_LAYERS], non-null in full-VRAM mode
+  // Optional Q8_32 high-precision overlay weights (per layer; null when not upgraded).
+  const block_q8_32* const* hp_qkv = nullptr;   // [N_LAYERS], DeltaNet in_proj_qkv
+  const block_q8_32* const* hp_v = nullptr;     // [N_LAYERS], FullAttn v_proj
+  const block_q8_32* const* hp_down = nullptr;  // [N_LAYERS], full FFN down_proj
   int device = 0;                                // CUDA device owning this stage
   int layer_lo = 0;                              // first layer [layer_lo, layer_hi)
   int layer_hi = N_LAYERS;
@@ -65,6 +70,9 @@ class Prefiller {
     model_.deltanet_conv_history = conv_history;
   }
 
+  // Optional device-side imatrix collector (null during normal inference).
+  void set_imatrix(ImatrixDevice* im) { imatrix_ = im; }
+
  private:
   struct Buffers;
   void deltanet_layer(cudaStream_t stream, int l, int dn_idx, int n);
@@ -78,6 +86,7 @@ class Prefiller {
   int max_batch_;
   std::unique_ptr<Buffers> b_;
   PrefillAttention attention_;
+  ImatrixDevice* imatrix_ = nullptr;
 };
 
 }  // namespace qwen38

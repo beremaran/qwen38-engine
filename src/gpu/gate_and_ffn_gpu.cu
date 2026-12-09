@@ -8,13 +8,13 @@ namespace qwen38 {
 // Each warp dots kGateNeuronsPerWarp neurons at once (see cuda_warp_dot_qw_rows).
 constexpr int kGateNeuronsPerWarp = 4;
 constexpr int kCpuNeurons = 8 * NEURONS_PER_CORE;
-static __global__ void cuda_cold_gate_batch_kernel(const block_q4_K* __restrict__ w_gate_cpu_slice, SlotPtrs<block_q8_K> x,
+static __global__ void cuda_cold_gate_batch_kernel(const block_qw* __restrict__ w_gate_cpu_slice, SlotPtrs<block_q8_K> x,
                                                    float* __restrict__ d_gate_vals) {
   constexpr int R = kGateNeuronsPerWarp;
   const int idx0 = (blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32)) * R;
   const int lane_id = threadIdx.x % 32;
   if (idx0 >= kCpuNeurons) return;
-  const block_q4_K* rows[R];
+  const block_qw* rows[R];
 #pragma unroll
   for (int r = 0; r < R; ++r) rows[r] = w_gate_cpu_slice + (size_t)min(idx0 + r, kCpuNeurons - 1) * BLOCKS_PER_COL;
   float z[R][N_SPEC_DRAFT];
@@ -33,13 +33,13 @@ static __global__ void cuda_cold_gate_batch_kernel(const block_q4_K* __restrict_
 // dots their gate and up rows at once.
 constexpr int kHotNeuronsPerWarp = 2;
 template <int N_NEURONS>
-static __global__ void cuda_hot_mid_batch_kernel(const block_q4_K* __restrict__ w_gate_gpu, const block_q4_K* __restrict__ w_up_gpu,
+static __global__ void cuda_hot_mid_batch_kernel(const block_qw* __restrict__ w_gate_gpu, const block_qw* __restrict__ w_up_gpu,
                                                  SlotPtrs<block_q8_K> x, SlotPtrs<float> mid) {
   constexpr int N = kHotNeuronsPerWarp;
   const int idx0 = (blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32)) * N;
   const int lane_id = threadIdx.x % 32;
   if (idx0 >= N_NEURONS) return;
-  const block_q4_K* rows[2 * N];
+  const block_qw* rows[2 * N];
 #pragma unroll
   for (int n = 0; n < N; ++n) {
     const size_t idx = (size_t)min(idx0 + n, N_NEURONS - 1);
@@ -61,32 +61,32 @@ static __global__ void cuda_hot_mid_batch_kernel(const block_q4_K* __restrict__ 
   }
 }
 
-void launch_ffn_gate_batch_kernel(cudaStream_t stream, const block_q4_K* w_gate_cpu, SlotPtrs<block_q8_K> x_q8, float* d_gate_vals) {
+void launch_ffn_gate_batch_kernel(cudaStream_t stream, const block_qw* w_gate_cpu, SlotPtrs<block_q8_K> x_q8, float* d_gate_vals) {
   constexpr int kPerBlock = 8 * kGateNeuronsPerWarp;
   cuda_cold_gate_batch_kernel<<<(kCpuNeurons + kPerBlock - 1) / kPerBlock, 256, 0, stream>>>(w_gate_cpu, x_q8, d_gate_vals);
 }
 
-void launch_ffn_gpu_hot_batch_kernel(cudaStream_t stream, const block_q4_K* w_gate_gpu, const block_q4_K* w_up_gpu,
+void launch_ffn_gpu_hot_batch_kernel(cudaStream_t stream, const block_qw* w_gate_gpu, const block_qw* w_up_gpu,
                                      SlotPtrs<block_q8_K> x_q8, SlotPtrs<float> mid) {
   constexpr int kPerBlock = 8 * kHotNeuronsPerWarp;
   cuda_hot_mid_batch_kernel<D_FFN_GPU_SLICE><<<(D_FFN_GPU_SLICE + kPerBlock - 1) / kPerBlock, 256, 0, stream>>>(w_gate_gpu, w_up_gpu, x_q8, mid);
 }
 
-void launch_ffn_gpu_full_batch_kernel(cudaStream_t stream, const block_q4_K* w_gate, const block_q4_K* w_up,
+void launch_ffn_gpu_full_batch_kernel(cudaStream_t stream, const block_qw* w_gate, const block_qw* w_up,
                                       SlotPtrs<block_q8_K> x_q8, SlotPtrs<float> mid) {
   constexpr int kPerBlock = 8 * kHotNeuronsPerWarp;
   cuda_hot_mid_batch_kernel<D_FFN><<<(D_FFN + kPerBlock - 1) / kPerBlock, 256, 0, stream>>>(w_gate, w_up, x_q8, mid);
 }
 
 template <int S>
-static __global__ void cuda_full_mid_multi_kernel(const block_q4_K* __restrict__ w_gate, const block_q4_K* __restrict__ w_up,
+static __global__ void cuda_full_mid_multi_kernel(const block_qw* __restrict__ w_gate, const block_qw* __restrict__ w_up,
                                                   BatchPtrs<block_q8_K> x, BatchPtrs<float> mid) {
   // 1 neuron (2 rows: gate + up) per warp keeps registers compact when S >= 2.
   constexpr int N = 1;
   const int idx0 = (blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32)) * N;
   const int lane_id = threadIdx.x % 32;
   if (idx0 >= D_FFN) return;
-  const block_q4_K* rows[2 * N];
+  const block_qw* rows[2 * N];
 #pragma unroll
   for (int n = 0; n < N; ++n) {
     const size_t idx = (size_t)min(idx0 + n, D_FFN - 1);
@@ -108,7 +108,7 @@ static __global__ void cuda_full_mid_multi_kernel(const block_q4_K* __restrict__
   }
 }
 
-void launch_ffn_gpu_full_multi_kernel(cudaStream_t stream, const block_q4_K* w_gate, const block_q4_K* w_up,
+void launch_ffn_gpu_full_multi_kernel(cudaStream_t stream, const block_qw* w_gate, const block_qw* w_up,
                                       BatchPtrs<block_q8_K> x_q8, BatchPtrs<float> mid, int n_sessions) {
   if (n_sessions == 1) {
     launch_ffn_gpu_full_batch_kernel(stream, w_gate, w_up, x_q8.slice(0), mid.slice(0));
@@ -139,23 +139,23 @@ __device__ __forceinline__ void copy16(uint4* dst, const uint4* src, int lane, i
 // most of the GPU is left to the hot FFN beside it. A token's sum runs over fixed neuron groups in
 // a fixed order, whatever its batch companions.
 static __global__ void __launch_bounds__(256)
-    cuda_cold_stream_ffn_kernel(const NeuronPacket* __restrict__ packets, const block_q4_K* __restrict__ w_gate, SlotPtrs<block_q8_K> x,
+    cuda_cold_stream_ffn_kernel(const NeuronPacket* __restrict__ packets, const block_qw* __restrict__ w_gate, SlotPtrs<block_q8_K> x,
                                 float* __restrict__ d_partials) {
-  constexpr int kRow16 = BLOCKS_PER_COL * sizeof(block_q4_K) / 16;
-  constexpr int kBlk16 = sizeof(block_q4_K) / 16;
-  static_assert(sizeof(block_q4_K) % 16 == 0, "blocks copy as uint4");
+  constexpr int kRow16 = BLOCKS_PER_COL * sizeof(block_qw) / 16;
+  constexpr int kBlk16 = sizeof(block_qw) / 16;
+  static_assert(sizeof(block_qw) % 16 == 0, "blocks copy as uint4");
   __shared__ uint4 s_buf[kColdStreamGroup * kBlk16 > 8 * kRow16 ? kColdStreamGroup * kBlk16 : 8 * kRow16];
   __shared__ float s_m[kColdStreamGroup][N_SPEC_DRAFT];
   const int g = blockIdx.x, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   const NeuronPacket* group = packets + g * kColdStreamGroup;
-  const block_q4_K* gate_rows = w_gate + (size_t)g * kColdStreamGroup * BLOCKS_PER_COL;
+  const block_qw* gate_rows = w_gate + (size_t)g * kColdStreamGroup * BLOCKS_PER_COL;
 
   // Up products: warp w takes neurons w, w + 8, ...
   uint4* row = s_buf + warp * kRow16;
   for (int kk = warp; kk < kColdStreamGroup; kk += 8) {
     copy16<kRow16>(row, reinterpret_cast<const uint4*>(group[kk].w_up_row), lane, 32);
     __syncwarp();
-    const block_q4_K* const rows[2] = {gate_rows + (size_t)kk * BLOCKS_PER_COL, reinterpret_cast<const block_q4_K*>(row)};
+    const block_qw* const rows[2] = {gate_rows + (size_t)kk * BLOCKS_PER_COL, reinterpret_cast<const block_qw*>(row)};
     float gu[2][N_SPEC_DRAFT];
     cuda_warp_dot_qw_rows<BLOCKS_PER_COL, N_SPEC_DRAFT, 2>(rows, x.p, lane, gu);
     if (lane == 0) {
@@ -176,12 +176,15 @@ static __global__ void __launch_bounds__(256)
     float acc[N_SPEC_DRAFT] = {};
     for (int kk = 0; kk < kColdStreamGroup; ++kk) {
       const uint4* blk16 = s_buf + kk * kBlk16;
-      const block_q4_K& blk = *reinterpret_cast<const block_q4_K*>(blk16);
+      const block_qw& blk = *reinterpret_cast<const block_qw*>(blk16);
       uint32_t sc1, m1, sc2, m2;
       chunk_scale_ints(blk16[0], jj, sc1, m1, sc2, m2);
       const float2 dm = block_d_dmin(blk16[0]);
       uint32_t q = blk.qs[jj * 32 + pos % 32];
       q = high ? q >> 4 : q & 0xF;
+#if defined(QWEN38_QUANT_Q5_K)
+      if (blk.qh[pos % 32] & (1u << (2 * jj + (high ? 1 : 0)))) q |= 16u;
+#endif
       const float w = dm.x * (float)(high ? sc2 : sc1) * (float)q - dm.y * (float)(high ? m2 : m1);
 #pragma unroll
       for (int t = 0; t < N_SPEC_DRAFT; ++t) acc[t] += s_m[kk][t] * w;
@@ -191,7 +194,7 @@ static __global__ void __launch_bounds__(256)
   }
 }
 
-void launch_cold_stream_ffn(cudaStream_t stream, const NeuronPacket* stream_packets, const block_q4_K* w_gate_cpu,
+void launch_cold_stream_ffn(cudaStream_t stream, const NeuronPacket* stream_packets, const block_qw* w_gate_cpu,
                             SlotPtrs<block_q8_K> x_q8, float* d_partials) {
   cuda_cold_stream_ffn_kernel<<<kColdStreamGroups, 256, 0, stream>>>(
       stream_packets, w_gate_cpu + (size_t)kFirstStreamNeuron * BLOCKS_PER_COL, x_q8, d_partials);

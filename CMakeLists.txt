@@ -11,7 +11,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin)
+if(NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin)
+endif()
 
 find_package(OpenMP REQUIRED)
 find_package(Threads REQUIRED)
@@ -24,7 +26,14 @@ find_package(Threads REQUIRED)
 # rejects it.
 set(ZEN4_HOST_FLAGS -march=znver4 -mavx512f -mavx512vnni -mavx512vl -mavx512bw -mf16c)
 
+set(QUANT "Q5_K" CACHE STRING "Weight quantization format: Q4_K or Q5_K")
+set_property(CACHE QUANT PROPERTY STRINGS Q4_K Q5_K)
+if(NOT QUANT STREQUAL "Q4_K" AND NOT QUANT STREQUAL "Q5_K")
+  message(FATAL_ERROR "Unsupported QUANT=${QUANT}; expected Q4_K or Q5_K")
+endif()
+
 add_library(qwen38_arch_flags INTERFACE)
+target_compile_definitions(qwen38_arch_flags INTERFACE QWEN38_QUANT_${QUANT})
 target_compile_options(qwen38_arch_flags INTERFACE
   $<$<COMPILE_LANGUAGE:CXX>:${ZEN4_HOST_FLAGS}>
 )
@@ -168,6 +177,9 @@ qwen38_add_test(test_sparse_cold_attention qwen38_engine)
 qwen38_add_test(test_quantize qwen38_arch_flags OpenMP::OpenMP_CXX)
 add_executable(eval_nll tools/eval_nll.cpp)
 target_link_libraries(eval_nll PRIVATE qwen38_engine qwen38_tokenizer)
+
+add_executable(compute_imatrix tools/compute_imatrix.cpp)
+target_link_libraries(compute_imatrix PRIVATE qwen38_engine qwen38_tokenizer)
 # Reference scores from llama.cpp for eval_nll --reference. Needs a built llama.cpp checkout:
 #   cmake ... -DLLAMA_CPP_DIR=/path/to/llama.cpp   (libllama.so in build/bin)
 set(LLAMA_CPP_DIR "" CACHE PATH "llama.cpp checkout with build/bin/libllama.so, for ref_logprobs")

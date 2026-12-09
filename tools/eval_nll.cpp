@@ -28,7 +28,7 @@
 using namespace qwen38;
 
 int main(int argc, char** argv) {
-  std::string out_path, repacked = kRepackedDir, reference_path;
+  std::string out_path, repacked = kRepackedDir, reference_path, model_dir = "model";
   std::vector<std::string> docs;
   int max_tokens = 700, prefill = 2;
   EngineOptions options;
@@ -38,6 +38,8 @@ int main(int argc, char** argv) {
     const std::string a = argv[i];
     if (a == "--repacked" && i + 1 < argc)
       repacked = argv[++i];
+    else if (a == "--model-dir" && i + 1 < argc)
+      model_dir = argv[++i];
     else if (a == "--reference" && i + 1 < argc)
       reference_path = argv[++i];
     else if (a == "--max-tokens" && i + 1 < argc)
@@ -62,7 +64,7 @@ int main(int argc, char** argv) {
 
   const std::vector<fidelity::Scored> reference = reference_path.empty() ? std::vector<fidelity::Scored>{} : fidelity::read(reference_path);
   const std::vector<std::vector<int>> all_probes = fidelity::probe_ids(reference);
-  const auto tok = Tokenizer::load("model/tokenizer.json");
+  const auto tok = Tokenizer::load(model_dir + "/tokenizer.json");
   const auto engine = Engine::load(repacked, options);
 
   std::vector<fidelity::Scored> rows;

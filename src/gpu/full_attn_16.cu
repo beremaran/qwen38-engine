@@ -5,14 +5,17 @@ namespace qwen38 {
 
 // b.z holds each slot's fresh K then V (2 * ATTN_KV_DIM floats).
 void launch_full_attn_layer_batch(cudaStream_t stream, const GPUFullAttnWeights* w_fa, const SpecBuffers& b, KvCache& kv, int kv_layer,
-                                  const int pos[N_SPEC_DRAFT]) {
+                                  const int pos[N_SPEC_DRAFT], const block_q8_32* hp_v) {
   cuda_rmsnorm_and_quant_q8K_batch_kernel<<<N_SPEC_DRAFT, 256, 0, stream>>>(b.x, w_fa->input_layernorm, SlotPtrs<float>{}, b.x_q8);
 
   SlotPtrs<float> v = b.z;
   for (int t = 0; t < N_SPEC_DRAFT; ++t) v.p[t] += ATTN_KV_DIM;
   launch_matvec_qw_batch<BLOCKS_PER_COL>(stream, w_fa->q_proj, b.x_q8, b.qkv, ATTN_QZ_DIM);
   launch_matvec_qw_batch<BLOCKS_PER_COL>(stream, w_fa->k_proj, b.x_q8, b.z, ATTN_KV_DIM);
-  launch_matvec_qw_batch<BLOCKS_PER_COL>(stream, w_fa->v_proj, b.x_q8, v, ATTN_KV_DIM);
+  if (hp_v)
+    launch_matvec_qw_batch<BLOCKS_PER_COL>(stream, hp_v, b.x_q8, v, ATTN_KV_DIM);
+  else
+    launch_matvec_qw_batch<BLOCKS_PER_COL>(stream, w_fa->v_proj, b.x_q8, v, ATTN_KV_DIM);
 
   for (int t = 0; t < N_SPEC_DRAFT; ++t) {
     cuda_attn_process_q_k_kernel<<<24, 256, 0, stream>>>(b.qkv[t], b.z[t], v[t], w_fa->q_norm, w_fa->k_norm, kv.ring_layer(kv_layer),
@@ -25,7 +28,7 @@ void launch_full_attn_layer_batch(cudaStream_t stream, const GPUFullAttnWeights*
 }
 
 void launch_full_attn_layer_multi(cudaStream_t stream, const GPUFullAttnWeights* w_fa, const MultiSpecBuffers& b, KvCache* const kvs[],
-                                  int n_sessions, int kv_layer, const int pos[][N_SPEC_DRAFT]) {
+                                  int n_sessions, int kv_layer, const int pos[][N_SPEC_DRAFT], const block_q8_32* hp_v) {
   const int n_tok = n_sessions * N_SPEC_DRAFT;
   cuda_rmsnorm_and_quant_q8K_multi_kernel<<<n_tok, 256, 0, stream>>>(b.x, w_fa->input_layernorm, BatchPtrs<float>{}, b.x_q8);
 
@@ -33,7 +36,10 @@ void launch_full_attn_layer_multi(cudaStream_t stream, const GPUFullAttnWeights*
   for (int k = 0; k < n_tok; ++k) v.p[k] += ATTN_KV_DIM;
   launch_matvec_qw_multi<BLOCKS_PER_COL>(stream, w_fa->q_proj, b.x_q8, b.qkv, ATTN_QZ_DIM, n_sessions);
   launch_matvec_qw_multi<BLOCKS_PER_COL>(stream, w_fa->k_proj, b.x_q8, b.z, ATTN_KV_DIM, n_sessions);
-  launch_matvec_qw_multi<BLOCKS_PER_COL>(stream, w_fa->v_proj, b.x_q8, v, ATTN_KV_DIM, n_sessions);
+  if (hp_v)
+    launch_matvec_qw_multi<BLOCKS_PER_COL>(stream, hp_v, b.x_q8, v, ATTN_KV_DIM, n_sessions);
+  else
+    launch_matvec_qw_multi<BLOCKS_PER_COL>(stream, w_fa->v_proj, b.x_q8, v, ATTN_KV_DIM, n_sessions);
 
   // Phase 1: launch Q/K/V write + GPU VRAM attention for ALL sessions first so the GPU
   // runs all sessions' 64k VRAM attention while the CPU runs cold sparse attention in parallel!

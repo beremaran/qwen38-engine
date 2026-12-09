@@ -306,7 +306,7 @@ struct Engine::Impl {
 
   // Host weights (1-GPU hybrid mode keeps ram_cpu_neurons and ram_cold_down)
   NeuronPacket* ram_cpu_neurons = nullptr;
-  block_q4_K* ram_cold_down = nullptr;  // prefill's copy of the cold down_proj, quantized along K
+  block_qw* ram_cold_down = nullptr;  // prefill's copy of the cold down_proj, quantized along K
   std::vector<uint16_t> embed_tokens_bf16;
 
   // Device weights
@@ -314,7 +314,12 @@ struct Engine::Impl {
   std::vector<GPUFullAttnWeights*> d_fullattn_layers = std::vector<GPUFullAttnWeights*>(N_LAYERS, nullptr);
   std::vector<GPUFFNWeights*> d_ffn_layers = std::vector<GPUFFNWeights*>(N_LAYERS, nullptr);
   std::vector<GPUFullFFNWeights*> d_full_ffn_layers = std::vector<GPUFullFFNWeights*>(N_LAYERS, nullptr);
-  block_q4_K* d_lm_head_qw = nullptr;
+  // Optional Q8_32 high-precision overlay (loaded when qwen38_high_prec.bin exists).
+  std::vector<const block_q8_32*> d_hp_qkv = std::vector<const block_q8_32*>(N_LAYERS, nullptr);
+  std::vector<const block_q8_32*> d_hp_v = std::vector<const block_q8_32*>(N_LAYERS, nullptr);
+  std::vector<const block_q8_32*> d_hp_down = std::vector<const block_q8_32*>(N_LAYERS, nullptr);
+  block_qw* d_lm_head_qw = nullptr;
+  block_q8_32* d_lm_head_q8 = nullptr;
   float* d_final_norm_1pw = nullptr;
   float* d_mtp_norm_1pw = nullptr;
   MTPHeadWeights* d_mtp = nullptr;
@@ -551,12 +556,12 @@ void Engine::Impl::load_weights(const std::string& dir) {
     {
       const std::string path = dir + "/qwen38_cold_down.bin";
       const size_t count = (size_t)N_LAYERS * D_MODEL * BLOCKS_CPU_SLICE;
-      FilePtr f = open_file(path, count * sizeof(block_q4_K));
-      ram_cold_down = (block_q4_K*)aligned_alloc(2 * 1024 * 1024, count * sizeof(block_q4_K));
+      FilePtr f = open_file(path, count * sizeof(block_qw));
+      ram_cold_down = (block_qw*)aligned_alloc(2 * 1024 * 1024, count * sizeof(block_qw));
       if (!ram_cold_down) throw std::runtime_error("cannot allocate the cold down_proj memory");
-      madvise(ram_cold_down, count * sizeof(block_q4_K), MADV_HUGEPAGE);
-      read_exact(f.get(), ram_cold_down, sizeof(block_q4_K), count, path);
-      CUDA_CHECK(cudaHostRegister(ram_cold_down, count * sizeof(block_q4_K), cudaHostRegisterDefault));
+      madvise(ram_cold_down, count * sizeof(block_qw), MADV_HUGEPAGE);
+      read_exact(f.get(), ram_cold_down, sizeof(block_qw), count, path);
+      CUDA_CHECK(cudaHostRegister(ram_cold_down, count * sizeof(block_qw), cudaHostRegisterDefault));
     }
     const auto t_ram1 = std::chrono::high_resolution_clock::now();
     fprintf(stderr, "[engine 1/3] CPU neurons into DDR5 hugepages: %.2f s\n", std::chrono::duration<double>(t_ram1 - t_ram0).count());
@@ -592,17 +597,20 @@ void Engine::Impl::load_weights(const std::string& dir) {
     const std::string gpu_path = dir + "/qwen38_gpu_weights.bin";
     const std::string cpu_path = dir + "/qwen38_cpu_neurons.bin";
     const std::string cd_path = dir + "/qwen38_cold_down.bin";
+    const std::string hp_path = dir + "/qwen38_high_prec.bin";
     FilePtr f_gpu = open_file(
         gpu_path, (N_LAYERS / 4) * (3 * sizeof(GPUDeltaNetWeights) + sizeof(GPUFullAttnWeights)) + N_LAYERS * sizeof(GPUFFNWeights));
     FilePtr f_cpu = open_file(cpu_path, (size_t)N_LAYERS * D_FFN_CPU_SLICE * sizeof(NeuronPacket));
-    FilePtr f_cd = open_file(cd_path, (size_t)N_LAYERS * D_MODEL * BLOCKS_CPU_SLICE * sizeof(block_q4_K));
+    FilePtr f_cd = open_file(cd_path, (size_t)N_LAYERS * D_MODEL * BLOCKS_CPU_SLICE * sizeof(block_qw));
+    FilePtr f_hp(fopen(hp_path.c_str(), "rb"));
+    size_t hp_loaded_bytes = 0;
 
     auto tmp_dn = std::make_unique<GPUDeltaNetWeights>();
     auto tmp_fa = std::make_unique<GPUFullAttnWeights>();
     auto tmp_ffn = std::make_unique<GPUFFNWeights>();
     auto tmp_full = std::make_unique<GPUFullFFNWeights>();
     std::vector<NeuronPacket> tmp_packets(D_FFN_CPU_SLICE);
-    std::vector<block_q4_K> tmp_cd((size_t)D_MODEL * BLOCKS_CPU_SLICE);
+    std::vector<block_qw> tmp_cd((size_t)D_MODEL * BLOCKS_CPU_SLICE);
 
     for (int l = 0; l < N_LAYERS; ++l) {
       const int dev = layer_dev(l);
@@ -612,14 +620,34 @@ void Engine::Impl::load_weights(const std::string& dir) {
         read_exact(f_gpu.get(), tmp_dn.get(), sizeof(GPUDeltaNetWeights), 1, gpu_path);
         CUDA_CHECK(cudaMalloc(&d_deltanet_layers[l], sizeof(GPUDeltaNetWeights)));
         CUDA_CHECK(cudaMemcpy(d_deltanet_layers[l], tmp_dn.get(), sizeof(GPUDeltaNetWeights), cudaMemcpyHostToDevice));
+        if (f_hp && (l % 2 == 0)) {
+          const size_t n = (size_t)DELTANET_QKV_DIM * BLOCKS_PER_COL;
+          std::vector<block_q8_32> buf(n);
+          read_exact(f_hp.get(), buf.data(), sizeof(block_q8_32), n, hp_path);
+          block_q8_32* d_p = nullptr;
+          CUDA_CHECK(cudaMalloc(&d_p, n * sizeof(block_q8_32)));
+          CUDA_CHECK(cudaMemcpy(d_p, buf.data(), n * sizeof(block_q8_32), cudaMemcpyHostToDevice));
+          d_hp_qkv[l] = d_p;
+          hp_loaded_bytes += n * sizeof(block_q8_32);
+        }
       } else {
         read_exact(f_gpu.get(), tmp_fa.get(), sizeof(GPUFullAttnWeights), 1, gpu_path);
         CUDA_CHECK(cudaMalloc(&d_fullattn_layers[l], sizeof(GPUFullAttnWeights)));
         CUDA_CHECK(cudaMemcpy(d_fullattn_layers[l], tmp_fa.get(), sizeof(GPUFullAttnWeights), cudaMemcpyHostToDevice));
+        if (f_hp) {
+          const size_t n = (size_t)ATTN_KV_DIM * BLOCKS_PER_COL;
+          std::vector<block_q8_32> buf(n);
+          read_exact(f_hp.get(), buf.data(), sizeof(block_q8_32), n, hp_path);
+          block_q8_32* d_p = nullptr;
+          CUDA_CHECK(cudaMalloc(&d_p, n * sizeof(block_q8_32)));
+          CUDA_CHECK(cudaMemcpy(d_p, buf.data(), n * sizeof(block_q8_32), cudaMemcpyHostToDevice));
+          d_hp_v[l] = d_p;
+          hp_loaded_bytes += n * sizeof(block_q8_32);
+        }
       }
       read_exact(f_gpu.get(), tmp_ffn.get(), sizeof(GPUFFNWeights), 1, gpu_path);
       read_exact(f_cpu.get(), tmp_packets.data(), sizeof(NeuronPacket), D_FFN_CPU_SLICE, cpu_path);
-      read_exact(f_cd.get(), tmp_cd.data(), sizeof(block_q4_K), (size_t)D_MODEL * BLOCKS_CPU_SLICE, cd_path);
+      read_exact(f_cd.get(), tmp_cd.data(), sizeof(block_qw), (size_t)D_MODEL * BLOCKS_CPU_SLICE, cd_path);
 
       // Assemble full 17,408-neuron FFN: [hot (12800); cold (4608)].
       std::memcpy(tmp_full->w_gate, tmp_ffn->w_gate_gpu, sizeof(tmp_ffn->w_gate_gpu));
@@ -627,18 +655,29 @@ void Engine::Impl::load_weights(const std::string& dir) {
       std::memcpy(tmp_full->w_up, tmp_ffn->w_up_gpu, sizeof(tmp_ffn->w_up_gpu));
       for (int j = 0; j < D_FFN_CPU_SLICE; ++j) {
         std::memcpy(tmp_full->w_up + (size_t)(D_FFN_GPU_SLICE + j) * BLOCKS_PER_COL, tmp_packets[j].w_up_row,
-                    BLOCKS_PER_COL * sizeof(block_q4_K));
+                    BLOCKS_PER_COL * sizeof(block_qw));
       }
       for (int r = 0; r < D_MODEL; ++r) {
-        block_q4_K* dst = tmp_full->w_down + (size_t)r * BLOCKS_FULL_FFN;
-        std::memcpy(dst, tmp_ffn->w_down_gpu + (size_t)r * BLOCKS_GPU_SLICE, BLOCKS_GPU_SLICE * sizeof(block_q4_K));
-        std::memcpy(dst + BLOCKS_GPU_SLICE, tmp_cd.data() + (size_t)r * BLOCKS_CPU_SLICE, BLOCKS_CPU_SLICE * sizeof(block_q4_K));
+        block_qw* dst = tmp_full->w_down + (size_t)r * BLOCKS_FULL_FFN;
+        std::memcpy(dst, tmp_ffn->w_down_gpu + (size_t)r * BLOCKS_GPU_SLICE, BLOCKS_GPU_SLICE * sizeof(block_qw));
+        std::memcpy(dst + BLOCKS_GPU_SLICE, tmp_cd.data() + (size_t)r * BLOCKS_CPU_SLICE, BLOCKS_CPU_SLICE * sizeof(block_qw));
       }
       CUDA_CHECK(cudaMalloc(&d_full_ffn_layers[l], sizeof(GPUFullFFNWeights)));
       CUDA_CHECK(cudaMemcpy(d_full_ffn_layers[l], tmp_full.get(), sizeof(GPUFullFFNWeights), cudaMemcpyHostToDevice));
+      if (f_hp && (l % 2 == 0)) {
+        const size_t n = (size_t)D_MODEL * BLOCKS_FULL_FFN;
+        std::vector<block_q8_32> buf(n);
+        read_exact(f_hp.get(), buf.data(), sizeof(block_q8_32), n, hp_path);
+        block_q8_32* d_p = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_p, n * sizeof(block_q8_32)));
+        CUDA_CHECK(cudaMemcpy(d_p, buf.data(), n * sizeof(block_q8_32), cudaMemcpyHostToDevice));
+        d_hp_down[l] = d_p;
+        hp_loaded_bytes += n * sizeof(block_q8_32);
+      }
     }
     const auto t_load1 = std::chrono::high_resolution_clock::now();
-    fprintf(stderr, "[engine 1/2] 64-layer full-VRAM weights into 2 GPUs (split %d/%d): %.2f s\n", split_layer, N_LAYERS - split_layer,
+    fprintf(stderr, "[engine 1/2] 64-layer %s full-VRAM weights into 2 GPUs (split %d/%d%s): %.2f s\n", QWEN38_QUANT_NAME, split_layer,
+            N_LAYERS - split_layer, hp_loaded_bytes ? ", +Q8_32 overlay" : "",
             std::chrono::duration<double>(t_load1 - t_ram0).count());
   }
 
@@ -646,11 +685,23 @@ void Engine::Impl::load_weights(const std::string& dir) {
   CUDA_CHECK(cudaSetDevice(head_dev));
   {
     const std::string path = dir + "/qwen38_lm_head.bin";
-    FilePtr f = open_file(path, (size_t)VOCAB_SIZE * BLOCKS_PER_COL * sizeof(block_q4_K));
-    std::vector<block_q4_K> lm_head((size_t)VOCAB_SIZE * BLOCKS_PER_COL);
-    read_exact(f.get(), lm_head.data(), sizeof(block_q4_K), lm_head.size(), path);
-    CUDA_CHECK(cudaMalloc(&d_lm_head_qw, lm_head.size() * sizeof(block_q4_K)));
-    CUDA_CHECK(cudaMemcpy(d_lm_head_qw, lm_head.data(), lm_head.size() * sizeof(block_q4_K), cudaMemcpyHostToDevice));
+    const size_t n_blocks = (size_t)VOCAB_SIZE * BLOCKS_PER_COL;
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) throw std::runtime_error("cannot stat " + path);
+    if ((size_t)st.st_size == n_blocks * sizeof(block_q8_32)) {
+      FilePtr f = open_file(path, n_blocks * sizeof(block_q8_32));
+      std::vector<block_q8_32> lm_head(n_blocks);
+      read_exact(f.get(), lm_head.data(), sizeof(block_q8_32), n_blocks, path);
+      CUDA_CHECK(cudaMalloc(&d_lm_head_q8, n_blocks * sizeof(block_q8_32)));
+      CUDA_CHECK(cudaMemcpy(d_lm_head_q8, lm_head.data(), n_blocks * sizeof(block_q8_32), cudaMemcpyHostToDevice));
+      fprintf(stderr, "[engine head] lm_head loaded as Q8_32 (%.2f GiB)\n", n_blocks * sizeof(block_q8_32) / (1024.0 * 1024.0 * 1024.0));
+    } else {
+      FilePtr f = open_file(path, n_blocks * sizeof(block_qw));
+      std::vector<block_qw> lm_head(n_blocks);
+      read_exact(f.get(), lm_head.data(), sizeof(block_qw), n_blocks, path);
+      CUDA_CHECK(cudaMalloc(&d_lm_head_qw, n_blocks * sizeof(block_qw)));
+      CUDA_CHECK(cudaMemcpy(d_lm_head_qw, lm_head.data(), n_blocks * sizeof(block_qw), cudaMemcpyHostToDevice));
+    }
   }
   {
     const std::string path = dir + "/qwen38_embed_tokens.bin";
@@ -969,7 +1020,10 @@ void Engine::Impl::compute_draft_logits(float* d_hidden, const float* d_norm_w) 
   CUDA_CHECK(cudaSetDevice(head_dev));
   cudaStream_t hs = head_stream();
   cuda_rmsnorm_and_quant_q8K_kernel<<<1, 256, 0, hs>>>(d_hidden, d_norm_w, d_x_norm, d_x_q8);
-  cuda_matvec_qw_kernel<BLOCKS_PER_COL><<<kDraftVocab / 8, 256, 0, hs>>>(d_lm_head_qw, d_x_q8, d_logits, kDraftVocab, false);
+  if (d_lm_head_q8)
+    cuda_matvec_qw_kernel<BLOCKS_PER_COL><<<kDraftVocab / 8, 256, 0, hs>>>(d_lm_head_q8, d_x_q8, d_logits, kDraftVocab, false);
+  else
+    cuda_matvec_qw_kernel<BLOCKS_PER_COL><<<kDraftVocab / 8, 256, 0, hs>>>(d_lm_head_qw, d_x_q8, d_logits, kDraftVocab, false);
 }
 
 // Logits of every slot of the batch just run, reading the LM head once. Each slot's values are
@@ -979,7 +1033,10 @@ void Engine::Impl::compute_slot_logits() {
   cudaStream_t hs = head_stream();
   const SpecBuffers& sb = head_spec();
   cuda_rmsnorm_and_quant_q8K_batch_kernel<<<N_SPEC_DRAFT, 256, 0, hs>>>(sb.x, d_final_norm_1pw, SlotPtrs<float>{}, sb.x_q8);
-  launch_matvec_qw_batch<BLOCKS_PER_COL>(hs, d_lm_head_qw, sb.x_q8, slot_logits, VOCAB_SIZE);
+  if (d_lm_head_q8)
+    launch_matvec_qw_batch<BLOCKS_PER_COL>(hs, d_lm_head_q8, sb.x_q8, slot_logits, VOCAB_SIZE);
+  else
+    launch_matvec_qw_batch<BLOCKS_PER_COL>(hs, d_lm_head_qw, sb.x_q8, slot_logits, VOCAB_SIZE);
 }
 
 int Engine::Impl::argmax_logits(const float* d_l, int limit) {
@@ -1024,16 +1081,33 @@ Distribution Engine::Impl::distribution_from_logits(float* d_l, int limit, const
 
   if (params.greedy()) return {{argmax_logits(d_l, limit), 1.0}};
 
-  const int k = params.candidate_count();
-  cuda_topk_slices_kernel<<<kTopkSlices, 256, 0, hs>>>(d_l, limit, k, d_topk_cand_vals, d_topk_cand_ids);
-  cuda_topk_merge_kernel<<<1, 256, 0, hs>>>(d_topk_cand_vals, d_topk_cand_ids, k, d_topk_vals, d_topk_ids);
-  std::vector<float> vals(k);
-  std::vector<int> ids(k);
-  CUDA_CHECK(cudaMemcpyAsync(vals.data(), d_topk_vals, k * sizeof(float), cudaMemcpyDeviceToHost, hs));
-  CUDA_CHECK(cudaMemcpyAsync(ids.data(), d_topk_ids, k * sizeof(int), cudaMemcpyDeviceToHost, hs));
+  if (params.uses_fast_topk()) {
+    const int k = params.top_k;
+    cuda_topk_slices_kernel<<<kTopkSlices, 256, 0, hs>>>(d_l, limit, k, d_topk_cand_vals, d_topk_cand_ids);
+    cuda_topk_merge_kernel<<<1, 256, 0, hs>>>(d_topk_cand_vals, d_topk_cand_ids, k, d_topk_vals, d_topk_ids);
+    std::vector<float> vals(k);
+    std::vector<int> ids(k);
+    CUDA_CHECK(cudaMemcpyAsync(vals.data(), d_topk_vals, k * sizeof(float), cudaMemcpyDeviceToHost, hs));
+    CUDA_CHECK(cudaMemcpyAsync(ids.data(), d_topk_ids, k * sizeof(int), cudaMemcpyDeviceToHost, hs));
+    CUDA_CHECK(cudaStreamSynchronize(hs));
+    std::vector<Candidate> candidates(k);
+    for (int i = 0; i < k; ++i) candidates[i] = {ids[i], vals[i]};
+    return warp(candidates, params);
+  }
+
+  // Unrestricted top_k (top_k == 0 or top_k > 64): exact full-vocab selection on host.
+  std::vector<float> host_logits(limit);
+  CUDA_CHECK(cudaMemcpyAsync(host_logits.data(), d_l, (size_t)limit * sizeof(float), cudaMemcpyDeviceToHost, hs));
   CUDA_CHECK(cudaStreamSynchronize(hs));
-  std::vector<Candidate> candidates(k);
-  for (int i = 0; i < k; ++i) candidates[i] = {ids[i], vals[i]};
+  std::vector<Candidate> candidates(limit);
+  for (int i = 0; i < limit; ++i) candidates[i] = {i, host_logits[i]};
+  const int k = (params.top_k == 0 || params.top_k > limit) ? limit : params.top_k;
+  auto cmp = [](const Candidate& a, const Candidate& b) { return a.logit > b.logit; };
+  if (k < limit) {
+    std::nth_element(candidates.begin(), candidates.begin() + k, candidates.end(), cmp);
+    candidates.resize(k);
+  }
+  std::sort(candidates.begin(), candidates.end(), cmp);
   return warp(candidates, params);
 }
 
@@ -1061,16 +1135,19 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
     for (int l = 0; l < split_layer; ++l) {
       const bool is_full_attn = ((l + 1) % 4 == 0);
       if (!is_full_attn) {
-        launch_deltanet_layer_batch(stream_main, d_deltanet_layers[l], spec, deltanet, dn_idx++);
+        launch_deltanet_layer_batch(stream_main, d_deltanet_layers[l], spec, deltanet, dn_idx++, d_hp_qkv[l]);
       } else {
-        launch_full_attn_layer_batch(stream_main, d_fullattn_layers[l], spec, *kv, fa_idx++, pos);
+        launch_full_attn_layer_batch(stream_main, d_fullattn_layers[l], spec, *kv, fa_idx++, pos, d_hp_v[l]);
       }
       const GPUFullFFNWeights* wf = d_full_ffn_layers[l];
       const float* post_norm_w = is_full_attn ? d_fullattn_layers[l]->post_attn_layernorm : d_deltanet_layers[l]->post_attn_layernorm;
       cuda_rmsnorm_and_quant_q8K_batch_kernel<<<N_SPEC_DRAFT, 256, 0, stream_main>>>(spec.x, post_norm_w, SlotPtrs<float>{}, spec.x_q8);
       launch_ffn_gpu_full_batch_kernel(stream_main, wf->w_gate, wf->w_up, spec.x_q8, spec.mid);
       cuda_quantize_vec_to_q8K_batch_kernel<<<dim3(BLOCKS_FULL_FFN, N_SPEC_DRAFT), 32, 0, stream_main>>>(spec.mid, spec.mid_q8);
-      launch_matvec_qw_batch<BLOCKS_FULL_FFN>(stream_main, wf->w_down, spec.mid_q8, spec.x, D_MODEL, true);
+      if (d_hp_down[l])
+        launch_matvec_qw_batch<BLOCKS_FULL_FFN>(stream_main, d_hp_down[l], spec.mid_q8, spec.x, D_MODEL, true);
+      else
+        launch_matvec_qw_batch<BLOCKS_FULL_FFN>(stream_main, wf->w_down, spec.mid_q8, spec.x, D_MODEL, true);
       stats.layer_dispatches++;
     }
     // Single 80 KB activation transfer GPU 0 -> GPU 1.
@@ -1085,9 +1162,9 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
     for (int l = split_layer; l < N_LAYERS; ++l) {
       const bool is_full_attn = ((l + 1) % 4 == 0);
       if (!is_full_attn) {
-        launch_deltanet_layer_batch(stream_g1, d_deltanet_layers[l], spec_g1, deltanet_g1, dn_idx++);
+        launch_deltanet_layer_batch(stream_g1, d_deltanet_layers[l], spec_g1, deltanet_g1, dn_idx++, d_hp_qkv[l]);
       } else {
-        launch_full_attn_layer_batch(stream_g1, d_fullattn_layers[l], spec_g1, *kv_g1, fa_idx++, pos);
+        launch_full_attn_layer_batch(stream_g1, d_fullattn_layers[l], spec_g1, *kv_g1, fa_idx++, pos, d_hp_v[l]);
       }
       const GPUFullFFNWeights* wf = d_full_ffn_layers[l];
       const float* post_norm_w = is_full_attn ? d_fullattn_layers[l]->post_attn_layernorm : d_deltanet_layers[l]->post_attn_layernorm;
@@ -1095,7 +1172,10 @@ void Engine::Impl::run_speculative_batch(const int pos[N_SPEC_DRAFT], const int 
                                                                                    spec_g1.x_q8);
       launch_ffn_gpu_full_batch_kernel(stream_g1, wf->w_gate, wf->w_up, spec_g1.x_q8, spec_g1.mid);
       cuda_quantize_vec_to_q8K_batch_kernel<<<dim3(BLOCKS_FULL_FFN, N_SPEC_DRAFT), 32, 0, stream_g1>>>(spec_g1.mid, spec_g1.mid_q8);
-      launch_matvec_qw_batch<BLOCKS_FULL_FFN>(stream_g1, wf->w_down, spec_g1.mid_q8, spec_g1.x, D_MODEL, true);
+      if (d_hp_down[l])
+        launch_matvec_qw_batch<BLOCKS_FULL_FFN>(stream_g1, d_hp_down[l], spec_g1.mid_q8, spec_g1.x, D_MODEL, true);
+      else
+        launch_matvec_qw_batch<BLOCKS_FULL_FFN>(stream_g1, wf->w_down, spec_g1.mid_q8, spec_g1.x, D_MODEL, true);
       stats.layer_dispatches++;
     }
     return;
@@ -1352,16 +1432,19 @@ void Engine::Impl::run_speculative_multi(int S, const int slot_ids[], const int 
   for (int l = 0; l < split_layer; ++l) {
     const bool is_full_attn = ((l + 1) % 4 == 0);
     if (!is_full_attn) {
-      launch_deltanet_layer_multi(stream_main, d_deltanet_layers[l], mspec0, dn0_ptrs, S, dn_idx++);
+      launch_deltanet_layer_multi(stream_main, d_deltanet_layers[l], mspec0, dn0_ptrs, S, dn_idx++, d_hp_qkv[l]);
     } else {
-      launch_full_attn_layer_multi(stream_main, d_fullattn_layers[l], mspec0, kv0_ptrs, S, fa_idx++, pos);
+      launch_full_attn_layer_multi(stream_main, d_fullattn_layers[l], mspec0, kv0_ptrs, S, fa_idx++, pos, d_hp_v[l]);
     }
     const GPUFullFFNWeights* wf = d_full_ffn_layers[l];
     const float* post_norm_w = is_full_attn ? d_fullattn_layers[l]->post_attn_layernorm : d_deltanet_layers[l]->post_attn_layernorm;
     cuda_rmsnorm_and_quant_q8K_multi_kernel<<<n_tok, 256, 0, stream_main>>>(mspec0.x, post_norm_w, BatchPtrs<float>{}, mspec0.x_q8);
     launch_ffn_gpu_full_multi_kernel(stream_main, wf->w_gate, wf->w_up, mspec0.x_q8, mspec0.mid, S);
     cuda_quantize_vec_to_q8K_multi_kernel<<<dim3(BLOCKS_FULL_FFN, n_tok), 32, 0, stream_main>>>(mspec0.mid, mspec0.mid_q8);
-    launch_matvec_qw_multi<BLOCKS_FULL_FFN>(stream_main, wf->w_down, mspec0.mid_q8, mspec0.x, D_MODEL, S, true);
+    if (d_hp_down[l])
+      launch_matvec_qw_multi<BLOCKS_FULL_FFN>(stream_main, d_hp_down[l], mspec0.mid_q8, mspec0.x, D_MODEL, S, true);
+    else
+      launch_matvec_qw_multi<BLOCKS_FULL_FFN>(stream_main, wf->w_down, mspec0.mid_q8, mspec0.x, D_MODEL, S, true);
     stats.layer_dispatches++;
   }
   CUDA_CHECK(cudaMemcpyPeerAsync(d_mspec_x_g1, 1, d_mspec_x_g0, 0, (size_t)n_tok * D_MODEL * sizeof(float), stream_main));
@@ -1375,20 +1458,26 @@ void Engine::Impl::run_speculative_multi(int S, const int slot_ids[], const int 
   for (int l = split_layer; l < N_LAYERS; ++l) {
     const bool is_full_attn = ((l + 1) % 4 == 0);
     if (!is_full_attn) {
-      launch_deltanet_layer_multi(stream_g1, d_deltanet_layers[l], mspec1, dn1_ptrs, S, dn_idx++);
+      launch_deltanet_layer_multi(stream_g1, d_deltanet_layers[l], mspec1, dn1_ptrs, S, dn_idx++, d_hp_qkv[l]);
     } else {
-      launch_full_attn_layer_multi(stream_g1, d_fullattn_layers[l], mspec1, kv1_ptrs, S, fa_idx++, pos);
+      launch_full_attn_layer_multi(stream_g1, d_fullattn_layers[l], mspec1, kv1_ptrs, S, fa_idx++, pos, d_hp_v[l]);
     }
     const GPUFullFFNWeights* wf = d_full_ffn_layers[l];
     const float* post_norm_w = is_full_attn ? d_fullattn_layers[l]->post_attn_layernorm : d_deltanet_layers[l]->post_attn_layernorm;
     cuda_rmsnorm_and_quant_q8K_multi_kernel<<<n_tok, 256, 0, stream_g1>>>(mspec1.x, post_norm_w, BatchPtrs<float>{}, mspec1.x_q8);
     launch_ffn_gpu_full_multi_kernel(stream_g1, wf->w_gate, wf->w_up, mspec1.x_q8, mspec1.mid, S);
     cuda_quantize_vec_to_q8K_multi_kernel<<<dim3(BLOCKS_FULL_FFN, n_tok), 32, 0, stream_g1>>>(mspec1.mid, mspec1.mid_q8);
-    launch_matvec_qw_multi<BLOCKS_FULL_FFN>(stream_g1, wf->w_down, mspec1.mid_q8, mspec1.x, D_MODEL, S, true);
+    if (d_hp_down[l])
+      launch_matvec_qw_multi<BLOCKS_FULL_FFN>(stream_g1, d_hp_down[l], mspec1.mid_q8, mspec1.x, D_MODEL, S, true);
+    else
+      launch_matvec_qw_multi<BLOCKS_FULL_FFN>(stream_g1, wf->w_down, mspec1.mid_q8, mspec1.x, D_MODEL, S, true);
     stats.layer_dispatches++;
   }
   cuda_rmsnorm_and_quant_q8K_multi_kernel<<<n_tok, 256, 0, stream_g1>>>(mspec1.x, d_final_norm_1pw, BatchPtrs<float>{}, mspec1.x_q8);
-  launch_matvec_qw_multi<BLOCKS_PER_COL>(stream_g1, d_lm_head_qw, mspec1.x_q8, mslot_logits, VOCAB_SIZE, S);
+  if (d_lm_head_q8)
+    launch_matvec_qw_multi<BLOCKS_PER_COL>(stream_g1, d_lm_head_q8, mspec1.x_q8, mslot_logits, VOCAB_SIZE, S);
+  else
+    launch_matvec_qw_multi<BLOCKS_PER_COL>(stream_g1, d_lm_head_qw, mspec1.x_q8, mslot_logits, VOCAB_SIZE, S);
 }
 
 void Engine::Impl::scheduler_loop() {
@@ -1563,7 +1652,10 @@ void Engine::Impl::scheduler_loop() {
                                  mspec1.slice(0), kvs, mtp_pos, h_out, mtp_kv_layer());
           cuda_rmsnorm_and_quant_q8K_batch_kernel<<<N_SPEC_DRAFT, 256, 0, stream_g1>>>(h_out, d_mtp_norm_1pw, SlotPtrs<float>{},
                                                                                        mspec1.x_q8.slice(0));
-          launch_matvec_qw_batch<BLOCKS_PER_COL>(stream_g1, d_lm_head_qw, mspec1.x_q8.slice(0), mslot_logits.slice(0), kDraftVocab, false);
+          if (d_lm_head_q8)
+            launch_matvec_qw_batch<BLOCKS_PER_COL>(stream_g1, d_lm_head_q8, mspec1.x_q8.slice(0), mslot_logits.slice(0), kDraftVocab, false);
+          else
+            launch_matvec_qw_batch<BLOCKS_PER_COL>(stream_g1, d_lm_head_qw, mspec1.x_q8.slice(0), mslot_logits.slice(0), kDraftVocab, false);
           const int draft_lim = std::min(kDraftVocab, options.vocab_limit);
           for (int i = 0; i < S; ++i) {
             proposal[i][t] = distribution_from_logits(mslot_logits[i], draft_lim, active[i].job->sampling, nullptr);
@@ -2053,8 +2145,8 @@ std::unique_ptr<Engine> Engine::load(const std::string& repacked_dir, const Engi
       const size_t emb_b = has_mtp ? (size_t)B * D_MODEL * 2 : 0;
       const size_t cold_b =
           is_full_ffn ? 0
-                      : 2 * ((size_t)D_FFN_CPU_SLICE * BLOCKS_PER_COL * sizeof(block_q4_K) +
-                             (size_t)D_MODEL * BLOCKS_CPU_SLICE * sizeof(block_q4_K));
+                      : 2 * ((size_t)D_FFN_CPU_SLICE * BLOCKS_PER_COL * sizeof(block_qw) +
+                             (size_t)D_MODEL * BLOCKS_CPU_SLICE * sizeof(block_qw));
       const size_t conv_b = (size_t)((B + 63) / 64) * DELTANET_QKV_DIM * (CONV_KERNEL - 1) * sizeof(float);
       const size_t attn_b = (size_t)B * ATTN_Q_HEADS * 2 * sizeof(float) + 2 * (size_t)4096 * sizeof(KvPos);
       return (size_t)B * (D_MODEL * 4 + (kXqMaxK + kXqMaxK / QK_K * 4 + kXqMaxK / 32 * 4) + ATTN_QZ_DIM * 4 + DELTANET_Z_DIM * 4 +
@@ -2154,6 +2246,9 @@ std::unique_ptr<Engine> Engine::load(const std::string& repacked_dir, const Engi
                      impl->deltanet.state,
                      impl->deltanet.hist,
                      impl->d_full_ffn_layers.data(),
+                     impl->d_hp_qkv.data(),
+                     impl->d_hp_v.data(),
+                     impl->d_hp_down.data(),
                      /*device=*/0,
                      /*layer_lo=*/0,
                      /*layer_hi=*/impl->split_layer,
@@ -2171,6 +2266,9 @@ std::unique_ptr<Engine> Engine::load(const std::string& repacked_dir, const Engi
                      impl->deltanet_g1.state,
                      impl->deltanet_g1.hist,
                      impl->d_full_ffn_layers.data(),
+                     impl->d_hp_qkv.data(),
+                     impl->d_hp_v.data(),
+                     impl->d_hp_down.data(),
                      /*device=*/1,
                      /*layer_lo=*/impl->split_layer,
                      /*layer_hi=*/N_LAYERS,
@@ -2246,6 +2344,86 @@ ConcurrentOutcome Engine::run_concurrent(const std::vector<int>& prompt, int max
 }
 std::vector<TokenScore> Engine::score(const std::vector<int>& continuation, const std::vector<std::vector<int>>& probes) {
   return impl_->score(continuation, probes);
+}
+ImatrixData Engine::collect_imatrix(const std::vector<std::vector<int>>& chunks) {
+  ImatrixData out;
+  out.allocate();
+  auto alloc_stage = [](int dev, int lo, int hi, const float* d_fn_w) {
+    ImatrixDevice im{};
+    im.layer_lo = lo;
+    const size_t nl = static_cast<size_t>(hi - lo);
+    CUDA_CHECK(cudaSetDevice(dev));
+    CUDA_CHECK(cudaMalloc(&im.in_norm, nl * D_MODEL * sizeof(double)));
+    CUDA_CHECK(cudaMalloc(&im.attn_out, nl * DELTANET_Z_DIM * sizeof(double)));
+    CUDA_CHECK(cudaMalloc(&im.post_norm, nl * D_MODEL * sizeof(double)));
+    CUDA_CHECK(cudaMalloc(&im.mlp_mid, nl * D_FFN * sizeof(double)));
+    CUDA_CHECK(cudaMemset(im.in_norm, 0, nl * D_MODEL * sizeof(double)));
+    CUDA_CHECK(cudaMemset(im.attn_out, 0, nl * DELTANET_Z_DIM * sizeof(double)));
+    CUDA_CHECK(cudaMemset(im.post_norm, 0, nl * D_MODEL * sizeof(double)));
+    CUDA_CHECK(cudaMemset(im.mlp_mid, 0, nl * D_FFN * sizeof(double)));
+    if (d_fn_w) {
+      CUDA_CHECK(cudaMalloc(&im.final_norm, D_MODEL * sizeof(double)));
+      CUDA_CHECK(cudaMemset(im.final_norm, 0, D_MODEL * sizeof(double)));
+      im.d_final_norm_w = d_fn_w;
+    }
+    return im;
+  };
+  auto free_stage = [](int dev, ImatrixDevice& im) {
+    CUDA_CHECK(cudaSetDevice(dev));
+    cudaFree(im.in_norm);
+    cudaFree(im.attn_out);
+    cudaFree(im.post_norm);
+    cudaFree(im.mlp_mid);
+    if (im.final_norm) cudaFree(im.final_norm);
+  };
+  auto copy_stage = [&](int dev, const ImatrixDevice& im, int lo, int hi) {
+    const size_t nl = static_cast<size_t>(hi - lo);
+    CUDA_CHECK(cudaSetDevice(dev));
+    CUDA_CHECK(cudaMemcpy(out.in_norm.data() + (size_t)lo * D_MODEL, im.in_norm, nl * D_MODEL * sizeof(double), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(
+        cudaMemcpy(out.attn_out.data() + (size_t)lo * DELTANET_Z_DIM, im.attn_out, nl * DELTANET_Z_DIM * sizeof(double), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(
+        cudaMemcpy(out.post_norm.data() + (size_t)lo * D_MODEL, im.post_norm, nl * D_MODEL * sizeof(double), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(out.mlp_mid.data() + (size_t)lo * D_FFN, im.mlp_mid, nl * D_FFN * sizeof(double), cudaMemcpyDeviceToHost));
+    if (im.final_norm) {
+      CUDA_CHECK(cudaMemcpy(out.final_norm.data(), im.final_norm, D_MODEL * sizeof(double), cudaMemcpyDeviceToHost));
+    }
+  };
+
+  ImatrixDevice im0{}, im1{};
+  if (impl_->num_gpus == 2) {
+    im0 = alloc_stage(0, 0, impl_->split_layer, nullptr);
+    im1 = alloc_stage(1, impl_->split_layer, N_LAYERS, impl_->d_final_norm_1pw);
+    impl_->prefiller->set_imatrix(&im0);
+    impl_->prefiller_g1->set_imatrix(&im1);
+  } else {
+    im0 = alloc_stage(0, 0, N_LAYERS, impl_->d_final_norm_1pw);
+    impl_->prefiller->set_imatrix(&im0);
+  }
+
+  for (size_t ci = 0; ci < chunks.size(); ++ci) {
+    if (chunks[ci].size() < 2) continue;
+    impl_->reset_sequence();
+    impl_->prepare(chunks[ci], nullptr);
+    out.n_tokens += static_cast<uint64_t>(chunks[ci].size() - 1);
+    if ((ci + 1) % 16 == 0 || ci + 1 == chunks.size()) {
+      std::fprintf(stderr, "[imatrix] chunk %zu/%zu (%llu tokens)\n", ci + 1, chunks.size(),
+                   static_cast<unsigned long long>(out.n_tokens));
+    }
+  }
+
+  impl_->prefiller->set_imatrix(nullptr);
+  if (impl_->num_gpus == 2) {
+    impl_->prefiller_g1->set_imatrix(nullptr);
+    copy_stage(0, im0, 0, impl_->split_layer);
+    copy_stage(1, im1, impl_->split_layer, N_LAYERS);
+    free_stage(0, im0);
+    free_stage(1, im1);
+  } else {
+    copy_stage(0, im0, 0, N_LAYERS);
+    free_stage(0, im0);
+  }
+  return out;
 }
 const EngineStats& Engine::stats() const {
   return impl_->stats;

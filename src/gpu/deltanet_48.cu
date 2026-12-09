@@ -217,10 +217,13 @@ void launch_deltanet_replay(cudaStream_t stream, const DeltaNetState& dn, int sl
 }
 
 void launch_deltanet_layer_batch(cudaStream_t stream, const GPUDeltaNetWeights* w_dn, const SpecBuffers& b, const DeltaNetState& dn,
-                                 int dn_idx) {
+                                 int dn_idx, const block_q8_32* hp_qkv) {
   cuda_rmsnorm_and_quant_q8K_batch_kernel<<<N_SPEC_DRAFT, 256, 0, stream>>>(b.x, w_dn->input_layernorm, b.x_norm, b.x_q8);
 
-  launch_matvec_qw_batch<BLOCKS_PER_COL>(stream, w_dn->in_proj_qkv, b.x_q8, b.qkv, DELTANET_QKV_DIM);
+  if (hp_qkv)
+    launch_matvec_qw_batch<BLOCKS_PER_COL>(stream, hp_qkv, b.x_q8, b.qkv, DELTANET_QKV_DIM);
+  else
+    launch_matvec_qw_batch<BLOCKS_PER_COL>(stream, w_dn->in_proj_qkv, b.x_q8, b.qkv, DELTANET_QKV_DIM);
   launch_matvec_qw_batch<BLOCKS_PER_COL>(stream, w_dn->in_proj_z, b.x_q8, b.z, DELTANET_Z_DIM);
 
   cuda_deltanet_conv_prep_batch_kernel<<<DELTANET_QKV_DIM / 128, 128, 0, stream>>>(w_dn->conv1d_weight, b.qkv, dn,
@@ -233,11 +236,14 @@ void launch_deltanet_layer_batch(cudaStream_t stream, const GPUDeltaNetWeights* 
 }
 
 void launch_deltanet_layer_multi(cudaStream_t stream, const GPUDeltaNetWeights* w_dn, const MultiSpecBuffers& b,
-                                 const DeltaNetState* const dns[], int n_sessions, int dn_idx) {
+                                 const DeltaNetState* const dns[], int n_sessions, int dn_idx, const block_q8_32* hp_qkv) {
   const int n_tok = n_sessions * N_SPEC_DRAFT;
   cuda_rmsnorm_and_quant_q8K_multi_kernel<<<n_tok, 256, 0, stream>>>(b.x, w_dn->input_layernorm, b.x_norm, b.x_q8);
 
-  launch_matvec_qw_multi<BLOCKS_PER_COL>(stream, w_dn->in_proj_qkv, b.x_q8, b.qkv, DELTANET_QKV_DIM, n_sessions);
+  if (hp_qkv)
+    launch_matvec_qw_multi<BLOCKS_PER_COL>(stream, hp_qkv, b.x_q8, b.qkv, DELTANET_QKV_DIM, n_sessions);
+  else
+    launch_matvec_qw_multi<BLOCKS_PER_COL>(stream, w_dn->in_proj_qkv, b.x_q8, b.qkv, DELTANET_QKV_DIM, n_sessions);
   launch_matvec_qw_multi<BLOCKS_PER_COL>(stream, w_dn->in_proj_z, b.x_q8, b.z, DELTANET_Z_DIM, n_sessions);
 
   for (int s = 0; s < n_sessions; ++s) {

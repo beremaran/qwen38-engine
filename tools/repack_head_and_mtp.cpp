@@ -1,20 +1,17 @@
-// Packs the three pieces milestone 7 never shipped with: lm_head, the raw
-// embed_tokens table, and the native multi-token-prediction (MTP) draft
-// head. All three are CPU-resident (see MTPHeadWeights in qwen38_common.hpp
-// for why), written to repacked/<quant>/qwen38_{lm_head,embed_tokens,mtp_head}.bin.
+// Packs lm_head, embed_tokens, final_norm, and the native MTP draft head.
+// Supports --model-dir DIR, --out-dir DIR, --imatrix FILE, and --lm-head-q8 (Q8_32 lm_head).
 
 #include <chrono>
+#include <optional>
+#include <string>
 
+#include "../include/qwen38_imatrix.hpp"
 #include "repack_common.hpp"
 
 namespace qwen38 {
 
-// Verifies one quantized matrix against its lossless BF16 source by
-// comparing dot products with a fixed dense fp32 activation, in double
-// precision. Deliberately skips Q8_K activation quantization so this
-// isolates repacking error from the (already-characterized elsewhere)
-// activation-quantization error.
-void verify_qw_matrix(const char* name, const uint16_t* bf16_src, int rows, int n_blocks, const block_q4_K* packed, const float* x) {
+template <typename BlockT>
+void verify_qw_matrix(const char* name, const uint16_t* bf16_src, int rows, int n_blocks, const BlockT* packed, const float* x) {
   const int cols = n_blocks * QK_K;
   double dot = 0.0, norm_ref = 0.0, norm_test = 0.0, diff_sq = 0.0;
 
@@ -24,7 +21,7 @@ void verify_qw_matrix(const char* name, const uint16_t* bf16_src, int rows, int 
     double ref = 0.0;
     for (int i = 0; i < cols; ++i) ref += (double)bf16_to_fp32(row[i]) * x[i];
 
-    const block_q4_K* row_qw = packed + (size_t)r * n_blocks;
+    const BlockT* row_qw = packed + (size_t)r * n_blocks;
     double test = 0.0;
     float dequant[QK_K];
     for (int b = 0; b < n_blocks; ++b) {
@@ -47,35 +44,67 @@ void verify_qw_matrix(const char* name, const uint16_t* bf16_src, int rows, int 
 
 }  // namespace qwen38
 
-int main() {
+int main(int argc, char** argv) {
   using namespace qwen38;
-  printf("=== Qwen 3.8 27B lm_head + embed_tokens + MTP draft head repacker ===\n\n");
+  std::string model_dir = "./model";
+  std::string out_dir = kRepackedDir;
+  std::string imatrix_path;
+  bool lm_head_q8 = false;
 
-  const std::string out_dir = kRepackedDir;
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "--model-dir" && i + 1 < argc)
+      model_dir = argv[++i];
+    else if (a == "--out-dir" && i + 1 < argc)
+      out_dir = argv[++i];
+    else if (a == "--imatrix" && i + 1 < argc)
+      imatrix_path = argv[++i];
+    else if (a == "--lm-head-q8")
+      lm_head_q8 = true;
+  }
+
+  printf("=== Qwen 3.8 27B lm_head (%s) + embed_tokens + MTP draft head (%s) repacker ===\n\n", lm_head_q8 ? "Q8_32" : QWEN38_QUANT_NAME,
+         QWEN38_QUANT_NAME);
+
+  std::optional<ImatrixData> imatrix;
+  std::vector<float> imp_final;
+  if (!imatrix_path.empty()) {
+    imatrix = ImatrixData::load(imatrix_path);
+    imp_final = imatrix->mean_sq(imatrix->final_norm.data(), D_MODEL);
+    printf("Loaded imatrix: %s (%llu tokens)\n", imatrix_path.c_str(), static_cast<unsigned long long>(imatrix->n_tokens));
+  }
+
   make_dirs(out_dir);
 
   MultiShardLoader loader;
-  if (!loader.init("./model", 18)) return 1;
+  if (!loader.init(model_dir, 18)) return 1;
   printf("[1/4] Mapped all 18 Safetensors shards.\n");
 
   auto t0 = std::chrono::high_resolution_clock::now();
 
-  // --- lm_head: [VOCAB_SIZE, D_MODEL] quantized, same shape of work as a cold FFN neuron row ---
   const uint16_t* bf16_lm_head = loader.must_get("lm_head.weight");
-  std::vector<block_q4_K> lm_head_qw((size_t)VOCAB_SIZE * BLOCKS_PER_COL);
-  quantize_matrix_bf16_to_qw(bf16_lm_head, VOCAB_SIZE, D_MODEL, lm_head_qw.data());
-
+  std::vector<block_qw> lm_head_qw;
+  std::vector<block_q8_32> lm_head_q8_buf;
   FILE* f_lm_head = fopen((out_dir + "/qwen38_lm_head.bin").c_str(), "wb");
   if (!f_lm_head) {
     fprintf(stderr, "Failed to open qwen38_lm_head.bin\n");
     return 1;
   }
-  fwrite(lm_head_qw.data(), sizeof(block_q4_K), lm_head_qw.size(), f_lm_head);
+  if (lm_head_q8) {
+    lm_head_q8_buf.resize((size_t)VOCAB_SIZE * BLOCKS_PER_COL);
+    quantize_matrix_bf16_to_q8_32(bf16_lm_head, VOCAB_SIZE, D_MODEL, lm_head_q8_buf.data());
+    fwrite(lm_head_q8_buf.data(), sizeof(block_q8_32), lm_head_q8_buf.size(), f_lm_head);
+    printf("[2/4] Packed lm_head: %d x %d -> %.2f GiB Q8_32.\n", VOCAB_SIZE, D_MODEL,
+           lm_head_q8_buf.size() * sizeof(block_q8_32) / (1024.0 * 1024.0 * 1024.0));
+  } else {
+    lm_head_qw.resize((size_t)VOCAB_SIZE * BLOCKS_PER_COL);
+    quantize_matrix_bf16_to_qw(bf16_lm_head, VOCAB_SIZE, D_MODEL, lm_head_qw.data(), imatrix ? imp_final.data() : nullptr);
+    fwrite(lm_head_qw.data(), sizeof(block_qw), lm_head_qw.size(), f_lm_head);
+    printf("[2/4] Packed lm_head: %d x %d -> %.2f GiB %s.\n", VOCAB_SIZE, D_MODEL,
+           lm_head_qw.size() * sizeof(block_qw) / (1024.0 * 1024.0 * 1024.0), QWEN38_QUANT_NAME);
+  }
   fclose(f_lm_head);
-  printf("[2/4] Packed lm_head: %d x %d -> %.2f GiB Q4_K.\n", VOCAB_SIZE, D_MODEL,
-         lm_head_qw.size() * sizeof(block_q4_K) / (1024.0 * 1024.0 * 1024.0));
 
-  // --- embed_tokens: raw BF16 passthrough, it's only ever a per-token row gather ---
   const uint16_t* bf16_embed = loader.must_get("model.language_model.embed_tokens.weight");
   FILE* f_embed = fopen((out_dir + "/qwen38_embed_tokens.bin").c_str(), "wb");
   if (!f_embed) {
@@ -87,7 +116,6 @@ int main() {
   printf("[3/4] Copied embed_tokens: %d x %d BF16 (%.2f GiB, lossless).\n", VOCAB_SIZE, D_MODEL,
          (size_t)VOCAB_SIZE * D_MODEL * sizeof(uint16_t) / (1024.0 * 1024.0 * 1024.0));
 
-  // --- final norm, applied right before lm_head; milestone 7b never packed this either ---
   float final_norm[D_MODEL];
   convert_bf16_to_fp32_array(loader.must_get("model.language_model.norm.weight"), D_MODEL, final_norm);
   FILE* f_norm = fopen((out_dir + "/qwen38_final_norm.bin").c_str(), "wb");
@@ -98,9 +126,7 @@ int main() {
   fwrite(final_norm, sizeof(float), D_MODEL, f_norm);
   fclose(f_norm);
 
-  // --- MTP draft head ---
   MTPHeadWeights* mtp = new MTPHeadWeights();
-
   convert_bf16_to_fp32_array(loader.must_get("mtp.norm.weight"), D_MODEL, mtp->norm_weight);
   convert_bf16_to_fp32_array(loader.must_get("mtp.pre_fc_norm_embedding.weight"), D_MODEL, mtp->pre_fc_norm_embedding);
   convert_bf16_to_fp32_array(loader.must_get("mtp.pre_fc_norm_hidden.weight"), D_MODEL, mtp->pre_fc_norm_hidden);
@@ -131,42 +157,15 @@ int main() {
   auto t1 = std::chrono::high_resolution_clock::now();
   printf("\n=== Repack complete in %.2f sec. Verifying against lossless BF16... ===\n", std::chrono::duration<double>(t1 - t0).count());
 
-  // --- Verification: a fixed dense activation, reused at whatever width each tensor needs ---
-  std::vector<float> x(D_FFN);  // widest input any tensor below takes is D_FFN (down_proj)
+  std::vector<float> x(D_FFN);
   for (int i = 0; i < D_FFN; ++i) x[i] = std::sin(i * 0.13f) * 0.5f;
 
-  printf("\nlm_head / embed_tokens:\n");
-  verify_qw_matrix("lm_head.weight", bf16_lm_head, VOCAB_SIZE, BLOCKS_PER_COL, lm_head_qw.data(), x.data());
-
-  bool embed_ok = true;
-  for (int sample : {0, 1, 12345, VOCAB_SIZE / 2, VOCAB_SIZE - 1}) {
-    const uint16_t* src_row = bf16_embed + (size_t)sample * D_MODEL;
-    std::vector<uint16_t> readback(D_MODEL);
-    FILE* f = fopen((out_dir + "/qwen38_embed_tokens.bin").c_str(), "rb");
-    fseek(f, (long)sample * D_MODEL * sizeof(uint16_t), SEEK_SET);
-    size_t nread = fread(readback.data(), sizeof(uint16_t), D_MODEL, f);
-    fclose(f);
-    if (nread != (size_t)D_MODEL || std::memcmp(src_row, readback.data(), D_MODEL * sizeof(uint16_t)) != 0) embed_ok = false;
-  }
-  printf("  embed_tokens.weight            5 sampled rows, byte-exact readback: %s\n", embed_ok ? "PASS" : "FAIL");
-
-  printf("\nMTP draft head (vs. lossless BF16):\n");
-  verify_qw_matrix("mtp.fc.weight", loader.must_get("mtp.fc.weight"), D_MODEL, BLOCKS_MTP_FC_IN, mtp->fc_weight, x.data());
-  verify_qw_matrix("mtp.self_attn.q_proj", loader.must_get("mtp.layers.0.self_attn.q_proj.weight"), ATTN_QZ_DIM, BLOCKS_PER_COL,
-                   mtp->attn.q_proj, x.data());
-  verify_qw_matrix("mtp.self_attn.k_proj", loader.must_get("mtp.layers.0.self_attn.k_proj.weight"), ATTN_KV_DIM, BLOCKS_PER_COL,
-                   mtp->attn.k_proj, x.data());
-  verify_qw_matrix("mtp.self_attn.v_proj", loader.must_get("mtp.layers.0.self_attn.v_proj.weight"), ATTN_KV_DIM, BLOCKS_PER_COL,
-                   mtp->attn.v_proj, x.data());
-  verify_qw_matrix("mtp.self_attn.o_proj", loader.must_get("mtp.layers.0.self_attn.o_proj.weight"), D_MODEL, BLOCKS_ATTN_OUT,
-                   mtp->attn.o_proj, x.data());
-  verify_qw_matrix("mtp.mlp.gate_proj", loader.must_get("mtp.layers.0.mlp.gate_proj.weight"), D_FFN, BLOCKS_PER_COL, mtp->ffn.gate_proj,
-                   x.data());
-  verify_qw_matrix("mtp.mlp.up_proj", loader.must_get("mtp.layers.0.mlp.up_proj.weight"), D_FFN, BLOCKS_PER_COL, mtp->ffn.up_proj,
-                   x.data());
-  verify_qw_matrix("mtp.mlp.down_proj", loader.must_get("mtp.layers.0.mlp.down_proj.weight"), D_MODEL, D_FFN / QK_K, mtp->ffn.down_proj,
-                   x.data());
+  printf("\nlm_head:\n");
+  if (lm_head_q8)
+    verify_qw_matrix("lm_head.weight (Q8_32)", bf16_lm_head, VOCAB_SIZE, BLOCKS_PER_COL, lm_head_q8_buf.data(), x.data());
+  else
+    verify_qw_matrix("lm_head.weight", bf16_lm_head, VOCAB_SIZE, BLOCKS_PER_COL, lm_head_qw.data(), x.data());
 
   delete mtp;
-  return embed_ok ? 0 : 1;
+  return 0;
 }

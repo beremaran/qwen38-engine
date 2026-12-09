@@ -10,10 +10,10 @@ namespace qwen38 {
 
 // Defaults are the model card's thinking-mode recommendation.
 struct SamplingParams {
-  static constexpr int kMaxTopK = 64;  // candidates the GPU extracts per token
+  static constexpr int kMaxTopK = 64;  // fast GPU top-k cutoff; larger or 0 (unlimited) falls back to full-vocab sort
 
   float temperature = 1.0f;  // 0 selects greedy decoding
-  int top_k = 20;            // 0 means "no limit", capped at kMaxTopK
+  int top_k = 20;            // 0 means "no limit"
   float top_p = 0.95f;
   float min_p = 0.0f;
   float presence_penalty = 0.0f;
@@ -21,6 +21,7 @@ struct SamplingParams {
   std::optional<uint64_t> seed;
 
   bool greedy() const { return temperature == 0.0f; }
+  bool uses_fast_topk() const { return top_k > 0 && top_k <= kMaxTopK; }
   int candidate_count() const { return top_k <= 0 || top_k > kMaxTopK ? kMaxTopK : top_k; }
 
   // Returns a message naming the first bad field, or nullopt when usable.

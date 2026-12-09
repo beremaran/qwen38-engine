@@ -120,8 +120,11 @@ GenerationRequest parse_responses(const Json& body, chat::Reasoning server_defau
                    "previous_response_id");
   }
   if (body.contains("text") && body["text"].is_object() && body["text"].contains("format") &&
-      body["text"]["format"].value("type", "text") != "text") {
-    throw ApiError(400, "unsupported_value", "only text output format is supported", "text.format");
+      body["text"]["format"].is_object()) {
+    const std::string fmt = body["text"]["format"].value("type", "text");
+    if (fmt != "text" && fmt != "json_object") {
+      throw ApiError(400, "unsupported_value", "only text and json_object output formats are supported", "text.format");
+    }
   }
 
   GenerationRequest req;
@@ -148,12 +151,41 @@ GenerationRequest parse_responses(const Json& body, chat::Reasoning server_defau
   if (req.conversation.messages.empty()) throw ApiError(400, "invalid_value", "input is empty", "input");
 
   req.conversation.tools = parse_tools(body, "tools", /*flat=*/true);
+  auto append_system_directive = [&](const std::string& directive) {
+    if (!req.conversation.messages.empty() && req.conversation.messages[0].role == Role::System) {
+      if (!req.conversation.messages[0].content.empty()) req.conversation.messages[0].content += "\n\n";
+      req.conversation.messages[0].content += directive;
+    } else {
+      Message sys;
+      sys.role = Role::System;
+      sys.content = directive;
+      req.conversation.messages.insert(req.conversation.messages.begin(), std::move(sys));
+    }
+  };
   if (body.contains("tool_choice") && !body["tool_choice"].is_null()) {
     const Json& choice = body["tool_choice"];
-    if (choice == "none")
+    if (choice == "none") {
       req.conversation.tools.clear();
-    else if (choice != "auto")
-      throw ApiError(400, "unsupported_value", "tool_choice must be 'auto' or 'none'", "tool_choice");
+    } else if (choice == "required") {
+      if (req.conversation.tools.empty())
+        throw ApiError(400, "invalid_value", "tool_choice 'required' requires at least one tool", "tool_choice");
+      append_system_directive("You MUST call one of the provided functions to answer the user's request.");
+    } else if (choice.is_object() && choice.value("type", "") == "function" && choice.contains("name") && choice["name"].is_string()) {
+      const std::string want = choice["name"].get<std::string>();
+      std::vector<Json> filtered;
+      for (const Json& t : req.conversation.tools) {
+        if (t.contains("function") && t["function"].is_object() && t["function"].value("name", "") == want) filtered.push_back(t);
+      }
+      if (filtered.empty()) throw ApiError(400, "invalid_value", "tool_choice function '" + want + "' is not in tools", "tool_choice");
+      req.conversation.tools = std::move(filtered);
+      append_system_directive("You MUST call the function '" + want + "' to answer the user's request.");
+    } else if (choice != "auto") {
+      throw ApiError(400, "unsupported_value", "tool_choice must be 'auto', 'none', 'required', or a named function", "tool_choice");
+    }
+  }
+  if (body.contains("text") && body["text"].is_object() && body["text"].contains("format") &&
+      body["text"]["format"].is_object() && body["text"]["format"].value("type", "text") == "json_object") {
+    append_system_directive("Respond ONLY with a valid JSON object and no other text.");
   }
 
   ReasoningFields fields = reasoning_fields_from_body(body);

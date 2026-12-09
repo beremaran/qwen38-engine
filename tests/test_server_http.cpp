@@ -251,6 +251,25 @@ int main() {
     CHECK(msg["tool_calls"][0]["function"]["name"] == "bash");
     CHECK(parse(msg["tool_calls"][0]["function"]["arguments"].get<std::string>()) == parse(R"({"cmd":"ls -la","timeout":30})"));
     CHECK(f.last_prompt_text().find("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\"") != std::string::npos);
+
+    // tool_choice: required, named function, and response_format: json_object.
+    f.say(kToolCallText);
+    const auto r_req =
+        f.post("/v1/chat/completions", chat_request("list", {{"tools", Json::array({kBashTool})}, {"tool_choice", "required"}}));
+    CHECK(r_req && r_req->status == 200);
+    CHECK(f.last_prompt_text().find("You MUST call one of the provided functions") != std::string::npos);
+
+    f.say(kToolCallText);
+    const auto r_fn =
+        f.post("/v1/chat/completions", chat_request("list", {{"tools", Json::array({kBashTool})},
+                                                            {"tool_choice", {{"type", "function"}, {"function", {{"name", "bash"}}}}}}));
+    CHECK(r_fn && r_fn->status == 200);
+    CHECK(f.last_prompt_text().find("You MUST call the function 'bash'") != std::string::npos);
+
+    f.say("t\n</think>\n\n{\"ok\":true}");
+    const auto r_json = f.post("/v1/chat/completions", chat_request("json", {{"response_format", {{"type", "json_object"}}}}));
+    CHECK(r_json && r_json->status == 200);
+    CHECK(f.last_prompt_text().find("Respond ONLY with a valid JSON object") != std::string::npos);
   }
 
   // Request text that quotes control tokens stays plain text in the prompt: only the
@@ -608,7 +627,14 @@ int main() {
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"reasoning_effort", "high"}}, 400, "invalid_value", "effort high");
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"reasoning_effort", "minimal"}}, 400, "invalid_value", "effort minimal");
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"chat_template_kwargs", "oops"}}, 400, "invalid_type", "kwargs type");
-    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"tool_choice", "required"}}, 400, "unsupported_value", "tool_choice");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"tool_choice", "bogus"}}, 400, "unsupported_value", "tool_choice");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"tool_choice", "required"}}, 400, "invalid_value",
+                 "tool_choice required without tools");
+    expect_error(f, "/v1/chat/completions",
+                 {{"messages", user},
+                  {"tools", Json::array({kBashTool})},
+                  {"tool_choice", {{"type", "function"}, {"function", {{"name", "missing"}}}}}},
+                 400, "invalid_value", "tool_choice unknown function");
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"tools", Json::array({{{"type", "retrieval"}}})}}, 400,
                  "unsupported_value", "tool type");
     expect_error(f, "/v1/chat/completions",

@@ -124,7 +124,8 @@ void register_routes(httplib::Server& server, Generator& generator, const Server
           {"responses", true},
           {"streaming", true},
           {"tools", true},
-          {"tool_choice", Json::array({"auto", "none"})},
+          {"tool_choice", Json::array({"auto", "none", "required", "function"})},
+          {"response_format", Json::array({"text", "json_object"})},
           {"reasoning", true},
           {"reasoning_effort", Json::array({"none", "low", "medium", "xhigh"})},
           {"default_reasoning", reasoning_str(config.default_reasoning)},
@@ -141,7 +142,7 @@ void register_routes(httplib::Server& server, Generator& generator, const Server
           {"hidden_size", D_MODEL},
           {"ffn_size", D_FFN},
           {"vocab_size", config.vocab_size},
-          {"weight_quant", "Q4_K"},
+          {"weight_quant", QWEN38_QUANT_NAME},
           {"kv_quant", "int8"}}},
         {"meta",
          {{"n_ctx_train", KV_MAX_POS},
@@ -156,8 +157,8 @@ void register_routes(httplib::Server& server, Generator& generator, const Server
           {"disk_checkpoints", config.disk_checkpoints}}},
         {"supported_parameters",
          Json::array({"temperature", "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens",
-                      "max_completion_tokens", "stop", "seed", "stream", "stream_options", "tools", "tool_choice", "reasoning_effort",
-                      "reasoning", "enable_thinking", "preserve_thinking", "chat_template_kwargs"})},
+                      "max_completion_tokens", "stop", "seed", "stream", "stream_options", "tools", "tool_choice", "response_format",
+                      "reasoning_effort", "reasoning", "enable_thinking", "preserve_thinking", "chat_template_kwargs"})},
     };
   };
 
