@@ -151,14 +151,21 @@ int main() {
     const auto h = httplib::Client("127.0.0.1", f.port).Get("/health");
     CHECK(h && h->status == 200);
     const auto m = httplib::Client("127.0.0.1", f.port).Get("/v1/models");
-    CHECK(m && parse(m->body)["data"][0]["id"] == "qwen3.8-27b");
+    CHECK(m && parse(m->body)["data"][0]["id"] == "Qwen/Qwen3.8-27B");
     CHECK(m && parse(m->body)["data"][0]["max_model_len"] == f.backend.max_prompt_limit);
     CHECK(m && parse(m->body)["data"][0]["context_window"] == f.backend.max_prompt_limit);
     CHECK(m && parse(m->body)["data"][0]["capabilities"]["tools"] == true);
     CHECK(m && parse(m->body)["data"][0]["capabilities"]["reasoning"] == true);
+    CHECK(m && parse(m->body)["data"][0]["capabilities"]["reasoning_effort"] == Json::array({"none", "low", "medium", "xhigh"}));
     CHECK(m && parse(m->body)["data"][0]["capabilities"]["vision"] == false);
-    const auto m1 = httplib::Client("127.0.0.1", f.port).Get("/v1/models/qwen3.8-27b");
-    CHECK(m1 && m1->status == 200 && parse(m1->body)["id"] == "qwen3.8-27b");
+    {
+      const Json params = parse(m->body)["data"][0]["supported_parameters"];
+      CHECK(std::find(params.begin(), params.end(), "chat_template_kwargs") != params.end());
+    }
+    const auto m1 = httplib::Client("127.0.0.1", f.port).Get("/v1/models/Qwen/Qwen3.8-27B");
+    CHECK(m1 && m1->status == 200 && parse(m1->body)["id"] == "Qwen/Qwen3.8-27B");
+    const auto m1_enc = httplib::Client("127.0.0.1", f.port).Get("/v1/models/Qwen%2FQwen3.8-27B");
+    CHECK(m1_enc && m1_enc->status == 200 && parse(m1_enc->body)["id"] == "Qwen/Qwen3.8-27B");
     const auto m404 = httplib::Client("127.0.0.1", f.port).Get("/v1/models/nonexistent");
     CHECK(m404 && m404->status == 404 && parse(m404->body)["error"]["code"] == "model_not_found");
   }
@@ -406,6 +413,9 @@ int main() {
     CHECK(f.last_prompt_text().find("<|im_start|>system\n") != std::string::npos &&
           f.last_prompt_text().find("Be brief.") != std::string::npos);
     CHECK(f.last_prompt_text().find("\"function\": {\"name\": \"bash\", \"description\": \"run\"") != std::string::npos);
+    const SamplingParams& rs = f.backend.sampling.back();
+    CHECK(rs.temperature == 1.0f && rs.top_p == 0.95f && rs.top_k == 20 && rs.min_p == 0.0f && rs.presence_penalty == 0.0f &&
+          rs.repetition_penalty == 1.0f);
   }
 
   // Responses input items: reasoning + function_call + function_call_output rebuild the history.
@@ -595,6 +605,8 @@ int main() {
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"max_tokens", 0}}, 400, "invalid_value", "max_tokens 0");
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"max_tokens", 1.5}}, 400, "invalid_value", "fractional max_tokens");
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"reasoning_effort", "extreme"}}, 400, "invalid_value", "effort");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"reasoning_effort", "high"}}, 400, "invalid_value", "effort high");
+    expect_error(f, "/v1/chat/completions", {{"messages", user}, {"reasoning_effort", "minimal"}}, 400, "invalid_value", "effort minimal");
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"chat_template_kwargs", "oops"}}, 400, "invalid_type", "kwargs type");
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"tool_choice", "required"}}, 400, "unsupported_value", "tool_choice");
     expect_error(f, "/v1/chat/completions", {{"messages", user}, {"tools", Json::array({{{"type", "retrieval"}}})}}, 400,

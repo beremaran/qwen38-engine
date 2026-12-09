@@ -11,8 +11,8 @@ struct ReasoningFields {
   std::optional<bool> preserve_thinking;
 };
 
-// Throws ApiError for an unknown effort. "high" maps to xhigh; "none" and
-// "minimal" turn thinking off. enable_thinking=false always wins.
+// Throws ApiError for an unknown effort. Supported values: xhigh, medium, low,
+// and none (turns thinking off). enable_thinking=false always wins.
 void apply_reasoning(const ReasoningFields& fields, chat::Conversation& conversation, chat::Reasoning server_default);
 
 // Reads effort / enable_thinking / preserve_thinking from the top level of

@@ -6,7 +6,7 @@
 namespace qwen38::server {
 
 struct ServerConfig {
-  std::string model_name = "qwen3.8-27b";
+  std::string model_name = "Qwen/Qwen3.8-27B";
   chat::Reasoning default_reasoning = chat::Reasoning::XHigh;
   int context_tokens = 0;  // max_prompt_tokens reported by /v1/models
   int max_context = 262144;

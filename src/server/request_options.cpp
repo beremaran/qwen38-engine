@@ -65,16 +65,16 @@ void apply_reasoning(const ReasoningFields& f, chat::Conversation& conv, chat::R
   Reasoning mode = server_default;
   if (f.effort) {
     const std::string& e = *f.effort;
-    if (e == "xhigh" || e == "high")
+    if (e == "xhigh")
       mode = Reasoning::XHigh;
     else if (e == "medium")
       mode = Reasoning::Medium;
     else if (e == "low")
       mode = Reasoning::Low;
-    else if (e == "none" || e == "minimal")
+    else if (e == "none")
       mode = Reasoning::Off;
     else
-      throw ApiError(400, "invalid_value", "reasoning effort must be one of xhigh, high, medium, low, minimal, none; got '" + e + "'",
+      throw ApiError(400, "invalid_value", "reasoning effort must be one of xhigh, medium, low, none; got '" + e + "'",
                      "reasoning_effort");
   } else if (f.enable_thinking.value_or(false) && mode == Reasoning::Off) {
     mode = Reasoning::XHigh;

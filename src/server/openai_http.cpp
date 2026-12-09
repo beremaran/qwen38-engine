@@ -99,7 +99,7 @@ void print_usage(std::FILE* out) {
       {"--help", "Print this help and exit."},
       {"--host HOST", "Host to listen on. Default: 127.0.0.1."},
       {"--port PORT", "Port to listen on. Default: 8338."},
-      {"--model-name NAME", "Model name returned by /v1/models. Default: qwen3.8-27b."},
+      {"--model-name NAME", "Model name returned by /v1/models. Default: Qwen/Qwen3.8-27B."},
       {"--repacked DIR", "Repacked weight directory. Default: repacked/<quant>."},
       {"--model-dir DIR", "Tokenizer and model-file directory. Default: model."},
       {"--reasoning LEVEL", "Default reasoning effort when a request sets none. off, low, medium or xhigh. Default: xhigh."},
@@ -112,7 +112,7 @@ void print_usage(std::FILE* out) {
       {"--kv-sparse-budget N",
        "Cold positions attended per token and KV head. 0 attends every cold position (exact). Otherwise the CPU "
        "attends page 0, the newest partial page and the pages of the 16 positions with the highest score bound "
-       "(Quest-style), up to this many. Default: 2048."},
+       "(Quest-style), up to this many. Default: 0 (exact)."},
       {"--prefill-batch N", "Prompt tokens per prefill pass, at most the KV window. Default: 2048."},
       {"--gpus N", "Number of GPUs to use: 0 = auto (2 when available), 1 = single-GPU hybrid, 2 = 2-GPU pipeline parallel. Default: 0."},
       {"--max-sessions N", "Concurrent session slots (1..4). 0 = auto (4 on 2-GPU, 1 on 1-GPU). Default: 0."},

@@ -126,7 +126,7 @@ void register_routes(httplib::Server& server, Generator& generator, const Server
           {"tools", true},
           {"tool_choice", Json::array({"auto", "none"})},
           {"reasoning", true},
-          {"reasoning_effort", Json::array({"none", "minimal", "low", "medium", "high", "xhigh"})},
+          {"reasoning_effort", Json::array({"none", "low", "medium", "xhigh"})},
           {"default_reasoning", reasoning_str(config.default_reasoning)},
           {"vision", false},
           {"input_modalities", Json::array({"text"})},
@@ -157,7 +157,7 @@ void register_routes(httplib::Server& server, Generator& generator, const Server
         {"supported_parameters",
          Json::array({"temperature", "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens",
                       "max_completion_tokens", "stop", "seed", "stream", "stream_options", "tools", "tool_choice", "reasoning_effort",
-                      "reasoning", "enable_thinking", "preserve_thinking"})},
+                      "reasoning", "enable_thinking", "preserve_thinking", "chat_template_kwargs"})},
     };
   };
 
@@ -165,10 +165,11 @@ void register_routes(httplib::Server& server, Generator& generator, const Server
     res.set_content(dump_json({{"object", "list"}, {"data", Json::array({build_model_json()})}}), "application/json");
   });
 
-  server.Get("/v1/models/:id", [&config, build_model_json](const httplib::Request& req, httplib::Response& res) {
-    const auto it = req.path_params.find("id");
-    if (it == req.path_params.end() || it->second != config.model_name) {
-      send_error(res, ApiError(404, "model_not_found", "model not found: " + (it == req.path_params.end() ? "" : it->second), "model"));
+  server.Get(R"(/v1/models/(.+))", [&config, build_model_json](const httplib::Request& req, httplib::Response& res) {
+    const std::string raw_id = req.matches.size() > 1 ? req.matches[1].str() : "";
+    const std::string decoded_id = httplib::decode_path_component(raw_id);
+    if (raw_id != config.model_name && decoded_id != config.model_name) {
+      send_error(res, ApiError(404, "model_not_found", "model not found: " + decoded_id, "model"));
       return;
     }
     res.set_content(dump_json(build_model_json()), "application/json");

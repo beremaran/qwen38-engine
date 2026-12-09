@@ -53,11 +53,11 @@ The engine peaks at 15,890 MiB of the 16,026 MiB of the card (see [benchmarks.md
 | Flag | Default | Meaning |
 |---|---|---|
 | `--host`, `--port` | `127.0.0.1`, `8338` | Listen address. |
-| `--model-name` | `qwen3.8-27b` | Name returned by `/v1/models`. |
+| `--model-name` | `Qwen/Qwen3.8-27B` | Name returned by `/v1/models`. |
 | `--reasoning` | `xhigh` | Reasoning level when a request does not set one: `off`, `low`, `medium`, `xhigh`. |
 | `--max-context` | `262144` | Positions the KV cache holds. Each costs 36 KiB of pinned host RAM (17 attention layers). The full window needs 9 GiB. |
 | `--kv-window` | `65536` | Newest positions kept in VRAM (about 36 KiB each). Older ones are attended on the CPU. A larger window is faster at long context and leaves less VRAM free. |
-| `--kv-sparse-budget` | `2048` | Cold positions attended per token and KV head. `0` attends every cold position (exact). Otherwise the CPU attends page 0, the newest partial page and the pages of 16 positions with the highest score bound (Quest-style), up to this many positions. See [Sparse cold attention](#sparse-cold-attention). |
+| `--kv-sparse-budget` | `0` | Cold positions attended per token and KV head. `0` attends every cold position (exact). Otherwise the CPU attends page 0, the newest partial page and the pages of 16 positions with the highest score bound (Quest-style), up to this many positions. See [Sparse cold attention](#sparse-cold-attention). |
 | `--use-disk-kv-checkpoints` | off | Saves prefix checkpoints to disk and resumes a prompt from the longest one that matches. See [Disk KV checkpoints](#disk-kv-checkpoints). |
 | `--disk-kv-checkpoint-size` | `32G` | Disk limit for the checkpoints. A number of bytes with an optional `K`, `M`, `G` or `T` suffix (powers of 1024). Needs `--use-disk-kv-checkpoints`. |
 | `--ram-kv-checkpoint-size` | `4G` | System-memory tier in front of the disk. The newest checkpoint data stays in RAM, and a restore of it does no disk I/O. `0` is disk only. Same size format. Needs `--use-disk-kv-checkpoints`. See [RAM tier](#ram-tier). |
@@ -111,7 +111,7 @@ A match count near the held-token count means only the end changed.
 
 | Setting | How to set it |
 |---|---|
-| Level | `reasoning_effort` (chat), `reasoning.effort` (responses), or `chat_template_kwargs.reasoning_effort`. Values: `xhigh`, `high` (same as `xhigh`), `medium`, `low`, `minimal` or `none` (thinking off). |
+| Level | `reasoning_effort` (chat), `reasoning.effort` (responses), or `chat_template_kwargs.reasoning_effort`. Values: `xhigh`, `medium`, `low`, or `none` (thinking off). |
 | Thinking on or off | `chat_template_kwargs.enable_thinking` or `enable_thinking`. `false` always wins. |
 | Preserved thinking | `chat_template_kwargs.preserve_thinking` or `preserve_thinking`. Default `true`. |
 

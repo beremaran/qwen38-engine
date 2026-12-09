@@ -132,7 +132,7 @@ def main() -> None:
   ap.add_argument("--max-tokens", type=int, default=128)
   ap.add_argument("--temperature", type=float, default=0.0)
   ap.add_argument("--seed", type=int, default=1)
-  ap.add_argument("--model", default="qwen3.8-27b")
+  ap.add_argument("--model", default="Qwen/Qwen3.8-27B")
   ap.add_argument("--chars-per-tok", type=float, default=4.55)
   ap.add_argument(
       "--filler",
