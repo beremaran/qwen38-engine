@@ -31,7 +31,7 @@ Defaults match the `Qwen/Qwen3.8-27B` model card for Thinking Mode:
 
 - **Tools**: standard OpenAI `tools` (`type: "function"`) definitions are rendered into Qwen3.8's native tool-call format and parsed back into `tool_calls` (streaming and non-streaming).
 - **`tool_choice`**: supports `"auto"`, `"none"`, `"required"`, and named function `{"type": "function", "function": {"name": "..."}}`.
-- **`response_format`**: supports `{"type": "text"}` and `{"type": "json_object"}` (and `text.format.type: "json_object"` in `/v1/responses`).
+- **`response_format`**: supports `{"type": "text"}`, `{"type": "json_object"}`, and `{"type": "json_schema", "json_schema": {...}}` (and `text.format.type: "json_object"` / `"json_schema"` in `/v1/responses`).
 
 ## CLI flags
 

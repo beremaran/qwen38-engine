@@ -270,6 +270,32 @@ int main() {
     const auto r_json = f.post("/v1/chat/completions", chat_request("json", {{"response_format", {{"type", "json_object"}}}}));
     CHECK(r_json && r_json->status == 200);
     CHECK(f.last_prompt_text().find("Respond ONLY with a valid JSON object") != std::string::npos);
+
+    // response_format: json_schema on Chat Completions and Responses API.
+    const Json schema = {{"type", "object"}, {"properties", {{"answer", {{"type", "integer"}}}}}, {"required", Json::array({"answer"})}};
+    f.say("t\n</think>\n\n{\"answer\":42}");
+    const auto r_schema = f.post(
+        "/v1/chat/completions",
+        chat_request("schema",
+                     {{"response_format",
+                       {{"type", "json_schema"},
+                        {"json_schema", {{"name", "math_answer"}, {"description", "Numeric result"}, {"schema", schema}, {"strict", true}}}}}}));
+    CHECK(r_schema && r_schema->status == 200);
+    CHECK(f.last_prompt_text().find("Schema name: math_answer") != std::string::npos);
+    CHECK(f.last_prompt_text().find("\"required\":[\"answer\"]") != std::string::npos);
+
+    const auto r_schema_bad =
+        f.post("/v1/chat/completions", chat_request("bad", {{"response_format", {{"type", "json_schema"}, {"json_schema", {{"name", "x"}}}}}}));
+    CHECK(r_schema_bad && r_schema_bad->status == 400);
+
+    f.say("t\n</think>\n\n{\"answer\":42}");
+    const auto r_resp_schema = f.post(
+        "/v1/responses",
+        Json{{"input", "schema"},
+             {"text", {{"format", {{"type", "json_schema"}, {"name", "math_answer"}, {"schema", schema}, {"strict", true}}}}}});
+    CHECK(r_resp_schema && r_resp_schema->status == 200);
+    CHECK(f.last_prompt_text().find("Schema name: math_answer") != std::string::npos);
+    CHECK(f.last_prompt_text().find("\"required\":[\"answer\"]") != std::string::npos);
   }
 
   // Request text that quotes control tokens stays plain text in the prompt: only the

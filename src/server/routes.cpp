@@ -125,7 +125,7 @@ void register_routes(httplib::Server& server, Generator& generator, const Server
           {"streaming", true},
           {"tools", true},
           {"tool_choice", Json::array({"auto", "none", "required", "function"})},
-          {"response_format", Json::array({"text", "json_object"})},
+          {"response_format", Json::array({"text", "json_object", "json_schema"})},
           {"reasoning", true},
           {"reasoning_effort", Json::array({"none", "low", "medium", "xhigh"})},
           {"default_reasoning", reasoning_str(config.default_reasoning)},

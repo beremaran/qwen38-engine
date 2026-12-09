@@ -119,12 +119,9 @@ GenerationRequest parse_responses(const Json& body, chat::Reasoning server_defau
     throw ApiError(400, "unsupported_value", "previous_response_id is not supported; send the full input each time",
                    "previous_response_id");
   }
-  if (body.contains("text") && body["text"].is_object() && body["text"].contains("format") &&
-      body["text"]["format"].is_object()) {
-    const std::string fmt = body["text"]["format"].value("type", "text");
-    if (fmt != "text" && fmt != "json_object") {
-      throw ApiError(400, "unsupported_value", "only text and json_object output formats are supported", "text.format");
-    }
+  std::optional<std::string> format_directive;
+  if (body.contains("text") && body["text"].is_object() && body["text"].contains("format") && !body["text"]["format"].is_null()) {
+    format_directive = parse_response_format(body["text"]["format"], "text.format", /*flat=*/true);
   }
 
   GenerationRequest req;
@@ -183,10 +180,7 @@ GenerationRequest parse_responses(const Json& body, chat::Reasoning server_defau
       throw ApiError(400, "unsupported_value", "tool_choice must be 'auto', 'none', 'required', or a named function", "tool_choice");
     }
   }
-  if (body.contains("text") && body["text"].is_object() && body["text"].contains("format") &&
-      body["text"]["format"].is_object() && body["text"]["format"].value("type", "text") == "json_object") {
-    append_system_directive("Respond ONLY with a valid JSON object and no other text.");
-  }
+  if (format_directive) append_system_directive(*format_directive);
 
   ReasoningFields fields = reasoning_fields_from_body(body);
   if (body.contains("reasoning") && body["reasoning"].is_object() && body["reasoning"].contains("effort") &&

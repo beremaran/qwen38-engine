@@ -127,6 +127,41 @@ StopSequences parse_stop(const Json& body) {
   return StopSequences(std::move(out));
 }
 
+std::optional<std::string> parse_response_format(const Json& format, const char* param_path, bool flat) {
+  if (!format.is_object()) throw ApiError(400, "invalid_type", std::string(param_path) + " must be an object", param_path);
+  const std::string fmt = format.value("type", "text");
+  if (fmt == "text") return std::nullopt;
+  if (fmt == "json_object") {
+    return "Respond ONLY with a valid JSON object and no other text or markdown code fences.";
+  }
+  if (fmt == "json_schema") {
+    const Json* spec = nullptr;
+    if (flat) {
+      if (format.contains("schema") && format["schema"].is_object())
+        spec = &format;
+      else if (format.contains("json_schema") && format["json_schema"].is_object())
+        spec = &format["json_schema"];
+    } else {
+      if (format.contains("json_schema") && format["json_schema"].is_object()) spec = &format["json_schema"];
+    }
+    if (!spec || !spec->contains("schema") || !(*spec)["schema"].is_object()) {
+      throw ApiError(400, "invalid_value", "json_schema response format requires a 'schema' object", param_path);
+    }
+    std::string directive =
+        "Respond ONLY with a valid JSON value that strictly conforms to the following JSON Schema "
+        "(no markdown code fences, no commentary, no extra text):";
+    if (spec->contains("name") && (*spec)["name"].is_string() && !(*spec)["name"].get<std::string>().empty()) {
+      directive += "\nSchema name: " + (*spec)["name"].get<std::string>();
+    }
+    if (spec->contains("description") && (*spec)["description"].is_string() && !(*spec)["description"].get<std::string>().empty()) {
+      directive += "\nDescription: " + (*spec)["description"].get<std::string>();
+    }
+    directive += "\n" + dump_json((*spec)["schema"]);
+    return directive;
+  }
+  throw ApiError(400, "unsupported_value", "only response_format 'text', 'json_object', and 'json_schema' are supported", param_path);
+}
+
 void reject_unsupported(const Json& body) {
   if (body.contains("n") && body["n"].is_number() && body["n"].get<double>() != 1) {
     throw ApiError(400, "unsupported_value", "only n=1 is supported", "n");
@@ -140,12 +175,6 @@ void reject_unsupported(const Json& body) {
   if (body.contains("frequency_penalty") && body["frequency_penalty"].is_number() && body["frequency_penalty"].get<double>() != 0) {
     throw ApiError(400, "unsupported_value", "frequency_penalty is not supported; use presence_penalty or repetition_penalty",
                    "frequency_penalty");
-  }
-  if (body.contains("response_format") && body["response_format"].is_object()) {
-    const std::string fmt = body["response_format"].value("type", "text");
-    if (fmt != "text" && fmt != "json_object") {
-      throw ApiError(400, "unsupported_value", "only response_format 'text' and 'json_object' are supported", "response_format");
-    }
   }
 }
 

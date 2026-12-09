@@ -113,9 +113,10 @@ GenerationRequest parse_chat_completions(const Json& body, chat::Reasoning serve
       throw ApiError(400, "unsupported_value", "tool_choice must be 'auto', 'none', 'required', or a named function", "tool_choice");
     }
   }
-  if (body.contains("response_format") && body["response_format"].is_object() &&
-      body["response_format"].value("type", "text") == "json_object") {
-    append_system_directive("Respond ONLY with a valid JSON object and no other text.");
+  if (body.contains("response_format") && !body["response_format"].is_null()) {
+    if (const auto directive = parse_response_format(body["response_format"], "response_format", /*flat=*/false)) {
+      append_system_directive(*directive);
+    }
   }
 
   apply_reasoning(reasoning_fields_from_body(body), req.conversation, server_default);

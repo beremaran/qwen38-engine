@@ -11,7 +11,7 @@ Key capabilities:
 - **High-fidelity quantization**: 16-byte aligned `Q5_K` weights (default) + `Q8_32` (`Q8_0` precision) `lm_head` with activation importance matrix (`imatrix`) calibration (96.26% Top-1 agreement and 0.0079 KL divergence vs BF16). Optional `Q4_K` build via `-DQUANT=Q4_K`.
 - **Multi-GPU & concurrent sessions**: automatic 2-GPU pipeline parallelism serving up to **4 concurrent 262k-context sessions**, or single-GPU hybrid GPU+CPU execution when only 1 GPU is present.
 - **Built-in speculative decoding**: uses Qwen3.8-27B's Multi-Token Prediction (MTP) head to draft up to 3 tokens and verify all 4 tokens in one batched pass.
-- **OpenAI-compatible API**: `/v1/chat/completions`, `/v1/responses`, `/v1/models`, and `/health` with SSE streaming, reasoning effort (`none`/`off`, `low`, `medium`, `xhigh`), tool calling (`auto`, `none`, `required`, named function), and `response_format: {"type": "json_object"}`.
+- **OpenAI-compatible API**: `/v1/chat/completions`, `/v1/responses`, `/v1/models`, and `/health` with SSE streaming, reasoning effort (`none`/`off`, `low`, `medium`, `xhigh`), tool calling (`auto`, `none`, `required`, named function), and `response_format` (`text`, `json_object`, `json_schema`).
 
 ## How does it work?
 

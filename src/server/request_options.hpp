@@ -31,6 +31,11 @@ void apply_sampling_overrides(const Json& body, SamplingParams& sampling);
 // "" and [] mean none.
 StopSequences parse_stop(const Json& body);
 
+// Validates `response_format` (Chat Completions, flat=false) or `text.format`
+// (Responses API, flat=true). Supports 'text', 'json_object', and 'json_schema'.
+// Returns a system directive to append, or nullopt for 'text'. Throws ApiError.
+std::optional<std::string> parse_response_format(const Json& format, const char* param_path, bool flat);
+
 // Rejects fields the engine cannot honor (n > 1, logprobs, frequency_penalty, ...).
 void reject_unsupported(const Json& body);
 
