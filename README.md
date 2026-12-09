@@ -1,113 +1,147 @@
 # qwen38-engine
 
-A custom inference engine for **Qwen3.8-27B** that runs the full 262,144-token context on a single 16 GB GPU plus host RAM. It splits each layer's FFN by neuron: the hot neurons live in VRAM and run on the GPU, the cold neurons live in pinned host RAM and run on 8 CPU cores, with a further slice streamed to the GPU over PCIe. The KV cache is quantized to int8; the newest positions stay in VRAM and older ones are attended on the CPU. Speculative decoding uses the model's native MTP head.
+A custom C++/CUDA inference engine and OpenAI-compatible HTTP server built specifically for **Qwen3.8-27B** on consumer Zen 4 + Ada Lovelace (`sm_89`) hardware.
 
-The result is an OpenAI-compatible server a coding harness can point at directly.
+## What is this?
 
-## Results
+`qwen38-engine` is a standalone, single-model inference engine for `Qwen/Qwen3.8-27B` (64 layers: 48 Gated DeltaNet + 16 Full Attention + 1 Multi-Token Prediction head, 262,144-token context window). It has no Python runtime or general-purpose tensor framework—everything from safetensors repacking and quantization to CUDA Tensor-Core kernels, CPU AVX-512 kernels, tokenizer, chat templating, and the HTTP server is written directly in C++17 and CUDA.
 
-Measured on an RTX 4070 Ti SUPER + Ryzen 7 7800X3D; method, commands and limits in [`docs/benchmarks.md`](docs/benchmarks.md); to run the task evals again, see [`docs/eval.md`](docs/eval.md).
+Key capabilities:
+- **Full 262k context** with tiered VRAM + pinned host RAM INT8 KV cache and optional RAM/disk prefix checkpoints.
+- **High-fidelity quantization**: 16-byte aligned `Q5_K` weights (default) + `Q8_32` (`Q8_0` precision) `lm_head` with activation importance matrix (`imatrix`) calibration (96.26% Top-1 agreement and 0.0079 KL divergence vs BF16). Optional `Q4_K` build via `-DQUANT=Q4_K`.
+- **Multi-GPU & concurrent sessions**: automatic 2-GPU pipeline parallelism serving up to **4 concurrent 262k-context sessions**, or single-GPU hybrid GPU+CPU execution when only 1 GPU is present.
+- **Built-in speculative decoding**: uses Qwen3.8-27B's Multi-Token Prediction (MTP) head to draft up to 3 tokens and verify all 4 tokens in one batched pass.
+- **OpenAI-compatible API**: `/v1/chat/completions`, `/v1/responses`, `/v1/models`, and `/health` with SSE streaming, reasoning effort (`none`/`off`, `low`, `medium`, `xhigh`), tool calling (`auto`, `none`, `required`, named function), and `response_format: {"type": "json_object"}`.
 
-| | Engine (Q4_K) | llama.cpp Q4_K_M, same machine |
-|---|---|---|
-| Top-1 agreement with BF16 (110k tokens) | 92.0% | 93.9% |
-| KL to BF16 (top-32 lower bound) | 0.029 | 0.019 |
-| Decode at 4k context | 35.4 tok/s | 5.6 tok/s (262k ctx); 12.9 (40k ctx) |
-| Decode at 245k context | 19.1 tok/s | 2.2 |
-| Prefill, 33k-token prompt | 1,933 tok/s | 1,059 |
+## How does it work?
 
-Measured against BF16 on wikitext-2, top-1 agreement stays at about 92% and KL at about 0.02 from 8k to 258k tokens (KL 0.0200 at 8k, 0.0221 at 258k); see [benchmarks.md](docs/benchmarks.md) for what this test cannot show. The engine is faster than llama.cpp but measurably less accurate than llama.cpp's Q4_K_M.
+1. **Offline repacking (`repack_full_model`, `repack_head_and_mtp`, `compute_imatrix`)**
+   - Reads Hugging Face BF16 safetensors directly and quantizes weights into 16-byte aligned `Q5_K` (176 B / 256 weights) or `Q4_K` (144 B / 256 weights) super-blocks, with optional `imatrix` weighting and `Q8_32` (272 B / 256 weights) for `lm_head`.
+2. **Execution modes**
+   - **2-GPU pipeline parallel (default on 2 GPUs, `--gpus 2`)**: splits layers 0–31 onto GPU 0 and layers 32–63 + `lm_head` + MTP onto GPU 1. All model weights stay resident in VRAM; up to 4 concurrent sessions are batched together using `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` Tensor-Core kernels.
+   - **1-GPU hybrid (`--gpus 1`)**: keeps attention, DeltaNet, and 12,800 hot FFN neurons per layer in VRAM, while the remaining 4,608 cold FFN neurons live in pinned host RAM and execute in parallel across 8 Zen 4 AVX-512 VNNI cores + async PCIe DMA streaming.
+3. **262k tiered KV cache**
+   - Stores INT8 K/V for the 16 full-attention layers + MTP head (~36 KiB per token per session; ~9 GiB per 262k session in pinned host RAM).
+   - Keeps the newest `--kv-window` tokens in VRAM for GPU flash decoding (auto-sized by default to the maximum safe window for `--max-sessions` and available VRAM) and attends older ("cold") tokens on the CPU in parallel (exact by default; optional Quest-style sparse budget via `--kv-sparse-budget`).
+4. **MTP speculative decoding**
+   - After each anchor token, the MTP head drafts up to 3 continuation tokens; all 4 positions are verified in a single batched forward pass, yielding lossless speculative speedups.
 
-## Why
+See [docs/architecture.md](docs/architecture.md) for the full design breakdown.
 
-A dense 27B model with a 262k context does not fit in 16 GB of VRAM. This engine keeps the attention weights and the hot half of every FFN on the GPU, and moves only the cold half of the FFN and the old KV positions to host RAM.
+## Target hardware
 
-## Requirements
+This engine is intentionally specialized for a specific hardware class rather than portable across all architectures:
 
-| Item | Value |
+| Component | Requirement |
 |---|---|
-| GPU | NVIDIA, `sm_89` or newer (tested on RTX 4070 Ti SUPER, 16 GB) |
-| CPU | AVX-512 (tested on Ryzen 7 7800X3D) |
-| RAM | 64 GB DDR5 |
-| Build | CMake, `nvcc` (CUDA), `g++`, `hf` (Hugging Face CLI) |
+| **GPU** | **1× or 2× NVIDIA Ada Lovelace (`sm_89`)**, 16 GB VRAM each (e.g., RTX 4070 Ti SUPER). Compiled with `CMAKE_CUDA_ARCHITECTURES=89`. 2× 16 GB enables full-VRAM 2-GPU pipeline mode with 4 concurrent sessions; 1× 16 GB runs 1-GPU hybrid mode. |
+| **CPU** | **x86-64 with AVX-512 + AVX-512 VNNI** (e.g., AMD Zen 4 / Ryzen 7000+). Compiled with `-march=znver4 -mavx512f -mavx512vnni -mavx512vl -mavx512bw -mf16c` — binaries will `SIGILL` on CPUs lacking AVX-512 VNNI. |
+| **System RAM** | **64 GB DDR5 recommended.** Each 262k-context session allocates ~9 GiB of pinned host RAM for the INT8 KV cache (4 concurrent sessions ≈ 36 GiB). |
+| **Disk** | ~54 GB for Hugging Face BF16 weights (for repacking) + ~20–24 GB for repacked weights (+ optional disk KV checkpoint cache). |
 
-The engine uses nearly all of a 16 GB card: its peak is 15.5 GiB (15,890 MiB) of 16,026 MiB, which leaves about 130 MiB. Stop other programs that use the GPU before you start it. A smaller `--kv-window` frees VRAM (see [server.md](docs/server.md)).
+## Build & test machine specs
 
-## Build and run
+All builds, tests, and benchmarks in this repository were run on:
 
-```sh
-# 1. Build the server.
-make server
+| Item | Spec |
+|---|---|
+| **CPU** | AMD Ryzen 7 7800X3D (8 cores / 16 threads, 96 MiB L3, AVX-512 + VNNI) |
+| **GPUs** | 2× NVIDIA GeForce RTX 4070 Ti SUPER (16 GB GDDR6X each, `sm_89`) |
+| **Memory** | 64 GB DDR5 (60 GiB usable) |
+| **OS** | Linux 7.0.0-44-generic (Ubuntu) |
+| **Compiler** | GCC / `g++` 15.2.0 |
+| **CUDA** | CUDA Toolkit 13.4 (`nvcc` 13.4.92), NVIDIA Driver 615.71.10 |
+| **Build system** | CMake 4.2.3 |
 
-# 2. Download the BF16 weights to ./model (resumable).
+## How do I run it?
+
+### 1. Install build dependencies (Ubuntu / Debian)
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential cmake pkg-config libpcre2-dev libicu-dev
+```
+
+Ensure `nvcc` (CUDA Toolkit) and the `hf` CLI (`huggingface_hub`) are in `PATH`.
+
+### 2. Download the BF16 model weights
+
+```bash
 make model
+# Downloads Qwen/Qwen3.8-27B into ./model (resumable; ~54 GB)
+```
 
-# 3. Repack + quantize the weights to ./repacked.
+### 3. Build
+
+Default build uses `Q5_K` quantization:
+
+```bash
+cmake -S . -B build -Dcuda_static_rt=ON
+cmake --build build -j
+```
+
+To build `Q4_K` instead (smaller footprint, slightly higher throughput, lower fidelity):
+
+```bash
+cmake -S . -B build -DQUANT=Q4_K -Dcuda_static_rt=ON
+cmake --build build -j
+```
+
+### 4. Repack weights
+
+**Quick repack** (writes `./repacked`):
+
+```bash
 make repack
-
-# 4. Start the server.
-make run
 ```
 
-The server listens on `127.0.0.1:8338` by default. Every flag, the endpoints, the log format, and the reasoning/sampling behavior are documented in `docs/server.md`.
+**Recommended high-fidelity repack (`Q5_K` + `Q8_32 lm_head` + `imatrix`)**:
 
-## Service (systemd user unit)
+```bash
+# 1) Initial repack (needed to run imatrix calibration)
+./bin/repack_full_model --model-dir ./model --out-dir ./repacked_init
+./bin/repack_head_and_mtp --model-dir ./model --out-dir ./repacked_init
 
-Run the server as a service instead of `make run`:
+# 2) Compute activation importance matrix on a representative text/code corpus
+./bin/compute_imatrix ./imatrix.bin --repacked ./repacked_init --model-dir ./model \
+  --chunks 128 --chunk-len 512 /path/to/calibration_corpus.txt
 
-```sh
-make install-service   # once: link the unit, put the helpers in ~/.local/bin
-qwen38-start           # start, wait for /health
-qwen38-stop            # stop; stopped stays stopped
-qwen38-status          # state and the last log lines
-qwen38-logs            # follow the log
-make uninstall         # remove the unit and the helpers
+# 3) Final imatrix-weighted Q5_K + Q8_32 lm_head repack
+./bin/repack_full_model --model-dir ./model --out-dir ./repacked --imatrix ./imatrix.bin
+./bin/repack_head_and_mtp --model-dir ./model --out-dir ./repacked --imatrix ./imatrix.bin --lm-head-q8
 ```
 
-The service starts on demand only. It does not start at login. To start it at login too: `systemctl --user enable qwen38`.
+### 5. Start the server
 
-The unit binds `0.0.0.0:8338` with no auth. Run it only on a network you trust.
+```bash
+./bin/qwen38_server \
+  --host 127.0.0.1 \
+  --port 8338 \
+  --model-dir ./model \
+  --repacked ./repacked
+```
 
-`bin/qwen38_server` is a build output. After `make clean`, run `make server` before `qwen38-start`.
+By default, the server auto-detects 2 GPUs (`--gpus 0`), enables 4 concurrent sessions (`--max-sessions 0`), sets `--max-context 262144`, auto-sizes `--kv-window` to the maximum safe VRAM window (`--kv-window 0`), and uses exact cold attention (`--kv-sparse-budget 0`).
 
-## Tests
+Sanity check:
 
-```sh
+```bash
+curl -s http://127.0.0.1:8338/health
+curl -s http://127.0.0.1:8338/v1/models | jq .
+curl -s http://127.0.0.1:8338/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen/Qwen3.8-27B","messages":[{"role":"user","content":"Hello!"}],"max_tokens":128}'
+```
+
+### 6. Run tests
+
+```bash
 make test
 ```
 
-Most tests run without a GPU. A few engine tests need the GPU and the repacked weights.
+## Documentation
 
-## Formatting and lint
-
-```sh
-make format        # clang-format over C++/CUDA sources, ruff over Python
-make format-check  # fail if any file is unformatted
-make lint          # clang-tidy over the C++ sources, ruff over Python
-```
-
-Install ruff with `uv tool install ruff` (or `pipx install ruff`). Its config is in `pyproject.toml`.
-
-## Layout
-
-| Path | Contents |
-|---|---|
-| `include/` | Shared constants, quant formats, architecture |
-| `src/engine/` | The engine: load, prefill, decode, KV cache |
-| `src/gpu/` | CUDA kernels (attention, DeltaNet, FFN) |
-| `src/cpu/` | AVX-512 cold-FFN kernels and the CPU thread pool |
-| `src/prefill/` | Batched int8-GEMM prefill |
-| `src/server/` | OpenAI-compatible HTTP server |
-| `tools/` | Repackers, `eval_nll`, benches, correctness checks |
-| `systemd/` | The user service unit and the `qwen38-*` helpers |
-| `tests/` | Unit and engine tests |
-| `docs/` | `server.md` (reference), `benchmarks.md` (evidence), `eval.md` (how to run the task evals) |
-| `eval-data/` | Raw eval samples, logs and the harness venv (Git ignores it; see `docs/eval.md`) |
-
-`model/` and `repacked/` are generated by `make model` and `make repack`; they are git-ignored.
-
-`eval-data/` holds the raw samples, logs and text inputs behind `docs/benchmarks.md` (1.1 GB, git-ignored, not in the repository). `docs/eval.md` lists the content. If you clone the repository, the folder is not there.
-
-## License
-
-The engine is licensed under the Apache License 2.0 (`LICENSE`). The Qwen3.8-27B weights have their own Apache 2.0 license; `make model` downloads them from Hugging Face, and this repository does not ship them.
+- [docs/architecture.md](docs/architecture.md) — Engine architecture, quantization formats, KV cache tiering, and MTP speculation
+- [docs/server.md](docs/server.md) — OpenAI HTTP API reference, sampling defaults, CLI flags, and systemd service
+- [docs/docker.md](docs/docker.md) — Building and running with Docker / Docker Compose
+- [docs/benchmarks.md](docs/benchmarks.md) — BF16 fidelity and 4-session 262k-context throughput benchmarks
