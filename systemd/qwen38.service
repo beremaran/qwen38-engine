@@ -17,6 +17,7 @@ Type=simple
 WorkingDirectory=@REPO_DIR@
 Environment=MODEL_DIR=model
 Environment=REPACKED_DIR=repacked
+Environment=MAX_SESSIONS=2
 EnvironmentFile=-%h/.config/qwen38/server.env
 LimitMEMLOCK=infinity
 TimeoutStopSec=30
@@ -26,6 +27,7 @@ ExecStart=@REPO_DIR@/bin/qwen38_server \
   --port 8338 \
   --model-dir ${MODEL_DIR} \
   --repacked ${REPACKED_DIR} \
+  --max-sessions ${MAX_SESSIONS} \
   --reasoning xhigh \
   --max-context 262144 \
   --kv-window 0 \
