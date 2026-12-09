@@ -15,6 +15,8 @@ StartLimitBurst=5
 [Service]
 Type=simple
 WorkingDirectory=@REPO_DIR@
+Environment=MODEL_DIR=model
+Environment=REPACKED_DIR=repacked
 EnvironmentFile=-%h/.config/qwen38/server.env
 LimitMEMLOCK=infinity
 TimeoutStopSec=30
@@ -22,6 +24,8 @@ SyslogIdentifier=qwen38
 ExecStart=@REPO_DIR@/bin/qwen38_server \
   --host 0.0.0.0 \
   --port 8338 \
+  --model-dir ${MODEL_DIR} \
+  --repacked ${REPACKED_DIR} \
   --reasoning xhigh \
   --max-context 262144 \
   --kv-window 0 \
