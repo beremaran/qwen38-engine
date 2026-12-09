@@ -29,7 +29,8 @@ ExecStart=@REPO_DIR@/bin/qwen38_server \
   --repacked ${REPACKED_DIR} \
   --max-sessions ${MAX_SESSIONS} \
   --reasoning xhigh \
-  --max-context 262144 \
+  --max-sessions 4 \
+  --max-context 131072 \
   --kv-window 0 \
   --kv-sparse-budget 0 \
   --prefill-batch 2048 \
