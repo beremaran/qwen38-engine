@@ -1,8 +1,10 @@
 #include <cuda_fp16.h>
+#include <sys/mman.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -266,8 +268,14 @@ __global__ void cuda_kv_attn_merge_kernel(const float* __restrict__ part, int n_
 }  // namespace
 
 KvCache::KvCache(const KvConfig& config, CpuRunner run_cpu)
-    : window_(config.window), max_pos_(config.max_pos), run_cpu_(std::move(run_cpu)) {
+    : window_(config.window),
+      max_pos_(config.max_pos),
+      device_(config.device),
+      n_layers_(config.n_layers),
+      lazy_host_(config.lazy_host),
+      run_cpu_(std::move(run_cpu)) {
   if (window_ < 2 * N_SPEC_DRAFT) throw std::invalid_argument("kv window too small: " + std::to_string(window_));
+  if (n_layers_ < 1) throw std::invalid_argument("kv n_layers must be >= 1");
   if (max_pos_ < window_) window_ = max_pos_;
   ring_size_ = std::min(max_pos_, window_ + N_SPEC_DRAFT);
   split_len_ = (ring_size_ + KV_MAX_HOT_SPLITS - 1) / KV_MAX_HOT_SPLITS;
@@ -277,42 +285,80 @@ KvCache::KvCache(const KvConfig& config, CpuRunner run_cpu)
   if (config.sparse_budget > 0) {
     budget_pages_ = config.sparse_budget / KV_PAGE;
     page_stride_ = (max_pos_ + KV_PAGE - 1) / KV_PAGE;
-    pages_.resize((size_t)KV_LAYERS * page_stride_);
-    summarized_.assign(KV_LAYERS, 0);
+    pages_.resize((size_t)n_layers_ * page_stride_);
+    summarized_.assign(n_layers_, 0);
     bounds_.resize((size_t)N_SPEC_DRAFT * ATTN_KV_HEADS * page_stride_);
     sel_.resize(bounds_.size());
     sel_count_.resize(N_SPEC_DRAFT * ATTN_KV_HEADS);
   }
 
-  KV_CUDA_CHECK(cudaMalloc(&ring_, (size_t)KV_LAYERS * ring_size_ * sizeof(KvPos)));
+  KV_CUDA_CHECK(cudaSetDevice(device_));
+  KV_CUDA_CHECK(cudaMalloc(&ring_, (size_t)n_layers_ * ring_size_ * sizeof(KvPos)));
   KV_CUDA_CHECK(cudaMalloc(&d_part_, (size_t)N_SPEC_DRAFT * KV_PART_SLOTS * kPartFloats * sizeof(float)));
-  KV_CUDA_CHECK(cudaHostAlloc(&host_, (size_t)KV_LAYERS * max_pos_ * sizeof(KvPos), cudaHostAllocPortable));
+  const size_t hbytes = (size_t)n_layers_ * max_pos_ * sizeof(KvPos);
+  if (lazy_host_) {
+    void* p = mmap(nullptr, hbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) throw std::runtime_error("KvCache: mmap failed for lazy host store");
+    madvise(p, hbytes, MADV_HUGEPAGE);
+    host_ = static_cast<KvPos*>(p);
+    h_wt_cap_ = 2048;
+    KV_CUDA_CHECK(cudaHostAlloc(&h_wt_, (size_t)h_wt_cap_ * sizeof(KvPos), cudaHostAllocPortable));
+    KV_CUDA_CHECK(cudaStreamCreateWithFlags(&wt_stream_, cudaStreamNonBlocking));
+    KV_CUDA_CHECK(cudaEventCreateWithFlags(&wt_ready_, cudaEventDisableTiming));
+  } else {
+    KV_CUDA_CHECK(cudaHostAlloc(&host_, hbytes, cudaHostAllocPortable));
+  }
   KV_CUDA_CHECK(cudaHostAlloc(&h_q_, (size_t)N_SPEC_DRAFT * ATTN_QZ_DIM * sizeof(float), cudaHostAllocPortable));
   KV_CUDA_CHECK(cudaHostAlloc(&h_part_, (size_t)N_SPEC_DRAFT * KV_CPU_PARTS * kPartFloats * sizeof(float), cudaHostAllocPortable));
   KV_CUDA_CHECK(cudaEventCreateWithFlags(&q_ready_, cudaEventDisableTiming));
 }
 
 KvCache::~KvCache() {
+  cudaSetDevice(device_);
+  if (wt_stream_) {
+    cudaStreamSynchronize(wt_stream_);
+    cudaStreamDestroy(wt_stream_);
+  }
+  if (wt_ready_) cudaEventDestroy(wt_ready_);
+  if (h_wt_) cudaFreeHost(h_wt_);
   cudaFree(ring_);
   cudaFree(d_part_);
-  cudaFreeHost(host_);
+  if (lazy_host_) {
+    if (host_) munmap(host_, (size_t)n_layers_ * max_pos_ * sizeof(KvPos));
+  } else {
+    cudaFreeHost(host_);
+  }
   cudaFreeHost(h_q_);
   cudaFreeHost(h_part_);
   cudaEventDestroy(q_ready_);
 }
 
+void KvCache::flush_write_through() const {
+  if (wt_stream_) {
+    KV_CUDA_CHECK(cudaSetDevice(device_));
+    KV_CUDA_CHECK(cudaStreamSynchronize(wt_stream_));
+  }
+}
+
+void KvCache::flush_write_through_to(int layer, int end_pos) const {
+  if (!wt_stream_ || end_pos <= 0) return;
+  if (wt_flushed_pos_[layer].load(std::memory_order_acquire) >= end_pos) return;
+  flush_write_through();
+}
+
 size_t KvCache::device_bytes() const {
-  return (size_t)KV_LAYERS * ring_size_ * sizeof(KvPos) + (size_t)N_SPEC_DRAFT * KV_PART_SLOTS * kPartFloats * sizeof(float);
+  return (size_t)n_layers_ * ring_size_ * sizeof(KvPos) + (size_t)N_SPEC_DRAFT * KV_PART_SLOTS * kPartFloats * sizeof(float);
 }
 
 size_t KvCache::host_bytes() const {
-  return (size_t)KV_LAYERS * max_pos_ * sizeof(KvPos);
+  return (size_t)n_layers_ * max_pos_ * sizeof(KvPos);
 }
 
 void KvCache::restored(cudaStream_t stream, int n) {
   if (n < 0 || n > max_pos_) throw std::invalid_argument("restored: range outside the store");
+  KV_CUDA_CHECK(cudaSetDevice(device_));
   if (!summarized_.empty()) std::fill(summarized_.begin(), summarized_.end(), 0);
-  for (int layer = 0; layer < KV_LAYERS; ++layer) {
+  for (int layer = 0; layer < n_layers_; ++layer) {
     const KvPos* store = host_layer(layer);
     for (int pos0 = std::max(0, n - ring_size_); pos0 < n;) {
       const int slot_idx = pos0 % ring_size_;
@@ -325,20 +371,53 @@ void KvCache::restored(cudaStream_t stream, int n) {
   KV_CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
+struct WtCopyArgs {
+  KvPos* dst;
+  const KvPos* src;
+  size_t bytes;
+  std::atomic<int>* flushed_pos;
+  int end_pos;
+};
+
+static void CUDART_CB wt_copy_host_cb(void* user_data) {
+  auto* args = static_cast<WtCopyArgs*>(user_data);
+  std::memcpy(args->dst, args->src, args->bytes);
+  args->flushed_pos->store(args->end_pos, std::memory_order_release);
+  delete args;
+}
+
 void KvCache::write_through(cudaStream_t stream, int layer, int pos0, int n) {
   if (n > ring_size_ || pos0 < 0 || pos0 + n > max_pos_) throw std::invalid_argument("write_through: range outside the ring or store");
   KvPos* store = host_ + (size_t)layer * max_pos_;
   if (!summarized_.empty()) summarized_[layer] = std::min(summarized_[layer], pos0 / KV_PAGE);
+  if (!lazy_host_) {
+    while (n > 0) {
+      const int slot_idx = pos0 % ring_size_;
+      const int run = std::min(n, ring_size_ - slot_idx);  // contiguous until the ring wraps
+      KV_CUDA_CHECK(
+          cudaMemcpyAsync(store + pos0, ring_layer(layer) + slot_idx, (size_t)run * sizeof(KvPos), cudaMemcpyDeviceToHost, stream));
+      pos0 += run;
+      n -= run;
+    }
+    return;
+  }
+  // Lazy mmap host store: copy D2H into pinned h_wt_ on wt_stream_ (zero stall on `stream`),
+  // then memcpy from pinned h_wt_ into mmap store on the driver callback thread.
+  KV_CUDA_CHECK(cudaEventRecord(wt_ready_, stream));
+  KV_CUDA_CHECK(cudaStreamWaitEvent(wt_stream_, wt_ready_));
   while (n > 0) {
     const int slot_idx = pos0 % ring_size_;
-    const int run = std::min(n, ring_size_ - slot_idx);  // contiguous until the ring wraps
-    KV_CUDA_CHECK(cudaMemcpyAsync(store + pos0, ring_layer(layer) + slot_idx, (size_t)run * sizeof(KvPos), cudaMemcpyDeviceToHost, stream));
+    const int run = std::min({n, ring_size_ - slot_idx, h_wt_cap_});
+    const size_t bytes = (size_t)run * sizeof(KvPos);
+    KV_CUDA_CHECK(cudaMemcpyAsync(h_wt_, ring_layer(layer) + slot_idx, bytes, cudaMemcpyDeviceToHost, wt_stream_));
+    auto* args = new WtCopyArgs{store + pos0, h_wt_, bytes, &wt_flushed_pos_[layer], pos0 + run};
+    KV_CUDA_CHECK(cudaLaunchHostFunc(wt_stream_, wt_copy_host_cb, args));
     pos0 += run;
     n -= run;
   }
 }
 
-void KvCache::attend(cudaStream_t stream, int layer, int n, const int pos[], float* const d_qz[], float* const d_out[]) {
+KvCache::AttendState KvCache::attend_begin_gpu(cudaStream_t stream, int layer, int n, const int pos[], float* const d_qz[]) {
   if (n < 1 || n > N_SPEC_DRAFT) throw std::invalid_argument("attend: bad token count " + std::to_string(n));
   for (int t = 0; t < n; ++t) {
     if (pos[t] != pos[0] + t || pos[t] < 0 || pos[t] >= max_pos_)
@@ -354,8 +433,6 @@ void KvCache::attend(cudaStream_t stream, int layer, int n, const int pos[], flo
     KV_CUDA_CHECK(cudaEventRecord(q_ready_, stream));
   }
 
-  // One launch for all tokens, over the last token's range; earlier tokens mask the positions
-  // after their own, and their trailing splits are empty partials.
   const KvPos* ring_layer = ring_ + (size_t)layer * ring_size_;
   const int len = pos[n - 1] - cold + 1;
   const int splits = (len + split_len_ - 1) / split_len_;
@@ -368,30 +445,39 @@ void KvCache::attend(cudaStream_t stream, int layer, int n, const int pos[], flo
     tk.part[t] = d_part_ + (size_t)t * KV_PART_SLOTS * kPartFloats;
   }
   cuda_kv_attn_mma_kernel<<<dim3(ATTN_KV_HEADS, splits), mma_attn::kThreads, 0, stream>>>(tk, ring_layer, ring_size_, cold, per);
+  return {layer, n, cold, splits};
+}
 
-  if (cold > 0) {
+void KvCache::attend_finish_cpu_merge(cudaStream_t stream, const AttendState& st, float* const d_qz[], float* const d_out[]) {
+  if (st.cold > 0) {
+    if (lazy_host_) flush_write_through_to(st.layer, st.cold);
     KV_CUDA_CHECK(cudaEventSynchronize(q_ready_));
     CpuAttnJob job;
-    job.store = host_layer(layer);
+    job.store = host_layer(st.layer);
     job.q = h_q_;
     job.out = h_part_;
-    job.ntok = n;
-    job.cold_len = cold;
-    if (budget_pages_ > 0 && cold / KV_PAGE > budget_pages_)
-      attend_cold_sparse(job, layer);
+    job.ntok = st.n;
+    job.cold_len = st.cold;
+    if (budget_pages_ > 0 && st.cold / KV_PAGE > budget_pages_)
+      attend_cold_sparse(job, st.layer);
     else
       run_cpu_(job);
-    for (int t = 0; t < n; ++t) {
+    for (int t = 0; t < st.n; ++t) {
       KV_CUDA_CHECK(cudaMemcpyAsync(d_part_ + ((size_t)t * KV_PART_SLOTS + KV_MAX_HOT_SPLITS) * kPartFloats,
                                     h_part_ + (size_t)t * KV_CPU_PARTS * kPartFloats, (size_t)KV_CPU_PARTS * kPartFloats * sizeof(float),
                                     cudaMemcpyHostToDevice, stream));
     }
   }
 
-  for (int t = 0; t < n; ++t) {
-    cuda_kv_attn_merge_kernel<<<ATTN_Q_HEADS, ATTN_HEAD_DIM, 0, stream>>>(d_part_ + (size_t)t * KV_PART_SLOTS * kPartFloats, splits,
-                                                                          cold > 0 ? 1 : 0, d_qz[t], d_out[t]);
+  for (int t = 0; t < st.n; ++t) {
+    cuda_kv_attn_merge_kernel<<<ATTN_Q_HEADS, ATTN_HEAD_DIM, 0, stream>>>(d_part_ + (size_t)t * KV_PART_SLOTS * kPartFloats, st.splits,
+                                                                          st.cold > 0 ? 1 : 0, d_qz[t], d_out[t]);
   }
+}
+
+void KvCache::attend(cudaStream_t stream, int layer, int n, const int pos[], float* const d_qz[], float* const d_out[]) {
+  const AttendState st = attend_begin_gpu(stream, layer, n, pos, d_qz);
+  attend_finish_cpu_merge(stream, st, d_qz, d_out);
 }
 
 void KvCache::attend_cold_sparse(CpuAttnJob job, int layer) {

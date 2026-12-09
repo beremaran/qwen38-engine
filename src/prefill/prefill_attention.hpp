@@ -32,11 +32,13 @@ class PrefillAttention {
               bool& init);
 
   int max_tokens_, chunk_;
+  int device_ = 0;
   float* acc_ = nullptr;
   __half* kvh_ = nullptr;
   int kvh_positions_ = 0;
   float* ml_ = nullptr;
   KvPos* stage_[2] = {nullptr, nullptr};
+  KvPos* h_stage_[2] = {nullptr, nullptr};
   cudaStream_t copy_stream_ = nullptr;
   cudaEvent_t ready_[2] = {nullptr, nullptr};
   cudaEvent_t free_[2] = {nullptr, nullptr};

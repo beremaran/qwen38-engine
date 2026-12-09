@@ -32,6 +32,7 @@ static_assert(NEURONS_PER_CORE * 8 + D_FFN_STREAM_SLICE == D_FFN_CPU_SLICE, "the
 constexpr int QK_K = 256;
 constexpr int BLOCKS_PER_COL = D_MODEL / QK_K;  // 20 blocks
 constexpr int BLOCKS_GPU_SLICE = D_FFN_GPU_SLICE / QK_K;
+constexpr int BLOCKS_FULL_FFN = D_FFN / QK_K;  // 68 blocks
 // Prefill also keeps the cold down_proj quantized along the cold neurons ([D_MODEL rows][this many
 // blocks] per layer, qwen38_cold_down.bin), so its GEMM sums whole blocks in integers like the rest.
 constexpr int BLOCKS_CPU_SLICE = D_FFN_CPU_SLICE / QK_K;
@@ -62,6 +63,8 @@ constexpr float ROPE_THETA = 10000000.0f;
 // Slots per decode step: the anchor token plus N_SPEC_DRAFT - 1 chained MTP
 // drafts, verified together in one batched pass over all weights.
 constexpr int N_SPEC_DRAFT = 4;
+constexpr int MAX_CONCURRENT_SESSIONS = 4;
+constexpr int MAX_BATCH_TOKENS = MAX_CONCURRENT_SESSIONS * N_SPEC_DRAFT;
 
 #pragma pack(push, 1)
 // Q4_K super-block: fp16 d and dmin, 8 sub-blocks of 32 with 6-bit scales and mins.
@@ -120,6 +123,13 @@ struct GPUFFNWeights {
   block_q4_K w_gate_gpu[D_FFN_GPU_SLICE * BLOCKS_PER_COL];  // [D_FFN_GPU_SLICE, D_MODEL] hot neurons
   block_q4_K w_up_gpu[D_FFN_GPU_SLICE * BLOCKS_PER_COL];    // [D_FFN_GPU_SLICE, D_MODEL] hot neurons
   block_q4_K w_down_gpu[D_MODEL * BLOCKS_GPU_SLICE];        // [D_MODEL, D_FFN_GPU_SLICE] row-major
+};
+
+// Full-VRAM FFN weights (all D_FFN neurons resident on GPU, used in multi-GPU mode).
+struct GPUFullFFNWeights {
+  block_q4_K w_gate[D_FFN * BLOCKS_PER_COL];     // [17408, 5120]
+  block_q4_K w_up[D_FFN * BLOCKS_PER_COL];       // [17408, 5120]
+  block_q4_K w_down[D_MODEL * BLOCKS_FULL_FFN];  // [5120, 17408] row-major
 };
 
 // lm_head and the native multi-token-prediction (MTP) draft head. Both are

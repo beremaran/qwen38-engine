@@ -106,13 +106,15 @@ void print_usage(std::FILE* out) {
        "KV cache positions held. Each costs 36 KiB of pinned host RAM (17 attention layers); the full 262144 window "
        "needs 9 GiB. Default: 262144."},
       {"--kv-window N",
-       "Newest positions kept in VRAM (about 36 KiB each). Older ones are attended on the CPU. A larger window is "
-       "faster at long context and leaves less VRAM free. Default: 65536."},
+       "Newest positions kept in VRAM per session (about 36 KiB each). Older ones are attended on the CPU. 0 auto-sizes "
+       "to the maximum safe window for --max-sessions and available VRAM. Default: 0 (auto)."},
       {"--kv-sparse-budget N",
        "Cold positions attended per token and KV head. 0 attends every cold position (exact). Otherwise the CPU "
        "attends page 0, the newest partial page and the pages of the 16 positions with the highest score bound "
        "(Quest-style), up to this many. Default: 2048."},
       {"--prefill-batch N", "Prompt tokens per prefill pass, at most the KV window. Default: 2048."},
+      {"--gpus N", "Number of GPUs to use: 0 = auto (2 when available), 1 = single-GPU hybrid, 2 = 2-GPU pipeline parallel. Default: 0."},
+      {"--max-sessions N", "Concurrent session slots (1..4). 0 = auto (4 on 2-GPU, 1 on 1-GPU). Default: 0."},
       {"--use-disk-kv-checkpoints", "Save prefix checkpoints to disk and resume a prompt from the longest one that matches. Default: off."},
       {"--disk-kv-checkpoint-size SIZE",
        "Disk limit for the checkpoints. Bytes with an optional K, M, G or T suffix (powers of 1024). Needs "
@@ -219,6 +221,10 @@ int main(int argc, char** argv) {
       engine_options.kv_sparse_budget = number(0);
     else if (arg == "--prefill-batch")
       engine_options.prefill_batch = number(0);
+    else if (arg == "--gpus")
+      engine_options.gpus = number(0);
+    else if (arg == "--max-sessions")
+      engine_options.max_sessions = number(0);
     else if (arg == "--use-disk-kv-checkpoints")
       use_disk_checkpoints = true;
     else if (arg == "--disk-kv-checkpoint-size") {

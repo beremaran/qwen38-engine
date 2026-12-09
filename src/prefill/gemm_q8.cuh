@@ -506,10 +506,12 @@ void launch_gemm_q8(cudaStream_t stream, const XQ& x, int K, int n_tokens, const
                     int ldo, int split = -1, int k_split = -1) {
   constexpr int kBN = EPI == GemmEpilogue::SiluMulF16 ? q8_detail::kBW / 2 : q8_detail::kBW;
   constexpr int kSmem = q8_detail::kSmemBytes;
-  static bool configured = false;
-  if (!configured) {
+  static uint32_t configured_mask = 0;
+  int dev = 0;
+  cudaGetDevice(&dev);
+  if (!(configured_mask & (1u << dev))) {
     cudaFuncSetAttribute(cuda_gemm_q8_kernel<EPI>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
-    configured = true;
+    configured_mask |= (1u << dev);
   }
   const dim3 grid((n_tokens + q8_detail::kBT - 1) / q8_detail::kBT, (n_rows + kBN - 1) / kBN);
   cuda_gemm_q8_kernel<EPI><<<grid, q8_detail::kThreads, kSmem, stream>>>(x, K, n_tokens, w, w2, n_rows, split < 0 ? n_rows : split,

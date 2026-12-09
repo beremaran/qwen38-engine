@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <functional>
 #include <vector>
 
@@ -16,6 +17,9 @@ struct KvConfig {
   // cold position (exact). Otherwise the CPU attends page 0, the partial last page and
   // the pages with the highest score bound, up to this many positions (Quest-style).
   int sparse_budget = 0;
+  int device = 0;            // CUDA device owning this cache's VRAM ring
+  int n_layers = KV_LAYERS;  // number of attention layers stored in this cache
+  bool lazy_host = false;    // demand-paged mmap+hugepage host store (for multi-session 262k)
 };
 
 // Quantized KV cache for all attention layers, tiered across VRAM and host RAM.
@@ -39,6 +43,11 @@ class KvCache {
   int window() const { return window_; }
   int sparse_budget() const { return budget_pages_ * KV_PAGE; }
   int max_pos() const { return max_pos_; }
+  int device() const { return device_; }
+  int n_layers() const { return n_layers_; }
+  bool is_lazy_host() const { return lazy_host_; }
+  void flush_write_through() const;
+  void flush_write_through_to(int layer, int end_pos) const;
   size_t device_bytes() const;
   size_t host_bytes() const;
 
@@ -62,10 +71,21 @@ class KvCache {
   // and writes the gated attention output to d_out[t].
   void attend(cudaStream_t stream, int layer, int n, const int pos[], float* const d_qz[], float* const d_out[]);
 
+  // Split-phase attend for multi-session batching: phase 1 launches write_through, h_q D2H,
+  // and GPU VRAM attention asynchronously; phase 2 waits for q_ready, runs CPU cold attention
+  // (while the GPU is busy with all sessions' VRAM attention!), and merges.
+  struct AttendState {
+    int layer = 0, n = 0, cold = 0, splits = 0;
+  };
+  AttendState attend_begin_gpu(cudaStream_t stream, int layer, int n, const int pos[], float* const d_qz[]);
+  void attend_finish_cpu_merge(cudaStream_t stream, const AttendState& st, float* const d_qz[], float* const d_out[]);
+
  private:
   void attend_cold_sparse(CpuAttnJob job, int layer);
 
   int window_, max_pos_, ring_size_;
+  int device_ = 0, n_layers_ = KV_LAYERS;
+  bool lazy_host_ = false;
   // Positions per GPU attention split. Fixed for the cache, and the splits start at the cold
   // boundary, so a token's sums do not depend on the other tokens of its batch.
   int split_len_;
@@ -82,6 +102,12 @@ class KvCache {
   float* h_q_ = nullptr;
   float* h_part_ = nullptr;
   cudaEvent_t q_ready_ = nullptr;
+  // Async write-through staging when lazy_host_ is true (avoids stalling stream on unpinned mmap).
+  KvPos* h_wt_ = nullptr;
+  int h_wt_cap_ = 0;
+  cudaStream_t wt_stream_ = nullptr;
+  cudaEvent_t wt_ready_ = nullptr;
+  std::atomic<int> wt_flushed_pos_[KV_LAYERS]{};
   CpuRunner run_cpu_;
 };
 

@@ -288,10 +288,12 @@ static __global__ void __launch_bounds__(ATTN_HEAD_DIM)
 
 inline void launch_prefill_attention(cudaStream_t stream, const float* qz, int n_tokens, int pos0, const PrefillAttnRange& r, float* acc,
                                      float* ml, bool init) {
-  static bool configured = false;
-  if (!configured) {
+  static uint32_t configured_mask = 0;
+  int dev = 0;
+  cudaGetDevice(&dev);
+  if (!(configured_mask & (1u << dev))) {
     cudaFuncSetAttribute(cuda_prefill_attn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)attn_detail::kSmemBytes);
-    configured = true;
+    configured_mask |= (1u << dev);
   }
   const dim3 grid((n_tokens + attn_detail::kQRows - 1) / attn_detail::kQRows, ATTN_KV_HEADS);
   cuda_prefill_attn_kernel<<<grid, attn_detail::kThreads, attn_detail::kSmemBytes, stream>>>(qz, n_tokens, pos0, r, acc, ml, init);

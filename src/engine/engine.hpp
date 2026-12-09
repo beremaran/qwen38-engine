@@ -35,7 +35,8 @@ struct EngineOptions {
   int max_context = 262144;
   // Newest positions kept in VRAM per layer (17 * 2176 bytes each). Older positions
   // are attended on the CPU, so a larger window is faster at long context.
-  int kv_window = 65536;
+  // 0 = auto-size to the maximum safe window for the chosen max_sessions and free VRAM.
+  int kv_window = 0;
   // Cold positions attended per token and KV head (Quest-style page selection); 0 is
   // exact attention over every cold position. See KvConfig::sparse_budget.
   int kv_sparse_budget = 2048;
@@ -48,6 +49,11 @@ struct EngineOptions {
   // MTP speculation: draft two extra tokens per step and keep the ones the model
   // confirms. Off, every step commits exactly one token and no draft is computed.
   bool mtp = true;
+  // Number of GPUs to use: 0 = auto (use 2 if >=2 CUDA devices are available, else 1),
+  // 1 = single-GPU hybrid, 2 = 2-GPU pipeline parallel with full-VRAM FFN.
+  int gpus = 0;
+  // Concurrent session slots (1..4). 0 = auto (4 on 2-GPU, 1 on 1-GPU).
+  int max_sessions = 0;
   // Off when empty.
   std::optional<DiskCheckpointOptions> disk_checkpoints;
 };
@@ -74,6 +80,9 @@ class Engine final : public InferenceBackend {
   PrefixMatch match_prefix(const std::vector<int>& prompt) const override;
   PrepareResult prepare(const std::vector<int>& prompt, const PrefillProgress& progress) override;
   EndReason generate(int max_new_tokens, const SamplingParams& sampling, const TokenSink& sink) override;
+  bool supports_concurrent() const override;
+  ConcurrentOutcome run_concurrent(const std::vector<int>& prompt, int max_new_tokens, const SamplingParams& sampling,
+                                   const ConcurrentCallbacks& cb) override;
   // After prepare(prompt), feeds `continuation` through the decode path (the kernels and
   // CPU split generate() uses), N_SPEC_DRAFT tokens per step, and scores each token.
   // The tokens are committed, as generated ones would be. `probes` is empty, or has one

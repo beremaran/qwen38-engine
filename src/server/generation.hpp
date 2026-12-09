@@ -67,6 +67,7 @@ class Generator {
  private:
   const char* why_cancelled() const { return shutting_down_.load() ? "server shut down" : "client left"; }
   GenerationResult run_locked(const PromptPlan& plan, const EventCallback& on_event, const ProgressCallback& on_progress);
+  GenerationResult run_concurrent(const PromptPlan& plan, const EventCallback& on_event, const ProgressCallback& on_progress);
 
   std::mutex memory_mutex_;
   std::mutex mutex_;

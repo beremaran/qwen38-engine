@@ -222,13 +222,15 @@ static __global__ void cuda_prefill_embed_kernel(const uint16_t* __restrict__ ta
   const uint4* row = reinterpret_cast<const uint4*>(table + (size_t)tokens[t] * D_MODEL);
   for (int i = threadIdx.x; i < D_MODEL / 8; i += blockDim.x) {
     const uint4 v = row[i];
-    reinterpret_cast<uint4*>(emb + (size_t)t * D_MODEL)[i] = v;
-    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
-    float4* o = reinterpret_cast<float4*>(x + (size_t)t * D_MODEL + i * 8);
-    o[0] = make_float4(__uint_as_float(w[0] << 16), __uint_as_float(w[0] & 0xFFFF0000u), __uint_as_float(w[1] << 16),
-                       __uint_as_float(w[1] & 0xFFFF0000u));
-    o[1] = make_float4(__uint_as_float(w[2] << 16), __uint_as_float(w[2] & 0xFFFF0000u), __uint_as_float(w[3] << 16),
-                       __uint_as_float(w[3] & 0xFFFF0000u));
+    if (emb) reinterpret_cast<uint4*>(emb + (size_t)t * D_MODEL)[i] = v;
+    if (x) {
+      const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+      float4* o = reinterpret_cast<float4*>(x + (size_t)t * D_MODEL + i * 8);
+      o[0] = make_float4(__uint_as_float(w[0] << 16), __uint_as_float(w[0] & 0xFFFF0000u), __uint_as_float(w[1] << 16),
+                         __uint_as_float(w[1] & 0xFFFF0000u));
+      o[1] = make_float4(__uint_as_float(w[2] << 16), __uint_as_float(w[2] & 0xFFFF0000u), __uint_as_float(w[3] << 16),
+                         __uint_as_float(w[3] & 0xFFFF0000u));
+    }
   }
 }
 

@@ -29,19 +29,20 @@ static __global__ void cuda_cold_gate_batch_kernel(const block_q4_K* __restrict_
   }
 }
 
-// mid = SiLU(gate) * up of every hot neuron; each warp takes kHotNeuronsPerWarp neurons, so it
+// mid = SiLU(gate) * up of every neuron; each warp takes kHotNeuronsPerWarp neurons, so it
 // dots their gate and up rows at once.
 constexpr int kHotNeuronsPerWarp = 2;
+template <int N_NEURONS>
 static __global__ void cuda_hot_mid_batch_kernel(const block_q4_K* __restrict__ w_gate_gpu, const block_q4_K* __restrict__ w_up_gpu,
                                                  SlotPtrs<block_q8_K> x, SlotPtrs<float> mid) {
   constexpr int N = kHotNeuronsPerWarp;
   const int idx0 = (blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32)) * N;
   const int lane_id = threadIdx.x % 32;
-  if (idx0 >= D_FFN_GPU_SLICE) return;
+  if (idx0 >= N_NEURONS) return;
   const block_q4_K* rows[2 * N];
 #pragma unroll
   for (int n = 0; n < N; ++n) {
-    const size_t idx = (size_t)min(idx0 + n, D_FFN_GPU_SLICE - 1);
+    const size_t idx = (size_t)min(idx0 + n, N_NEURONS - 1);
     rows[2 * n] = w_gate_gpu + idx * BLOCKS_PER_COL;
     rows[2 * n + 1] = w_up_gpu + idx * BLOCKS_PER_COL;
   }
@@ -50,7 +51,7 @@ static __global__ void cuda_hot_mid_batch_kernel(const block_q4_K* __restrict__ 
   if (lane_id == 0) {
 #pragma unroll
     for (int n = 0; n < N; ++n) {
-      if (idx0 + n >= D_FFN_GPU_SLICE) break;
+      if (idx0 + n >= N_NEURONS) break;
 #pragma unroll
       for (int t = 0; t < N_SPEC_DRAFT; ++t) {
         const float g = gu[2 * n][t], u = gu[2 * n + 1][t];
@@ -68,7 +69,54 @@ void launch_ffn_gate_batch_kernel(cudaStream_t stream, const block_q4_K* w_gate_
 void launch_ffn_gpu_hot_batch_kernel(cudaStream_t stream, const block_q4_K* w_gate_gpu, const block_q4_K* w_up_gpu,
                                      SlotPtrs<block_q8_K> x_q8, SlotPtrs<float> mid) {
   constexpr int kPerBlock = 8 * kHotNeuronsPerWarp;
-  cuda_hot_mid_batch_kernel<<<(D_FFN_GPU_SLICE + kPerBlock - 1) / kPerBlock, 256, 0, stream>>>(w_gate_gpu, w_up_gpu, x_q8, mid);
+  cuda_hot_mid_batch_kernel<D_FFN_GPU_SLICE><<<(D_FFN_GPU_SLICE + kPerBlock - 1) / kPerBlock, 256, 0, stream>>>(w_gate_gpu, w_up_gpu, x_q8, mid);
+}
+
+void launch_ffn_gpu_full_batch_kernel(cudaStream_t stream, const block_q4_K* w_gate, const block_q4_K* w_up,
+                                      SlotPtrs<block_q8_K> x_q8, SlotPtrs<float> mid) {
+  constexpr int kPerBlock = 8 * kHotNeuronsPerWarp;
+  cuda_hot_mid_batch_kernel<D_FFN><<<(D_FFN + kPerBlock - 1) / kPerBlock, 256, 0, stream>>>(w_gate, w_up, x_q8, mid);
+}
+
+template <int S>
+static __global__ void cuda_full_mid_multi_kernel(const block_q4_K* __restrict__ w_gate, const block_q4_K* __restrict__ w_up,
+                                                  BatchPtrs<block_q8_K> x, BatchPtrs<float> mid) {
+  // 1 neuron (2 rows: gate + up) per warp keeps registers compact when S >= 2.
+  constexpr int N = 1;
+  const int idx0 = (blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32)) * N;
+  const int lane_id = threadIdx.x % 32;
+  if (idx0 >= D_FFN) return;
+  const block_q4_K* rows[2 * N];
+#pragma unroll
+  for (int n = 0; n < N; ++n) {
+    const size_t idx = (size_t)min(idx0 + n, D_FFN - 1);
+    rows[2 * n] = w_gate + idx * BLOCKS_PER_COL;
+    rows[2 * n + 1] = w_up + idx * BLOCKS_PER_COL;
+  }
+  float gu[2 * N][S * N_SPEC_DRAFT];
+  cuda_warp_dot_qw_multi<BLOCKS_PER_COL, S, 2 * N>(rows, x, lane_id, gu);
+  if (lane_id == 0) {
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+      if (idx0 + n >= D_FFN) break;
+#pragma unroll
+      for (int k = 0; k < S * N_SPEC_DRAFT; ++k) {
+        const float g = gu[2 * n][k], u = gu[2 * n + 1][k];
+        mid[k][idx0 + n] = (g / (1.0f + expf(-g))) * u;
+      }
+    }
+  }
+}
+
+void launch_ffn_gpu_full_multi_kernel(cudaStream_t stream, const block_q4_K* w_gate, const block_q4_K* w_up,
+                                      BatchPtrs<block_q8_K> x_q8, BatchPtrs<float> mid, int n_sessions) {
+  if (n_sessions == 1) {
+    launch_ffn_gpu_full_batch_kernel(stream, w_gate, w_up, x_q8.slice(0), mid.slice(0));
+    return;
+  }
+  const int n_tok = n_sessions * N_SPEC_DRAFT;
+  const unsigned blocks = (unsigned)((D_FFN + 63) / 64);
+  cuda_ffn_silu_mul_m16_kernel<BLOCKS_PER_COL><<<blocks, 128, 0, stream>>>(w_gate, w_up, x_q8, mid, D_FFN, n_tok);
 }
 
 // --- Streamed cold neurons: the last D_FFN_STREAM_SLICE of the cold slice, computed on the GPU

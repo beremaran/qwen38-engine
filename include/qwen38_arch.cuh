@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include "qwen38_common.hpp"
+#include "qwen38_mma_multi.cuh"
 
 namespace qwen38 {
 
@@ -13,6 +14,19 @@ template <typename T>
 struct SlotPtrs {
   T* p[N_SPEC_DRAFT];
   __host__ __device__ T* operator[](int t) const { return p[t]; }
+};
+
+// Device pointers for up to MAX_CONCURRENT_SESSIONS * N_SPEC_DRAFT tokens in one batched decode step.
+template <typename T>
+struct BatchPtrs {
+  T* p[MAX_BATCH_TOKENS];
+  __host__ __device__ T* operator[](int t) const { return p[t]; }
+  __host__ __device__ SlotPtrs<T> slice(int s) const {
+    SlotPtrs<T> out;
+#pragma unroll
+    for (int t = 0; t < N_SPEC_DRAFT; ++t) out.p[t] = p[s * N_SPEC_DRAFT + t];
+    return out;
+  }
 };
 
 __device__ __forceinline__ float warp_reduce_sum(float val) {
@@ -96,6 +110,13 @@ static __global__ void cuda_rmsnorm_and_quant_q8K_kernel(const float* __restrict
 // Launch with N_SPEC_DRAFT blocks of 256 threads, one block per slot. Null x_norm slots are not written.
 static __global__ void cuda_rmsnorm_and_quant_q8K_batch_kernel(SlotPtrs<float> x, const float* __restrict__ d_norm_w,
                                                                SlotPtrs<float> x_norm, SlotPtrs<block_q8_K> x_q8) {
+  const int t = blockIdx.x;
+  block_rmsnorm_and_quant_q8K(x[t], d_norm_w, x_norm[t], x_q8[t]);
+}
+
+// Multi-session version: launch with (S * N_SPEC_DRAFT) blocks of 256 threads.
+static __global__ void cuda_rmsnorm_and_quant_q8K_multi_kernel(BatchPtrs<float> x, const float* __restrict__ d_norm_w,
+                                                               BatchPtrs<float> x_norm, BatchPtrs<block_q8_K> x_q8) {
   const int t = blockIdx.x;
   block_rmsnorm_and_quant_q8K(x[t], d_norm_w, x_norm[t], x_q8[t]);
 }
@@ -261,6 +282,147 @@ void launch_matvec_qw_batch(cudaStream_t stream, const block_q4_K* W, SlotPtrs<b
   cuda_matvec_qw_batch_kernel<N_BLOCKS><<<blocks, 256, 0, stream>>>(W, x, out, n_rows, add_residual);
 }
 
+// Multi-session warp dot: reads each weight block ONCE for all S * N_SPEC_DRAFT tokens,
+// processing one session (4 tokens) at a time in L1 cache to keep register pressure low.
+template <int N_BLOCKS, int S, int R>
+__device__ __forceinline__ void cuda_warp_dot_qw_multi(const block_q4_K* const (&w_rows)[R], const BatchPtrs<block_q8_K>& x, int lane_id,
+                                                       float (&out)[R][S * N_SPEC_DRAFT]) {
+  static_assert(sizeof(block_q4_K) == 9 * sizeof(uint4), "a block is a 16-byte header and 8 x 16 qs bytes");
+  constexpr int NT = N_SPEC_DRAFT;
+  const int sub = lane_id & 7, c = sub >> 1, h = sub & 1, bl = lane_id >> 3;
+  const int is = 2 * c;
+  float acc[R][S * NT];
+#pragma unroll
+  for (int r = 0; r < R; ++r)
+#pragma unroll
+    for (int k = 0; k < S * NT; ++k) acc[r][k] = 0.0f;
+
+  for (int b0 = 0; b0 < N_BLOCKS; b0 += 4) {
+    const int b = b0 + bl;
+    if (N_BLOCKS % 4 != 0 && b >= N_BLOCKS) break;
+    uint4 hdr[R], q[R];
+    float2 dm[R];
+    int sc1[R], m1[R], sc2[R], m2[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const uint4* p = reinterpret_cast<const uint4*>(w_rows[r] + b);
+      hdr[r] = p[0];
+      q[r] = p[1 + 2 * c + h];
+      const uint32_t hw[4] = {hdr[r].x, hdr[r].y, hdr[r].z, hdr[r].w};
+      dm[r] = __half22float2(*reinterpret_cast<const __half2*>(&hw[0]));
+      const uint8_t* scales = reinterpret_cast<const uint8_t*>(&hw[1]);
+      if (c < 2) {
+        sc1[r] = scales[is] & 63;
+        m1[r] = scales[is + 4] & 63;
+        sc2[r] = scales[is + 1] & 63;
+        m2[r] = scales[is + 5] & 63;
+      } else {
+        sc1[r] = (scales[is + 4] & 0xF) | ((scales[is - 4] >> 6) << 4);
+        m1[r] = (scales[is + 4] >> 4) | ((scales[is - 0] >> 6) << 4);
+        sc2[r] = (scales[is + 5] & 0xF) | ((scales[is - 3] >> 6) << 4);
+        m2[r] = (scales[is + 5] >> 4) | ((scales[is + 1] >> 6) << 4);
+      }
+    }
+#pragma unroll
+    for (int s = 0; s < S; ++s) {
+      int x_lo[NT][4], x_hi[NT][4], xsum_lo[NT], xsum_hi[NT];
+      float xd[NT];
+#pragma unroll
+      for (int t = 0; t < NT; ++t) {
+        const block_q8_K& xb = x[s * NT + t][b];
+        const int* lo = reinterpret_cast<const int*>(xb.qs + 64 * c + 16 * h);
+        const int* hi = reinterpret_cast<const int*>(xb.qs + 64 * c + 32 + 16 * h);
+        int s_lo = 0, s_hi = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          x_lo[t][i] = lo[i];
+          x_hi[t][i] = hi[i];
+          s_lo = __dp4a(0x01010101, x_lo[t][i], s_lo);
+          s_hi = __dp4a(0x01010101, x_hi[t][i], s_hi);
+        }
+        xsum_lo[t] = s_lo;
+        xsum_hi[t] = s_hi;
+        xd[t] = xb.d;
+      }
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        const uint32_t qw[4] = {q[r].x, q[r].y, q[r].z, q[r].w};
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+          int dot_lo = 0, dot_hi = 0;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            dot_lo = __dp4a(int(qw[i] & 0x0F0F0F0Fu), x_lo[t][i], dot_lo);
+            dot_hi = __dp4a(int((qw[i] >> 4) & 0x0F0F0F0Fu), x_hi[t][i], dot_hi);
+          }
+          const int dot = sc1[r] * dot_lo + sc2[r] * dot_hi;
+          const int mins = m1[r] * xsum_lo[t] + m2[r] * xsum_hi[t];
+          acc[r][s * NT + t] += xd[t] * (dm[r].x * float(dot) - dm[r].y * float(mins));
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r)
+#pragma unroll
+    for (int k = 0; k < S * NT; ++k) out[r][k] = warp_reduce_sum(acc[r][k]);
+}
+
+template <int N_BLOCKS, int S>
+__global__ void cuda_matvec_qw_multi_kernel(const block_q4_K* __restrict__ W, BatchPtrs<block_q8_K> x, BatchPtrs<float> out, int n_rows,
+                                            bool add_residual = false) {
+  constexpr int R = S >= 3 ? 2 : kBatchRowsPerWarp<N_BLOCKS>;
+  const int row0 = (blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32)) * R;
+  const int lane_id = threadIdx.x % 32;
+  if (row0 >= n_rows) return;
+  const block_q4_K* rows[R];
+#pragma unroll
+  for (int r = 0; r < R; ++r) rows[r] = W + (size_t)min(row0 + r, n_rows - 1) * N_BLOCKS;
+  float s[R][S * N_SPEC_DRAFT];
+  cuda_warp_dot_qw_multi<N_BLOCKS, S, R>(rows, x, lane_id, s);
+  if (lane_id == 0) {
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      if (row0 + r >= n_rows) break;
+#pragma unroll
+      for (int k = 0; k < S * N_SPEC_DRAFT; ++k) out[k][row0 + r] = add_residual ? out[k][row0 + r] + s[r][k] : s[r][k];
+    }
+  }
+}
+
+template <int N_BLOCKS>
+void launch_matvec_qw_multi(cudaStream_t stream, const block_q4_K* W, BatchPtrs<block_q8_K> x, BatchPtrs<float> out, int n_rows,
+                            int n_sessions, bool add_residual = false) {
+  if (n_sessions == 1) {
+    launch_matvec_qw_batch<N_BLOCKS>(stream, W, x.slice(0), out.slice(0), n_rows, add_residual);
+    return;
+  }
+  const int n_tok = n_sessions * N_SPEC_DRAFT;
+  if (add_residual && N_BLOCKS >= 24) {
+    // High W:X reuse (128 rows/block) + Split-K=4 to saturate all 66 SMs via atomicAdd.
+    constexpr int kSplits = N_BLOCKS >= 64 ? 4 : 2;
+    constexpr int kTiles = N_BLOCKS >= 64 ? 4 : 2;
+    constexpr int kBlockRows = 4 * kTiles * 8;
+    const dim3 grid((unsigned)((n_rows + kBlockRows - 1) / kBlockRows), kSplits);
+    cuda_gemm_q8_m16_kernel<N_BLOCKS, kSplits, kTiles><<<grid, 128, 0, stream>>>(W, x, out, n_rows, n_tok, true);
+  } else {
+    // 64 rows/block (2 tiles/warp) for large-N projections (qkv, z, q, lm_head), 32 for small-N (k, v).
+    if (n_rows >= 4096) {
+      const unsigned blocks = (unsigned)((n_rows + 63) / 64);
+      cuda_gemm_q8_m16_kernel<N_BLOCKS, 1, 2><<<blocks, 128, 0, stream>>>(W, x, out, n_rows, n_tok, add_residual);
+    } else {
+      const unsigned blocks = (unsigned)((n_rows + 31) / 32);
+      cuda_gemm_q8_m16_kernel<N_BLOCKS, 1, 1><<<blocks, 128, 0, stream>>>(W, x, out, n_rows, n_tok, add_residual);
+    }
+  }
+}
+
+// Launch with grid (N_BLOCKS, S * N_SPEC_DRAFT) and 32 threads.
+static __global__ void cuda_quantize_vec_to_q8K_multi_kernel(BatchPtrs<float> vec, BatchPtrs<block_q8_K> vec_q8) {
+  const int t = blockIdx.y;
+  warp_quantize_q8K_block(vec[t] + blockIdx.x * QK_K, vec_q8[t] + blockIdx.x, threadIdx.x);
+}
+
 // Launch with grid N_BLOCKS and 32 threads.
 static __global__ void cuda_quantize_vec_to_q8K_kernel(const float* __restrict__ d_vec, block_q8_K* __restrict__ d_vec_q8) {
   warp_quantize_q8K_block(d_vec + blockIdx.x * QK_K, d_vec_q8 + blockIdx.x, threadIdx.x);
@@ -299,6 +461,16 @@ struct SpecBuffers {
   SlotPtrs<block_q8_K> x_q8, attn_q8, mid_q8;
 };
 
+// Device scratch for up to MAX_CONCURRENT_SESSIONS batched decode sessions.
+struct MultiSpecBuffers {
+  BatchPtrs<float> x, x_norm, qkv, z, attn_out, mid;
+  BatchPtrs<block_q8_K> x_q8, attn_q8, mid_q8;
+  SpecBuffers slice(int s) const {
+    return {x.slice(s), x_norm.slice(s), qkv.slice(s), z.slice(s), attn_out.slice(s), mid.slice(s),
+            x_q8.slice(s), attn_q8.slice(s), mid_q8.slice(s)};
+  }
+};
+
 // Per decode step, per DeltaNet layer: the values each slot's rank-1 state update used.
 struct DeltaNetStepLog {
   float alpha[N_SPEC_DRAFT][DELTANET_V_HEADS];
@@ -330,15 +502,27 @@ void launch_cold_stream_ffn(cudaStream_t stream, const NeuronPacket* stream_pack
 void launch_ffn_gpu_hot_batch_kernel(cudaStream_t stream, const block_q4_K* w_gate_gpu, const block_q4_K* w_up_gpu,
                                      SlotPtrs<block_q8_K> x_q8, SlotPtrs<float> mid);
 
+void launch_ffn_gpu_full_batch_kernel(cudaStream_t stream, const block_q4_K* w_gate, const block_q4_K* w_up,
+                                      SlotPtrs<block_q8_K> x_q8, SlotPtrs<float> mid);
+
+void launch_ffn_gpu_full_multi_kernel(cudaStream_t stream, const block_q4_K* w_gate, const block_q4_K* w_up,
+                                      BatchPtrs<block_q8_K> x_q8, BatchPtrs<float> mid, int n_sessions);
+
 // dn_idx selects this layer inside every buffer of `dn`.
 void launch_deltanet_layer_batch(cudaStream_t stream, const GPUDeltaNetWeights* w_dn, const SpecBuffers& b, const DeltaNetState& dn,
                                  int dn_idx);
 
+void launch_deltanet_layer_multi(cudaStream_t stream, const GPUDeltaNetWeights* w_dn, const MultiSpecBuffers& b,
+                                 const DeltaNetState* const dns[], int n_sessions, int dn_idx);
+
 // Sets every layer's state to the state after slot `slot` of the last decode step,
 // bit-identical to what that step computed.
-void launch_deltanet_replay(cudaStream_t stream, const DeltaNetState& dn, int slot);
+void launch_deltanet_replay(cudaStream_t stream, const DeltaNetState& dn, int slot, int n_layers = DELTANET_LAYERS);
 
 void launch_full_attn_layer_batch(cudaStream_t stream, const GPUFullAttnWeights* w_fa, const SpecBuffers& b, KvCache& kv, int kv_layer,
                                   const int pos[N_SPEC_DRAFT]);
+
+void launch_full_attn_layer_multi(cudaStream_t stream, const GPUFullAttnWeights* w_fa, const MultiSpecBuffers& b, KvCache* const kvs[],
+                                  int n_sessions, int kv_layer, const int pos[][N_SPEC_DRAFT]);
 
 }  // namespace qwen38

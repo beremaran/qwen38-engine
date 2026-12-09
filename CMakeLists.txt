@@ -61,7 +61,7 @@ target_link_libraries(check_cold_stream PRIVATE qwen38_arch_flags)
 
 add_executable(check_warp_dot tools/check_warp_dot.cu)
 target_link_libraries(check_warp_dot PRIVATE qwen38_arch_flags)
-add_executable(check_mtp_head tools/check_mtp_head.cu src/gpu/mtp_head.cu src/kv/kv_cache.cu src/kv/cpu_attention.cpp)
+add_executable(check_mtp_head tools/check_mtp_head.cu src/gpu/mtp_head.cu src/gpu/gate_and_ffn_gpu.cu src/kv/kv_cache.cu src/kv/cpu_attention.cpp)
 target_link_libraries(check_mtp_head PRIVATE qwen38_arch_flags OpenMP::OpenMP_CXX)
 target_compile_options(check_mtp_head PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp>)
 

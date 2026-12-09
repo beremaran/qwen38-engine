@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <stdexcept>
 #include <vector>
 
 #include "src/engine/sampler.hpp"
@@ -53,7 +54,22 @@ using PrefillProgress = std::function<bool(int done, int total)>;
 // Receives each generated token in order. Return Flow::Stop to end generation.
 using TokenSink = std::function<Flow(int token)>;
 
-// One conversation state, one caller at a time. Callers serialize access.
+struct ConcurrentCallbacks {
+  std::function<void(const PrefixMatch&)> on_match;
+  PrefillProgress on_prefill;
+  std::function<void(const PrepareResult&, double prefill_seconds)> on_prepared;
+  TokenSink on_token;
+};
+
+struct ConcurrentOutcome {
+  PrepareResult prepared;
+  EndReason end = EndReason::MaxTokens;
+  DecodeStats decode_stats;
+  double prefill_seconds = 0.0;
+  double decode_seconds = 0.0;
+};
+
+// One conversation state, one caller at a time (or concurrent when supports_concurrent() is true).
 class InferenceBackend {
  public:
   virtual ~InferenceBackend() = default;
@@ -75,6 +91,13 @@ class InferenceBackend {
   // Continues from the state left by a completed prepare() or generate().
   // Throws std::invalid_argument when `sampling` fails SamplingParams::validate().
   virtual EndReason generate(int max_new_tokens, const SamplingParams& sampling, const TokenSink& sink) = 0;
+
+  // True when the backend runs multiple concurrent sessions safely via run_concurrent().
+  virtual bool supports_concurrent() const { return false; }
+  virtual ConcurrentOutcome run_concurrent(const std::vector<int>& /*prompt*/, int /*max_new_tokens*/, const SamplingParams& /*sampling*/,
+                                           const ConcurrentCallbacks& /*cb*/) {
+    throw std::logic_error("concurrent execution not supported by this backend");
+  }
 };
 
 }  // namespace qwen38

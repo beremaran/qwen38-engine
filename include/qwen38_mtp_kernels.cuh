@@ -32,6 +32,13 @@ static __global__ void cuda_mtp_dense_ffn_mid_kernel(const block_q4_K* __restric
 void launch_mtp_draft_step(cudaStream_t stream, const MTPHeadWeights* w_mtp, const float* d_hidden_in, const float* d_embed_in,
                            float* d_concat_buf, block_q8_K* d_concat_q8, block_q8_K* d_scratch_q8_5120, float* d_cur, float* d_cur_norm,
                            block_q8_K* d_cur_q8, float* d_qz_buf, float* d_kv_buf, float* d_attn_out, block_q8_K* d_attn_q8,
-                           float* d_mid_buf, block_q8_K* d_mid_q8, KvCache& kv, int pos, float* d_mtp_hidden_out);
+                           float* d_mid_buf, block_q8_K* d_mid_q8, KvCache& kv, int pos, float* d_mtp_hidden_out,
+                           int mtp_kv_layer = FULL_ATTN_LAYERS);
+
+// Batched MTP draft step for S (1..N_SPEC_DRAFT) sessions simultaneously, reading MTP weights ONCE!
+void launch_mtp_draft_batch(cudaStream_t stream, const MTPHeadWeights* w_mtp, int n_sessions, SlotPtrs<float> hidden_in,
+                            SlotPtrs<float> embed_in, SlotPtrs<float> concat_buf, SlotPtrs<block_q8_K> concat_q8,
+                            SlotPtrs<block_q8_K> scratch_q8_5120, const SpecBuffers& sb, KvCache* const kvs[], const int pos[],
+                            SlotPtrs<float> hidden_out, int mtp_kv_layer);
 
 }  // namespace qwen38

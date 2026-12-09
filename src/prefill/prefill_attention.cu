@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 #include "src/prefill/prefill_attention.cuh"
@@ -25,9 +26,11 @@ PrefillAttention::PrefillAttention(int max_tokens, int chunk_positions, float* a
       kvh_(static_cast<__half*>(kv_scratch)),
       kvh_positions_((int)(kv_scratch_bytes / (attn_detail::kKvPosHalves * sizeof(__half)))) {
   if (kvh_positions_ < 1) throw std::invalid_argument("PrefillAttention: the K/V scratch holds no position");
+  PA_CUDA_CHECK(cudaGetDevice(&device_));
   PA_CUDA_CHECK(cudaMalloc(&ml_, (size_t)max_tokens * ATTN_Q_HEADS * 2 * sizeof(float)));
   for (int i = 0; i < 2; ++i) {
     PA_CUDA_CHECK(cudaMalloc(&stage_[i], (size_t)chunk_ * sizeof(KvPos)));
+    PA_CUDA_CHECK(cudaHostAlloc(&h_stage_[i], (size_t)chunk_ * sizeof(KvPos), cudaHostAllocPortable));
     PA_CUDA_CHECK(cudaEventCreateWithFlags(&ready_[i], cudaEventDisableTiming));
     PA_CUDA_CHECK(cudaEventCreateWithFlags(&free_[i], cudaEventDisableTiming));
   }
@@ -36,9 +39,11 @@ PrefillAttention::PrefillAttention(int max_tokens, int chunk_positions, float* a
 }
 
 PrefillAttention::~PrefillAttention() {
+  cudaSetDevice(device_);
   cudaFree(ml_);
   for (int i = 0; i < 2; ++i) {
     cudaFree(stage_[i]);
+    cudaFreeHost(h_stage_[i]);
     cudaEventDestroy(ready_[i]);
     cudaEventDestroy(free_[i]);
   }
@@ -62,6 +67,18 @@ void PrefillAttention::attend(cudaStream_t stream, const KvPos* kv, int kv_mod, 
   }
 }
 
+struct ColdStageArgs {
+  KvPos* dst;
+  const KvPos* src;
+  size_t bytes;
+};
+
+static void CUDART_CB cold_stage_host_cb(void* user_data) {
+  auto* args = static_cast<ColdStageArgs*>(user_data);
+  std::memcpy(args->dst, args->src, args->bytes);
+  delete args;
+}
+
 void PrefillAttention::run(cudaStream_t stream, KvCache& kv, int layer, const float* d_qz, int n, int p0, __half* d_out, const XQ* q8_out) {
   if (n < 1 || n > max_tokens_ || n > kv.ring_size()) throw std::invalid_argument("PrefillAttention::run: bad token count");
   if (p0 + n > kv.max_pos()) throw std::invalid_argument("PrefillAttention::run: positions beyond the cache");
@@ -71,6 +88,7 @@ void PrefillAttention::run(cudaStream_t stream, KvCache& kv, int layer, const fl
   bool init = true;
 
   const KvPos* host = kv.host_layer(layer);
+  if (cold > 0 && kv.is_lazy_host()) kv.flush_write_through_to(layer, cold);
   // Cold chunks are read from the host store, which the main stream filled with write_through.
   PA_CUDA_CHECK(cudaEventRecord(written_, stream));
   PA_CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, written_));
@@ -80,7 +98,14 @@ void PrefillAttention::run(cudaStream_t stream, KvCache& kv, int layer, const fl
     // An event that was never recorded completes at once, so this is safe for the first two chunks.
     // It also guards the staging buffers against the kernel of the previous layer.
     PA_CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, free_[buf]));
-    PA_CUDA_CHECK(cudaMemcpyAsync(stage_[buf], host + start, (size_t)len * sizeof(KvPos), cudaMemcpyHostToDevice, copy_stream_));
+    if (kv.is_lazy_host()) {
+      // Stage mmap -> pinned h_stage_[buf] asynchronously on copy_stream_ (zero host sync!).
+      auto* args = new ColdStageArgs{h_stage_[buf], host + start, (size_t)len * sizeof(KvPos)};
+      PA_CUDA_CHECK(cudaLaunchHostFunc(copy_stream_, cold_stage_host_cb, args));
+      PA_CUDA_CHECK(cudaMemcpyAsync(stage_[buf], h_stage_[buf], (size_t)len * sizeof(KvPos), cudaMemcpyHostToDevice, copy_stream_));
+    } else {
+      PA_CUDA_CHECK(cudaMemcpyAsync(stage_[buf], host + start, (size_t)len * sizeof(KvPos), cudaMemcpyHostToDevice, copy_stream_));
+    }
     PA_CUDA_CHECK(cudaEventRecord(ready_[buf], copy_stream_));
     PA_CUDA_CHECK(cudaStreamWaitEvent(stream, ready_[buf]));
     attend(stream, stage_[buf], 0, start, start, start + len, false, d_qz, n, p0, init);
