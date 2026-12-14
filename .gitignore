@@ -10,3 +10,18 @@ __pycache__/
 *.pyc
 .venv/
 .env
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
+
+# secrets & credentials
+*.pem
+*.key
+credentials.json
+.aws/
+.gcloud/
+
+# build output
+dist/
