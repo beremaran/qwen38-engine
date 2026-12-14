@@ -145,3 +145,19 @@ make test
 - [docs/server.md](docs/server.md) — OpenAI HTTP API reference, sampling defaults, CLI flags, and systemd service
 - [docs/docker.md](docs/docker.md) — Building and running with Docker / Docker Compose
 - [docs/benchmarks.md](docs/benchmarks.md) — BF16 fidelity and 4-session 262k-context throughput benchmarks
+
+## License
+
+The engine source in this repository is released under the [Apache License 2.0](LICENSE).
+
+The model weights are **not** part of this repository. `Qwen/Qwen3.8-27B` is downloaded separately from Hugging Face and is governed by its own upstream license and terms; review them before redistributing or serving the weights. Third-party code under [`third_party/`](third_party/) retains its own upstream licenses (see [`third_party/nlohmann/LICENSE`](third_party/nlohmann/LICENSE)).
+
+## Maintenance
+
+This is a personal, single-maintainer project built as a portfolio piece and for daily use on one specific machine (Zen 4 + 2× RTX 4070 Ti SUPER). It is intentionally specialized to `Qwen3.8-27B` on `sm_89`, not a general-purpose inference framework.
+
+Expectations, stated plainly:
+
+- **Best effort, not SLA.** Issues and pull requests are welcome and I read everything, but there is no response-time guarantee and no roadmap committed to.
+- **Hardware-bound.** I can only reproduce and verify changes on the hardware listed above. CI covers the parts that build on hosted Linux runners (formatting, linting, and the Python test suite); the CUDA build and GPU tests need the target hardware and are run manually.
+- **Breaking changes happen.** This tracks a moving model and a hand-rolled kernel stack; interfaces may change without a deprecation cycle.
