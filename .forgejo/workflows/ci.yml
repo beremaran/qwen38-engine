@@ -1,0 +1,68 @@
+name: CI
+
+# Forgejo twin of .github/workflows/ci.yml — same checks, same pinned tools.
+#
+# Why two copies: Forgejo reads ONE workflow directory, preferring
+# .forgejo/workflows/ and only falling back to .github/workflows/ when the
+# former is absent (v15 behaviour). GitHub only reads .github/workflows/.
+# Keeping an identical file in each location means the checks run on whichever
+# remote is used, with no double-run (each platform sees only its own dir).
+# If you change one, change the other.
+#
+# Hardware-independent static checks only; the CUDA build and GPU tests need
+# the target hardware and run on a self-hosted runner (see CONTRIBUTING.md).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # Forgejo defines the `github` context as an alias of its native context, so
+  # github.ref is valid here and keeps this file identical to the GitHub twin.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-checks:
+    name: Format & lint
+    # The Forgejo-wide runner registers the "ubuntu-latest" label (and "docker").
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Pinned so the check is deterministic and matches the version the tree
+      # is formatted with (clang-format 23.1.5, ruff 0.17.6).
+      - name: Install pinned tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install clang-format==23.1.5 ruff==0.17.6
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+
+      # Same source globs as the Makefile's SOURCES / PY_SOURCES.
+      - name: clang-format (C/C++/CUDA)
+        run: |
+          git ls-files '*.cpp' '*.hpp' '*.cu' '*.cuh' '*.h' ':!third_party' \
+            | xargs clang-format --dry-run --Werror
+
+      - name: ruff format (Python)
+        run: |
+          git ls-files '*.py' ':!third_party' | xargs ruff format --check
+
+      - name: ruff lint (Python)
+        run: |
+          git ls-files '*.py' ':!third_party' | xargs ruff check
+
+      - name: shellcheck (systemd helpers)
+        run: shellcheck systemd/qwen38-*

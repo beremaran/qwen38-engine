@@ -1,0 +1,57 @@
+name: CI
+
+# Hardware-independent static checks only. The CUDA build and GPU test suite
+# need the target hardware (Linux, nvcc, sm_89, AVX-512+VNNI) and are run on a
+# self-hosted runner, not here; see CONTRIBUTING.md.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-checks:
+    name: Format & lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Pinned so the check is deterministic and matches the version the tree
+      # is formatted with (clang-format 23.1.5, ruff 0.17.6).
+      - name: Install pinned tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install clang-format==23.1.5 ruff==0.17.6
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+
+      # Same source globs as the Makefile's SOURCES / PY_SOURCES.
+      - name: clang-format (C/C++/CUDA)
+        run: |
+          git ls-files '*.cpp' '*.hpp' '*.cu' '*.cuh' '*.h' ':!third_party' \
+            | xargs clang-format --dry-run --Werror
+
+      - name: ruff format (Python)
+        run: |
+          git ls-files '*.py' ':!third_party' | xargs ruff format --check
+
+      - name: ruff lint (Python)
+        run: |
+          git ls-files '*.py' ':!third_party' | xargs ruff check
+
+      - name: shellcheck (systemd helpers)
+        run: shellcheck systemd/qwen38-*
