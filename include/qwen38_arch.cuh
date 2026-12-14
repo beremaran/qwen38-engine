@@ -161,8 +161,7 @@ __device__ __forceinline__ void cuda_warp_dot_qw_rows(const BlockT* const (&w_ro
       }
 #pragma unroll
       for (int r = 0; r < R; ++r) {
-        const int wv[8] = {int(q0[r].x), int(q0[r].y), int(q0[r].z), int(q0[r].w),
-                           int(q1[r].x), int(q1[r].y), int(q1[r].z), int(q1[r].w)};
+        const int wv[8] = {int(q0[r].x), int(q0[r].y), int(q0[r].z), int(q0[r].w), int(q1[r].x), int(q1[r].y), int(q1[r].z), int(q1[r].w)};
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
           int dot = 0;
@@ -260,8 +259,7 @@ __device__ __forceinline__ void cuda_warp_dot_qw_rows(const BlockT* const (&w_ro
 }
 
 template <int N_BLOCKS, int NT, typename BlockT, typename Q8Ptr>
-__device__ __forceinline__ void cuda_warp_dot_qw(const BlockT* __restrict__ w_row, const Q8Ptr (&x)[NT], int lane_id,
-                                                 float (&out)[NT]) {
+__device__ __forceinline__ void cuda_warp_dot_qw(const BlockT* __restrict__ w_row, const Q8Ptr (&x)[NT], int lane_id, float (&out)[NT]) {
   const BlockT* const rows[1] = {w_row};
   float o[1][NT];
   cuda_warp_dot_qw_rows<N_BLOCKS, NT, 1>(rows, x, lane_id, o);
@@ -340,8 +338,8 @@ __device__ __forceinline__ void cuda_warp_dot_qw_multi(const block_qw* const (&w
 }
 
 template <int N_BLOCKS, typename BlockT>
-void launch_matvec_qw_multi(cudaStream_t stream, const BlockT* W, BatchPtrs<block_q8_K> x, BatchPtrs<float> out, int n_rows,
-                            int n_sessions, bool add_residual = false) {
+void launch_matvec_qw_multi(cudaStream_t stream, const BlockT* W, BatchPtrs<block_q8_K> x, BatchPtrs<float> out, int n_rows, int n_sessions,
+                            bool add_residual = false) {
   if (n_sessions == 1) {
     launch_matvec_qw_batch<N_BLOCKS>(stream, W, x.slice(0), out.slice(0), n_rows, add_residual);
     return;
@@ -413,8 +411,8 @@ struct MultiSpecBuffers {
   BatchPtrs<float> x, x_norm, qkv, z, attn_out, mid;
   BatchPtrs<block_q8_K> x_q8, attn_q8, mid_q8;
   SpecBuffers slice(int s) const {
-    return {x.slice(s), x_norm.slice(s), qkv.slice(s), z.slice(s), attn_out.slice(s), mid.slice(s),
-            x_q8.slice(s), attn_q8.slice(s), mid_q8.slice(s)};
+    return {x.slice(s),   x_norm.slice(s), qkv.slice(s),     z.slice(s),     attn_out.slice(s),
+            mid.slice(s), x_q8.slice(s),   attn_q8.slice(s), mid_q8.slice(s)};
   }
 };
 
@@ -438,17 +436,17 @@ struct DeltaNetState {
 
 void launch_ffn_gate_batch_kernel(cudaStream_t stream, const block_qw* w_gate_cpu, SlotPtrs<block_q8_K> x_q8, float* d_gate_vals);
 
-void launch_cold_stream_ffn(cudaStream_t stream, const NeuronPacket* stream_packets, const block_qw* w_gate_cpu,
-                            SlotPtrs<block_q8_K> x_q8, float* d_partials);
+void launch_cold_stream_ffn(cudaStream_t stream, const NeuronPacket* stream_packets, const block_qw* w_gate_cpu, SlotPtrs<block_q8_K> x_q8,
+                            float* d_partials);
 
-void launch_ffn_gpu_hot_batch_kernel(cudaStream_t stream, const block_qw* w_gate_gpu, const block_qw* w_up_gpu,
-                                     SlotPtrs<block_q8_K> x_q8, SlotPtrs<float> mid);
+void launch_ffn_gpu_hot_batch_kernel(cudaStream_t stream, const block_qw* w_gate_gpu, const block_qw* w_up_gpu, SlotPtrs<block_q8_K> x_q8,
+                                     SlotPtrs<float> mid);
 
-void launch_ffn_gpu_full_batch_kernel(cudaStream_t stream, const block_qw* w_gate, const block_qw* w_up,
-                                      SlotPtrs<block_q8_K> x_q8, SlotPtrs<float> mid);
+void launch_ffn_gpu_full_batch_kernel(cudaStream_t stream, const block_qw* w_gate, const block_qw* w_up, SlotPtrs<block_q8_K> x_q8,
+                                      SlotPtrs<float> mid);
 
-void launch_ffn_gpu_full_multi_kernel(cudaStream_t stream, const block_qw* w_gate, const block_qw* w_up,
-                                      BatchPtrs<block_q8_K> x_q8, BatchPtrs<float> mid, int n_sessions);
+void launch_ffn_gpu_full_multi_kernel(cudaStream_t stream, const block_qw* w_gate, const block_qw* w_up, BatchPtrs<block_q8_K> x_q8,
+                                      BatchPtrs<float> mid, int n_sessions);
 
 // dn_idx selects this layer inside every buffer of `dn`.
 void launch_deltanet_layer_batch(cudaStream_t stream, const GPUDeltaNetWeights* w_dn, const SpecBuffers& b, const DeltaNetState& dn,

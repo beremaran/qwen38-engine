@@ -398,8 +398,8 @@ GenerationResult Generator::run_concurrent(const PromptPlan& plan, const EventCa
       log.note(Stage::Prefill, strf("done: %d tokens in %.1f s, %s tok/s%s", prepared.prefilled_tokens, prefill_seconds,
                                     rate_text(prepared.prefilled_tokens, prefill_seconds).c_str(), restore.c_str()));
     } else if (prepared.restored) {
-      log.note(Stage::Prefill,
-               strf("done: restored %d tokens from a checkpoint in %.2f ms, no prefill", prepared.reused_tokens, prepared.restore_ns / 1e6));
+      log.note(Stage::Prefill, strf("done: restored %d tokens from a checkpoint in %.2f ms, no prefill", prepared.reused_tokens,
+                                    prepared.restore_ns / 1e6));
     }
   };
   cb.on_token = [&](int token) {
@@ -442,13 +442,13 @@ GenerationResult Generator::run_concurrent(const PromptPlan& plan, const EventCa
       std::lock_guard<std::mutex> memory_lock(memory_mutex_);
       memory_.remember(result.content, result.tool_calls, result.reasoning);
     }
-    log.note(Stage::Done,
-             strf("%s%s | prompt %d (cached %d) | output %d (thinking %d) | prefill %s tok/s | decode %s tok/s%s | total %.1f s",
-                  finish_name(result.finish), out.end == EndReason::ContextFull ? " (context full)" : "", result.prompt_tokens,
-                  result.cached_tokens, result.completion_tokens, result.reasoning_tokens,
-                  rate_text(out.prepared.prefilled_tokens, out.prefill_seconds).c_str(),
-                  rate_text(result.completion_tokens, out.decode_seconds).c_str(), draft_text(out.decode_stats).c_str(),
-                  log.elapsed_seconds()));
+    log.note(
+        Stage::Done,
+        strf("%s%s | prompt %d (cached %d) | output %d (thinking %d) | prefill %s tok/s | decode %s tok/s%s | total %.1f s",
+             finish_name(result.finish), out.end == EndReason::ContextFull ? " (context full)" : "", result.prompt_tokens,
+             result.cached_tokens, result.completion_tokens, result.reasoning_tokens,
+             rate_text(out.prepared.prefilled_tokens, out.prefill_seconds).c_str(),
+             rate_text(result.completion_tokens, out.decode_seconds).c_str(), draft_text(out.decode_stats).c_str(), log.elapsed_seconds()));
   } else {
     log.note(Stage::Cancelled,
              strf("%s during decode after %d tokens, %.1f s", why_cancelled(), result.completion_tokens, log.elapsed_seconds()));

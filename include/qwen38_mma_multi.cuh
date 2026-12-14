@@ -304,9 +304,8 @@ __global__ void __launch_bounds__(128)
 // Double-buffered cp.async multi-tile Fused SiLU(gate) * up INT8 Tensor-Core GEMM for up to 16 tokens.
 // 2 n8 tiles (16 neurons) per warp x 4 warps = 64 neurons/block (4 weight tiles per X stage!).
 template <int N_BLOCKS, typename Q8BatchPtrs, typename OutBatchPtrs>
-__global__ void __launch_bounds__(128)
-    cuda_ffn_silu_mul_m16_kernel(const block_qw* __restrict__ w_gate, const block_qw* __restrict__ w_up, Q8BatchPtrs x,
-                                 OutBatchPtrs mid, int n_rows, int n_tok) {
+__global__ void __launch_bounds__(128) cuda_ffn_silu_mul_m16_kernel(const block_qw* __restrict__ w_gate, const block_qw* __restrict__ w_up,
+                                                                    Q8BatchPtrs x, OutBatchPtrs mid, int n_rows, int n_tok) {
   constexpr int WARPS = 4;
   constexpr int TILES = 2;
   constexpr int BLOCK_ROWS = WARPS * TILES * 8;

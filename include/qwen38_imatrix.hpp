@@ -79,11 +79,11 @@ struct ImatrixData {
 
 // Device-side accumulator buffers for one pipeline stage's layers [layer_lo, layer_hi).
 struct ImatrixDevice {
-  double* in_norm = nullptr;           // [(layer_hi - layer_lo) * D_MODEL]
-  double* attn_out = nullptr;          // [(layer_hi - layer_lo) * DELTANET_Z_DIM]
-  double* post_norm = nullptr;         // [(layer_hi - layer_lo) * D_MODEL]
-  double* mlp_mid = nullptr;           // [(layer_hi - layer_lo) * D_FFN]
-  double* final_norm = nullptr;        // [D_MODEL], only on final stage
+  double* in_norm = nullptr;              // [(layer_hi - layer_lo) * D_MODEL]
+  double* attn_out = nullptr;             // [(layer_hi - layer_lo) * DELTANET_Z_DIM]
+  double* post_norm = nullptr;            // [(layer_hi - layer_lo) * D_MODEL]
+  double* mlp_mid = nullptr;              // [(layer_hi - layer_lo) * D_FFN]
+  double* final_norm = nullptr;           // [D_MODEL], only on final stage
   const float* d_final_norm_w = nullptr;  // final norm weight (raw w, kernel adds 1.0f)
   int layer_lo = 0;
 };

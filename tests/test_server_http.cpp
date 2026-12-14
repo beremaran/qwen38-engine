@@ -262,7 +262,7 @@ int main() {
     f.say(kToolCallText);
     const auto r_fn =
         f.post("/v1/chat/completions", chat_request("list", {{"tools", Json::array({kBashTool})},
-                                                            {"tool_choice", {{"type", "function"}, {"function", {{"name", "bash"}}}}}}));
+                                                             {"tool_choice", {{"type", "function"}, {"function", {{"name", "bash"}}}}}}));
     CHECK(r_fn && r_fn->status == 200);
     CHECK(f.last_prompt_text().find("You MUST call the function 'bash'") != std::string::npos);
 
@@ -276,23 +276,24 @@ int main() {
     f.say("t\n</think>\n\n{\"answer\":42}");
     const auto r_schema = f.post(
         "/v1/chat/completions",
-        chat_request("schema",
-                     {{"response_format",
-                       {{"type", "json_schema"},
-                        {"json_schema", {{"name", "math_answer"}, {"description", "Numeric result"}, {"schema", schema}, {"strict", true}}}}}}));
+        chat_request(
+            "schema",
+            {{"response_format",
+              {{"type", "json_schema"},
+               {"json_schema", {{"name", "math_answer"}, {"description", "Numeric result"}, {"schema", schema}, {"strict", true}}}}}}));
     CHECK(r_schema && r_schema->status == 200);
     CHECK(f.last_prompt_text().find("Schema name: math_answer") != std::string::npos);
     CHECK(f.last_prompt_text().find("\"required\":[\"answer\"]") != std::string::npos);
 
-    const auto r_schema_bad =
-        f.post("/v1/chat/completions", chat_request("bad", {{"response_format", {{"type", "json_schema"}, {"json_schema", {{"name", "x"}}}}}}));
+    const auto r_schema_bad = f.post(
+        "/v1/chat/completions", chat_request("bad", {{"response_format", {{"type", "json_schema"}, {"json_schema", {{"name", "x"}}}}}}));
     CHECK(r_schema_bad && r_schema_bad->status == 400);
 
     f.say("t\n</think>\n\n{\"answer\":42}");
-    const auto r_resp_schema = f.post(
-        "/v1/responses",
-        Json{{"input", "schema"},
-             {"text", {{"format", {{"type", "json_schema"}, {"name", "math_answer"}, {"schema", schema}, {"strict", true}}}}}});
+    const auto r_resp_schema =
+        f.post("/v1/responses",
+               Json{{"input", "schema"},
+                    {"text", {{"format", {{"type", "json_schema"}, {"name", "math_answer"}, {"schema", schema}, {"strict", true}}}}}});
     CHECK(r_resp_schema && r_resp_schema->status == 200);
     CHECK(f.last_prompt_text().find("Schema name: math_answer") != std::string::npos);
     CHECK(f.last_prompt_text().find("\"required\":[\"answer\"]") != std::string::npos);

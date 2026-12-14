@@ -66,14 +66,15 @@ void launch_ffn_gate_batch_kernel(cudaStream_t stream, const block_qw* w_gate_cp
   cuda_cold_gate_batch_kernel<<<(kCpuNeurons + kPerBlock - 1) / kPerBlock, 256, 0, stream>>>(w_gate_cpu, x_q8, d_gate_vals);
 }
 
-void launch_ffn_gpu_hot_batch_kernel(cudaStream_t stream, const block_qw* w_gate_gpu, const block_qw* w_up_gpu,
-                                     SlotPtrs<block_q8_K> x_q8, SlotPtrs<float> mid) {
+void launch_ffn_gpu_hot_batch_kernel(cudaStream_t stream, const block_qw* w_gate_gpu, const block_qw* w_up_gpu, SlotPtrs<block_q8_K> x_q8,
+                                     SlotPtrs<float> mid) {
   constexpr int kPerBlock = 8 * kHotNeuronsPerWarp;
-  cuda_hot_mid_batch_kernel<D_FFN_GPU_SLICE><<<(D_FFN_GPU_SLICE + kPerBlock - 1) / kPerBlock, 256, 0, stream>>>(w_gate_gpu, w_up_gpu, x_q8, mid);
+  cuda_hot_mid_batch_kernel<D_FFN_GPU_SLICE>
+      <<<(D_FFN_GPU_SLICE + kPerBlock - 1) / kPerBlock, 256, 0, stream>>>(w_gate_gpu, w_up_gpu, x_q8, mid);
 }
 
-void launch_ffn_gpu_full_batch_kernel(cudaStream_t stream, const block_qw* w_gate, const block_qw* w_up,
-                                      SlotPtrs<block_q8_K> x_q8, SlotPtrs<float> mid) {
+void launch_ffn_gpu_full_batch_kernel(cudaStream_t stream, const block_qw* w_gate, const block_qw* w_up, SlotPtrs<block_q8_K> x_q8,
+                                      SlotPtrs<float> mid) {
   constexpr int kPerBlock = 8 * kHotNeuronsPerWarp;
   cuda_hot_mid_batch_kernel<D_FFN><<<(D_FFN + kPerBlock - 1) / kPerBlock, 256, 0, stream>>>(w_gate, w_up, x_q8, mid);
 }
@@ -108,8 +109,8 @@ static __global__ void cuda_full_mid_multi_kernel(const block_qw* __restrict__ w
   }
 }
 
-void launch_ffn_gpu_full_multi_kernel(cudaStream_t stream, const block_qw* w_gate, const block_qw* w_up,
-                                      BatchPtrs<block_q8_K> x_q8, BatchPtrs<float> mid, int n_sessions) {
+void launch_ffn_gpu_full_multi_kernel(cudaStream_t stream, const block_qw* w_gate, const block_qw* w_up, BatchPtrs<block_q8_K> x_q8,
+                                      BatchPtrs<float> mid, int n_sessions) {
   if (n_sessions == 1) {
     launch_ffn_gpu_full_batch_kernel(stream, w_gate, w_up, x_q8.slice(0), mid.slice(0));
     return;
@@ -194,8 +195,8 @@ static __global__ void __launch_bounds__(256)
   }
 }
 
-void launch_cold_stream_ffn(cudaStream_t stream, const NeuronPacket* stream_packets, const block_qw* w_gate_cpu,
-                            SlotPtrs<block_q8_K> x_q8, float* d_partials) {
+void launch_cold_stream_ffn(cudaStream_t stream, const NeuronPacket* stream_packets, const block_qw* w_gate_cpu, SlotPtrs<block_q8_K> x_q8,
+                            float* d_partials) {
   cuda_cold_stream_ffn_kernel<<<kColdStreamGroups, 256, 0, stream>>>(
       stream_packets, w_gate_cpu + (size_t)kFirstStreamNeuron * BLOCKS_PER_COL, x_q8, d_partials);
 }

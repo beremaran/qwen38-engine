@@ -14,22 +14,22 @@ namespace qwen38 {
 
 // Weights and recurrent state the prefill pass borrows from the engine.
 struct PrefillModel {
-  GPUDeltaNetWeights* const* deltanet;  // [N_LAYERS], null on attention layers
-  GPUFullAttnWeights* const* fullattn;  // [N_LAYERS], null on DeltaNet layers
-  GPUFFNWeights* const* ffn;            // [N_LAYERS], null when full_ffn is used
-  const MTPHeadWeights* mtp;            // device (only needed when has_mtp)
-  const NeuronPacket* host_packets;     // [N_LAYERS][D_FFN_CPU_SLICE], page-locked by the engine (null when full_ffn)
-  const block_qw* host_cold_down;       // [N_LAYERS][D_MODEL][BLOCKS_CPU_SLICE], page-locked by the engine (null when full_ffn)
-  const uint16_t* host_embed;           // [VOCAB_SIZE][D_MODEL] bf16, page-locked and mapped by the engine
-  float* deltanet_states;               // device, advanced in place (local to this stage)
-  float* deltanet_conv_history;         // device, advanced in place (local to this stage)
+  GPUDeltaNetWeights* const* deltanet;           // [N_LAYERS], null on attention layers
+  GPUFullAttnWeights* const* fullattn;           // [N_LAYERS], null on DeltaNet layers
+  GPUFFNWeights* const* ffn;                     // [N_LAYERS], null when full_ffn is used
+  const MTPHeadWeights* mtp;                     // device (only needed when has_mtp)
+  const NeuronPacket* host_packets;              // [N_LAYERS][D_FFN_CPU_SLICE], page-locked by the engine (null when full_ffn)
+  const block_qw* host_cold_down;                // [N_LAYERS][D_MODEL][BLOCKS_CPU_SLICE], page-locked by the engine (null when full_ffn)
+  const uint16_t* host_embed;                    // [VOCAB_SIZE][D_MODEL] bf16, page-locked and mapped by the engine
+  float* deltanet_states;                        // device, advanced in place (local to this stage)
+  float* deltanet_conv_history;                  // device, advanced in place (local to this stage)
   GPUFullFFNWeights* const* full_ffn = nullptr;  // [N_LAYERS], non-null in full-VRAM mode
   // Optional Q8_32 high-precision overlay weights (per layer; null when not upgraded).
   const block_q8_32* const* hp_qkv = nullptr;   // [N_LAYERS], DeltaNet in_proj_qkv
   const block_q8_32* const* hp_v = nullptr;     // [N_LAYERS], FullAttn v_proj
   const block_q8_32* const* hp_down = nullptr;  // [N_LAYERS], full FFN down_proj
-  int device = 0;                                // CUDA device owning this stage
-  int layer_lo = 0;                              // first layer [layer_lo, layer_hi)
+  int device = 0;                               // CUDA device owning this stage
+  int layer_lo = 0;                             // first layer [layer_lo, layer_hi)
   int layer_hi = N_LAYERS;
   bool has_mtp = true;
   int mtp_kv_layer = FULL_ATTN_LAYERS;  // local KV layer index of the MTP head

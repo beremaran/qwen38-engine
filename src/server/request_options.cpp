@@ -74,8 +74,7 @@ void apply_reasoning(const ReasoningFields& f, chat::Conversation& conv, chat::R
     else if (e == "none")
       mode = Reasoning::Off;
     else
-      throw ApiError(400, "invalid_value", "reasoning effort must be one of xhigh, medium, low, none; got '" + e + "'",
-                     "reasoning_effort");
+      throw ApiError(400, "invalid_value", "reasoning effort must be one of xhigh, medium, low, none; got '" + e + "'", "reasoning_effort");
   } else if (f.enable_thinking.value_or(false) && mode == Reasoning::Off) {
     mode = Reasoning::XHigh;
   }

@@ -90,8 +90,8 @@ struct Prefiller::Buffers {
   float* conv_bounds;
   int* tokens;  // the batch's token ids  // DeltaNet conv history at each chunk start [chunks][DELTANET_QKV_DIM][3]
   // The MTP fill runs after the last layer, when qkv is free: both live inside it.
-  float* cur;                   // MTP fc output [B][D_MODEL]
-  float* hshift;                // hidden states shifted by one position [B][D_MODEL]
+  float* cur;                 // MTP fc output [B][D_MODEL]
+  float* hshift;              // hidden states shifted by one position [B][D_MODEL]
   block_qw* cold_up[2] = {};  // [D_FFN_CPU_SLICE][BLOCKS_PER_COL]
   block_qw* cold_down[2] = {};
   cudaStream_t copy_stream = nullptr;
@@ -210,7 +210,8 @@ void Prefiller::deltanet_layer(cudaStream_t s, int l, int dn_idx, int n) {
   cuda_prefill_deltanet_conv_kernel<<<dim3(DELTANET_QKV_DIM / 128, conv_chunks), 128, 0, s>>>(w->conv1d_weight, b.qkv, b.conv_bounds, n);
   cuda_prefill_deltanet_recurrent_kernel<<<DELTANET_V_HEADS * kRecurSplit, 32, 0, s>>>(b.qkv, b.alpha, b.beta, state, n);
   cuda_prefill_deltanet_out_q8_kernel<<<dim3(DELTANET_V_HEADS / 2, n), 256, 0, s>>>(b.qkv, b.z, w->norm_weight, b.xq(DELTANET_Z_DIM));
-  if (imatrix_) accum_imatrix(s, b.xq(DELTANET_Z_DIM), n, DELTANET_Z_DIM, imatrix_->attn_out + (size_t)(l - imatrix_->layer_lo) * DELTANET_Z_DIM);
+  if (imatrix_)
+    accum_imatrix(s, b.xq(DELTANET_Z_DIM), n, DELTANET_Z_DIM, imatrix_->attn_out + (size_t)(l - imatrix_->layer_lo) * DELTANET_Z_DIM);
   launch_gemm_q8<GemmEpilogue::AddF32>(s, b.xq(DELTANET_Z_DIM), DELTANET_Z_DIM, n, standard(w->out_proj, DELTANET_Z_DIM), {}, D_MODEL, b.x,
                                        D_MODEL);
 }
