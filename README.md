@@ -1,17 +1,34 @@
 # qwen38-engine
 
-A custom C++/CUDA inference engine and OpenAI-compatible HTTP server built specifically for **Qwen3.8-27B** on consumer Zen 4 + Ada Lovelace (`sm_89`) hardware.
+Standalone C++17/CUDA inference engine and OpenAI-compatible HTTP server for **Qwen3.8-27B**.
+
+[![CI](https://github.com/beremaran/qwen38-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/beremaran/qwen38-engine/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
+![CUDA sm_89](https://img.shields.io/badge/CUDA-sm__89-76b900)
+
+[Key features](#key-features) · [Benchmarks](#benchmarks-at-a-glance) · [How it works](#how-does-it-work) · [Target hardware](#target-hardware) · [Run it](#how-do-i-run-it) · [Documentation](#documentation) · [Contributing](#contributing) · [License](#license)
 
 ## What is this?
 
-`qwen38-engine` is a standalone, single-model inference engine for `Qwen/Qwen3.8-27B` (64 layers: 48 Gated DeltaNet + 16 Full Attention + 1 Multi-Token Prediction head, 262,144-token context window). It has no Python runtime or general-purpose tensor framework—everything from safetensors repacking and quantization to CUDA Tensor-Core kernels, CPU AVX-512 kernels, tokenizer, chat templating, and the HTTP server is written directly in C++17 and CUDA.
+`qwen38-engine` is a standalone, single-model inference engine for `Qwen/Qwen3.8-27B` (64 layers: 48 Gated DeltaNet + 16 Full Attention + 1 Multi-Token Prediction head, 262,144-token context window), built specifically for consumer Zen 4 + Ada Lovelace (`sm_89`) hardware. It has no Python runtime or general-purpose tensor framework—everything from safetensors repacking and quantization to CUDA Tensor-Core kernels, CPU AVX-512 kernels, tokenizer, chat templating, and the HTTP server is written directly in C++17 and CUDA.
 
-Key capabilities:
+## Key features
+
 - **Full 262k context** with tiered VRAM + pinned host RAM INT8 KV cache and optional RAM/disk prefix checkpoints.
 - **High-fidelity quantization**: 16-byte aligned `Q5_K` weights (default) + `Q8_32` (`Q8_0` precision) `lm_head` with activation importance matrix (`imatrix`) calibration (96.26% Top-1 agreement and 0.0079 KL divergence vs BF16). Optional `Q4_K` build via `-DQUANT=Q4_K`.
 - **Multi-GPU & concurrent sessions**: automatic 2-GPU pipeline parallelism serving up to **4 concurrent 262k-context sessions**, or single-GPU hybrid GPU+CPU execution when only 1 GPU is present.
 - **Built-in speculative decoding**: uses Qwen3.8-27B's Multi-Token Prediction (MTP) head to draft up to 3 tokens and verify all 4 tokens in one batched pass.
 - **OpenAI-compatible API**: `/v1/chat/completions`, `/v1/responses`, `/v1/models`, and `/health` with SSE streaming, reasoning effort (`none`/`off`, `low`, `medium`, `xhigh`), tool calling (`auto`, `none`, `required`, named function), and `response_format` (`text`, `json_object`, `json_schema`).
+
+## Benchmarks at a glance
+
+Measured on the target hardware (2× RTX 4070 Ti SUPER + Ryzen 7 7800X3D); full tables and methodology in [docs/benchmarks.md](docs/benchmarks.md).
+
+| | Default build (`Q5_K` + `Q8_32` `lm_head` + `imatrix`) |
+|---|---|
+| **Fidelity vs BF16** | 96.26% top-1 agreement, 0.0079 mean KL divergence (60 WikiText-2 documents) |
+| **Throughput** | 2,896 tok/s aggregate prompt processing, 169.3 tok/s aggregate decode — 4 concurrent 262k-context sessions at 4k-token prompts |
 
 ## How does it work?
 
@@ -54,6 +71,19 @@ All builds, tests, and benchmarks in this repository were run on:
 | **Build system** | CMake 4.2.3 |
 
 ## How do I run it?
+
+### TL;DR
+
+On qualifying hardware, the whole pipeline is four commands; the ~54 GB model download and the repack dominate wall-clock time:
+
+```bash
+make model    # download Qwen/Qwen3.8-27B BF16 weights into ./model (resumable)
+make all      # build the engine (Q5_K quantization by default)
+make repack   # quantize the weights into ./repacked
+make run      # serve the OpenAI-compatible API on http://127.0.0.1:8338
+```
+
+The numbered steps below walk through the same pipeline in detail, including the recommended high-fidelity `imatrix` repack.
 
 ### 1. Install build dependencies (Ubuntu / Debian)
 
@@ -133,6 +163,8 @@ curl -s http://127.0.0.1:8338/v1/chat/completions \
   -d '{"model":"Qwen/Qwen3.8-27B","messages":[{"role":"user","content":"Hello!"}],"max_tokens":128}'
 ```
 
+> **No auth, no TLS:** the server has no authentication and binds to loopback by default for that reason. Read [SECURITY.md](SECURITY.md) before exposing the port beyond localhost.
+
 ### 6. Run tests
 
 ```bash
@@ -145,6 +177,11 @@ make test
 - [docs/server.md](docs/server.md) — OpenAI HTTP API reference, sampling defaults, CLI flags, and systemd service
 - [docs/docker.md](docs/docker.md) — Building and running with Docker / Docker Compose
 - [docs/benchmarks.md](docs/benchmarks.md) — BF16 fidelity and 4-session 262k-context throughput benchmarks
+- [CHANGELOG.md](CHANGELOG.md) — Capability milestones and notable changes
+
+## Contributing
+
+Please read [CONTRIBUTING.md](CONTRIBUTING.md) for ground rules, the development environment, and what CI covers — hardware-independent work (tooling, repacking, tokenizer, chat templating, HTTP server, CPU kernels) is the easiest way in. Bug reports and feature requests go through the [issue templates](.github/ISSUE_TEMPLATE); by participating you agree to the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 
